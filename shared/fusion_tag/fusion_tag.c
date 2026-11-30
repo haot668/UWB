@@ -695,8 +695,21 @@ typedef struct {
  * The bound is the largest distance between two anchors of the set; 5 m
  * of room are added for the timing noise (the TX departure error is up to
  * 255 DTU = 1.2 m of path, plus the RX jitter and the clock-rate error of
- * the slot compensation). */
-static int64_t tdoa_cap_from_anchors(const dl_anchor_entry_t *a, int n)
+ * the slot compensation).
+ *
+ * D1 (stability plan): the conversion factor must be the one of the
+ * CENTIMETRE, not the one of the metre.  `worst_cm` is in centimetres and
+ * `DTU_PER_CM_MILLI` = 2132 means "1 cm = 2.132 DTU" (the shared
+ * constant `DTU_PER_M_MILLI` = 213200 means "1 m = 213.2 DTU", i.e. it
+ * must be divided by 100 before it is applied to a cm value).  The old
+ * code used the metre constant on a centimetre value, which inflated the
+ * gate by a factor of 100 and let geometrically impossible TDOAs through.
+ * `TDOA_MAX_DTU` above is unaffected: it is computed from metres.
+ *
+ * `worst_cm_out` (may be NULL) returns the geometric bound without the
+ * noise margin, for the diagnostic. */
+static int64_t tdoa_cap_from_anchors(const dl_anchor_entry_t *a, int n,
+                                     double *worst_cm_out)
 {
     double worst_cm = 0.0;
     int i, j;
@@ -709,7 +722,8 @@ static int64_t tdoa_cap_from_anchors(const dl_anchor_entry_t *a, int n)
             if (d > worst_cm) worst_cm = d;
         }
     }
-    return (int64_t)((worst_cm + 500.0) * (double)TDOA_DTU_PER_M_MILLI / 1000.0);
+    if (worst_cm_out) *worst_cm_out = worst_cm;
+    return (int64_t)((worst_cm + 500.0) * (double)DTU_PER_CM_MILLI / 1000.0);
 }
 
 /* Solve one zone's anchor set.  Returns true when the zone produced a
@@ -857,11 +871,30 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     if (n_sel >= 2) {
         dl_anchor_entry_t geo[DL_MAX_TRACKED_ANCHORS];
         int n_geo = 0;
+        double worst_cm = 0.0;
         for (i2 = 0; i2 < n_sel; i2++)
             geo[n_geo++] = s_trackers[sel_idx[i2]].pos;
-        tdoa_limit_dtu = tdoa_cap_from_anchors(geo, n_geo);
+        tdoa_limit_dtu = tdoa_cap_from_anchors(geo, n_geo, &worst_cm);
         if (tdoa_limit_dtu > TDOA_MAX_DTU) tdoa_limit_dtu = TDOA_MAX_DTU;
         if (tdoa_limit_dtu < 0) tdoa_limit_dtu = 0;
+        /* D1 前置动作: print the gate and the geometric bound, so the
+         * residual distribution can be measured on the hardware before
+         * the 5 m margin is narrowed.
+         *
+         * Throttled to 1 Hz: the tag solves at 20 Hz, and a print that
+         * outlasts the RX window overruns the DW3000's one-frame-deep
+         * buffer (see the ANCHOR_DIAG_EVERY note in the anchor). */
+        {
+            static uint32_t s_last_cap_ms;
+            uint32_t now_ms = HAL_GetTick();
+            if (now_ms - s_last_cap_ms > 1000u) {
+                char dbg[80];
+                s_last_cap_ms = now_ms;
+                sprintf(dbg, "TDOA_CAP n=%d worst_cm=%.0f lim=%ld dtu\r\n",
+                        n_geo, worst_cm, (long)tdoa_limit_dtu);
+                TAG_DIAG_SOLVE(dbg);
+            }
+        }
     }
 
     for (i2 = 0; i2 < n_set; i2++) {
@@ -992,7 +1025,16 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
          * An anchor WITHOUT a coordinate is dropped here as well: it would
          * enter the solve at the origin (0,0,0) and drag the whole
          * solution towards the origin.  The slot-compensated path has
-         * always dropped those. */
+         * always dropped those.
+         *
+         * D2 (stability plan): the gate must NEVER fall back to the
+         * absolute 150 m cap.  The raw RX difference is only meaningful
+         * inside ONE cycle and its real magnitude is a few metres, so the
+         * +-150 m window is no gate at all: a cross-cycle difference of
+         * ~1.4e9 DTU used to pass it and poison the solve.  When the
+         * geometry cannot produce a gate (fewer than two anchors with a
+         * coordinate, or one anchor without a coordinate) the round is
+         * abandoned instead of solved with a meaningless window. */
         int64_t tdoa_limit_raw = TDOA_MAX_DTU;
         {
             dl_anchor_entry_t geo[DL_MAX_TRACKED_ANCHORS];
@@ -1004,10 +1046,29 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (!s_trackers[idx].coord_valid) { n_nocoord_raw++; continue; }
                 geo[n_geo++] = s_trackers[idx].pos;
             }
-            if (n_geo >= 2 && n_nocoord_raw == 0) {
-                tdoa_limit_raw = tdoa_cap_from_anchors(geo, n_geo);
+            if (n_geo < 2) {
+                { char dbg[64];
+                  sprintf(dbg, "TDOA_CYCLE_WAIT z=%u raw geo=%d\r\n",
+                          z->zone_id, n_geo);
+                  TAG_DIAG_SOLVE(dbg); }
+                return false;
+            }
+            if (n_nocoord_raw > 0) {
+                { char dbg[64];
+                  sprintf(dbg, "TDOA_CYCLE_WAIT z=%u raw nocoord=%d\r\n",
+                          z->zone_id, n_nocoord_raw);
+                  TAG_DIAG_SOLVE(dbg); }
+                return false;
+            }
+            {
+                double worst_cm = 0.0;
+                tdoa_limit_raw = tdoa_cap_from_anchors(geo, n_geo, &worst_cm);
                 if (tdoa_limit_raw > TDOA_MAX_DTU) tdoa_limit_raw = TDOA_MAX_DTU;
                 if (tdoa_limit_raw < 0) tdoa_limit_raw = 0;
+                { char dbg[80];
+                  sprintf(dbg, "TDOA_CAP_RAW n=%d worst_cm=%.0f lim=%ld dtu\r\n",
+                          n_geo, worst_cm, (long)tdoa_limit_raw);
+                  TAG_DIAG_SOLVE(dbg); }
             }
         }
 

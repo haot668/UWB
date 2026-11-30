@@ -31,6 +31,12 @@ extern "C" {
 #define FUNC_NETWORK_CFG_ACK 0xFCu  /* Master→GW: NETWORK_CFG received (legacy AT+NETWORK) */
 #define FUNC_LIST_REQ     0xFDu  /* GW→Master: request online device list */
 #define FUNC_STOP_ACK     0xFEu  /* Master→GW: STOP received */
+/* D3 (stability plan): the anchor REFUSES a coordinate that is out of
+ * range instead of storing it.  0xFF was the only free code.  The payload
+ * is one byte (the reason); the frame ends with the usual 0xCC 0xDD pad. */
+#define FUNC_COORD_ERR    0xFFu  /* Dev→GW: coordinate write refused       */
+#define GW_COORD_ERR_REASON_RANGE   1u  /* out of the deployment envelope  */
+#define GW_COORD_ERR_REASON_FORMAT  2u  /* malformed payload             */
 
 /* P0-2: the COORD_REPORT carries a FLAGS byte (payload offset 6), so the
  * reader can tell "the coordinate is (0,0,0)" from "this anchor never got

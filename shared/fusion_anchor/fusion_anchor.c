@@ -97,7 +97,7 @@ extern void test_run_info(unsigned char *data);
  * DW3000 RX buffer is ONE frame deep — a print that outlasts the 6.25 ms
  * slot spacing overruns it and the beacon is lost.  The per-frame
  * diagnostics are therefore sampled; the low-rate health lines (TX_GRID,
- * TX_JITTER, GRID_REF, A_STATE) are untouched. */
+ * TX_JITTER, GRID_TS, A_STATE) are untouched. */
 #define ANCHOR_DIAG_EVERY         8u   /* per-frame diagnostics: 1 frame in 8 */
 
 /* Antenna delay — must match Tag (same DW3000 hardware) */
@@ -1044,7 +1044,11 @@ static bool tdma_grid_target(uint64_t *target_out, uint16_t *cycle_out)
                 long dlt_us = (long)(((int64_t)tgt - (int64_t)now)
                                      / (int64_t)UUS_TO_DWT_TIME);
                 char dbg[64];
-                sprintf(dbg, "GRID_REF k=%lu cyc=%u dlt_us=%ld\r\n",
+                /* D7: the prefix "GRID_REF" was used by TWO diagnostics with
+                 * different meanings.  This one reports the grid reference
+                 * instant (k, cycle, time to the next instant) → GRID_TS.
+                 * The DS-TWR correction residual below is TWR_RESID. */
+                sprintf(dbg, "GRID_TS k=%lu cyc=%u dlt_us=%ld\r\n",
                         (unsigned long)k, (unsigned)cyc, dlt_us);
                 DBG_PRINT(dbg);
             }
@@ -2581,7 +2585,10 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
                 int64_t err = (int64_t)(zone_ref_clock_to_local(raw)
                                         - g_tdma_ref.base_origin);
                 char dbg[64];
-                sprintf(dbg, "GRID_REF err=%ld dtu (%.1f cm) corr=%lu\r\n",
+                /* D7: this is the DS-TWR correction RESIDUAL, not the grid
+                 * reference instant — its own prefix (TWR_RESID) keeps the
+                 * two apart in the log. */
+                sprintf(dbg, "TWR_RESID err=%ld dtu (%.1f cm) corr=%lu\r\n",
                         (long)err, (double)err * CM_PER_DTU_F,
                         (unsigned long)(s_twr_corr_valid ? s_twr_corr_dtu : 0));
                 DBG_PRINT(dbg);
@@ -2918,6 +2925,45 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
 /*============================================================================
  * Coordinator frames (OTA + COORD_WRITE)
  *============================================================================*/
+
+/* D3 (stability plan): the deployment envelope of a coordinate.
+ *
+ * The coordinate travels as a signed 16-bit centimetre value, so a value
+ * beyond +-32767 cm has ALREADY wrapped when it reaches the anchor
+ * (35000 cm → -30536 cm): the anchor would be placed at a mirrored
+ * position and would silently destroy the TDOA solution of the whole zone.
+ * A wrapped payload cannot be told apart from a legitimate negative
+ * coordinate, so the anchor checks against a DEPLOYMENT ENVELOPE that is
+ * far below the int16 range (300 m) and far above any real site.  The
+ * gateway (GW_COORD_ABS_MAX_CM) and the host (COORD_ABS_MAX_M) use the
+ * SAME limit, so all three layers agree on what is acceptable. */
+#define ANCHOR_COORD_ABS_MAX_CM 30000
+
+/* Tell the gateway that a coordinate write was refused.
+ * The frame carries one reason byte; the usual 0xCC 0xDD pad closes it. */
+static void anchor_send_coord_err(uint16_t dst_uid, uint8_t reason)
+{
+    uint8_t err[13];
+    err[0] = 0x41; err[1] = 0x88; err[2] = 0;
+    err[3] = 0xCA; err[4] = 0xDE;
+    err[5] = (uint8_t)(dst_uid & 0xFF); err[6] = (uint8_t)(dst_uid >> 8);
+    err[7] = (uint8_t)(g_anchor.rank & 0xFF); err[8] = (uint8_t)(g_anchor.rank >> 8);
+    err[9] = FUNC_COORD_ERR;
+    err[10] = reason;
+    err[11] = 0xCC; err[12] = 0xDD;
+
+    port_DisableEXT_IRQ();
+    dwt_forcetrxoff();
+    dwt_writetxdata(sizeof(err), err, 0);
+    dwt_writetxfctrl(sizeof(err), 0, 0);
+    dwt_starttx(DWT_START_TX_IMMEDIATE);
+    { uint32_t dl = HAL_GetTick() + 10u;
+      while (!(dwt_read32bitreg(SYS_STATUS_ID) & SYS_STATUS_TXFRS_BIT_MASK))
+        { if (HAL_GetTick() > dl) break; } }
+    dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_TXFRS_BIT_MASK | SYS_STATUS_HPDWARN_BIT_MASK);
+    port_EnableEXT_IRQ();
+}
+
 static void anchor_handle_coord_write(uint16_t src_uid, const uint8_t *payload, uint32_t len)
 {
     if (len < 8) return;
@@ -2925,6 +2971,18 @@ static void anchor_handle_coord_write(uint16_t src_uid, const uint8_t *payload, 
     int16_t y_cm = (int16_t)((uint16_t)payload[2] | ((uint16_t)payload[3] << 8));
     int16_t z_cm = (int16_t)((uint16_t)payload[4] | ((uint16_t)payload[5] << 8));
     (void)payload[6]; (void)payload[7];   /* pad */
+
+    /* D3: refuse an out-of-envelope coordinate instead of storing it. */
+    if (x_cm > ANCHOR_COORD_ABS_MAX_CM || x_cm < -ANCHOR_COORD_ABS_MAX_CM ||
+        y_cm > ANCHOR_COORD_ABS_MAX_CM || y_cm < -ANCHOR_COORD_ABS_MAX_CM ||
+        z_cm > ANCHOR_COORD_ABS_MAX_CM || z_cm < -ANCHOR_COORD_ABS_MAX_CM) {
+        char dbg[64];
+        sprintf(dbg, "COORD_ERR RANGE x=%d y=%d z=%d\r\n",
+                (int)x_cm, (int)y_cm, (int)z_cm);
+        DBG_PRINT(dbg);
+        anchor_send_coord_err(src_uid, GW_COORD_ERR_REASON_RANGE);
+        return;
+    }
 
     dl_set_anchor_coord(g_anchor.rank, x_cm, y_cm, z_cm);
     g_anchor.my_pos = (dl_anchor_entry_t){

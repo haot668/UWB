@@ -281,6 +281,16 @@ def parse_line(line: str):
         handle_coord_err(parts)
     elif head == "+COORD_ERR" and len(parts) >= 2:
         uid = parts[1].strip()
+        reason = parts[2].strip().upper() if len(parts) >= 3 else ""
+        # D5: the gateway reports "-" when the command itself is invalid
+        # (the uid could not be parsed) — there is no device to point at.
+        if uid == "-":
+            set_status("坐标写入被拒绝：命令中的基站 ID 非法", "error")
+            messagebox.showerror("坐标写入失败",
+                "命令中的基站 ID 无法解析，整条命令已作废。\n"
+                "请检查输入的 ID 是否为 1~4 位十六进制。",
+                parent=root)
+            return
         label = get_label(uid)
         # Cancel pending timeout
         if getattr(S, "_coord_pending", None) == uid:
@@ -288,12 +298,24 @@ def parse_line(line: str):
             if hasattr(S, "_coord_timeout_id") and S._coord_timeout_id:
                 root.after_cancel(S._coord_timeout_id)
                 S._coord_timeout_id = None
-        reason = parts[2].strip().upper() if len(parts) >= 3 else ""
+        # D6: a batch write is in progress — record the refusal and move on
+        # to the next anchor instead of raising a dialog per anchor.  The
+        # summary is shown once, when the batch finishes.
+        bat = getattr(S, "_coord_batch", None)
+        if bat and uid in bat["want"]:
+            bat["rejected"][uid] = reason or "ERROR"
+            bat["want"].pop(uid, None)
+            set_status(f"坐标写入被拒绝 → {label}: {reason or 'ERROR'}", "error")
+            if not bat["want"]:
+                root.after(0, coord_batch_finish)
+            else:
+                _coord_batch_next()
+            return
         if reason == "RANGE":
             set_status(f"坐标写入被拒绝 → {label}: 坐标超出量程", "error")
             messagebox.showerror("坐标写入失败",
                 f"基站 {label} ({uid})\n\n"
-                "坐标超出有效范围（±327.67 m），未下发到基站。\n"
+                f"坐标超出有效范围（±{COORD_ABS_MAX_M} m），未下发到基站。\n"
                 "请检查输入的坐标数值。",
                 parent=root)
             return
@@ -1465,19 +1487,29 @@ def coord_batch_write(pairs, timeout_ms=20000):
     """Write coordinates to the anchors and wait for the acknowledgements.
 
     pairs : {uid: (x_m, y_m, z_m)}
-    The result is delivered to S._coord_batch_cb as the set of uids that
-    acknowledged.
+    The result is delivered to S._coord_batch_cb as (acked, rejected):
+      acked    : the uids that acknowledged
+      rejected : {uid: reason} — refused by the host (out of range) or by
+                 the gateway / the anchor (COORD_ERR).  D6: before, a
+                 refused anchor simply vanished from the result, so the
+                 caller could not tell "refused" from "timed out".
     """
-    S._coord_batch = {"want": dict(pairs), "ok": {}, "timer": None}
+    S._coord_batch = {"want": dict(pairs), "ok": {}, "rejected": {},
+                      "timer": None}
     S._coord_batch["timer"] = root.after(timeout_ms, coord_batch_finish)
     _coord_batch_next()
 
 
 # The coordinate is shipped to the anchor as a signed 16-bit centimetre
-# value.  Anything beyond +-327.67 m wraps around inside the anchor and
-# places it at a mirrored position, which silently destroys the TDOA
-# solution for the whole zone — so the host refuses it up front.
-COORD_ABS_MAX_M = 327.67
+# value.  Anything beyond the deployment envelope wraps around inside the
+# anchor and places it at a mirrored position, which silently destroys
+# the TDOA solution for the whole zone — so the host refuses it up front.
+#
+# D3 (stability plan): the envelope is now +-300 m on all three layers
+# (host / gateway / anchor).  A wrapped payload cannot be told apart from
+# a legitimate negative coordinate, so the limit has to sit clearly below
+# the int16 range (327.67 m) while staying far above any real site.
+COORD_ABS_MAX_M = 300.0
 
 
 def _coord_range_ok(x, y, z):
@@ -1499,12 +1531,12 @@ def _coord_batch_next():
     x, y, z = bat["want"][uid]
     if not _coord_range_ok(x, y, z):
         # Drop it from the batch and report it — never send a coordinate
-        # the anchor would have to wrap around.
+        # the anchor would have to wrap around.  D6: it goes into the
+        # "rejected" set, so the summary at the end names it instead of
+        # letting it vanish from the result.
         bat["want"].pop(uid, None)
+        bat["rejected"][uid] = "RANGE"
         set_status(f"坐标超量程，未下发 → {get_label(uid)}", "error")
-        messagebox.showerror("坐标写入失败",
-            f"基站 {get_label(uid)} ({uid})\n\n"
-            f"坐标 ({x}, {y}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m）。")
         if not bat["want"]:
             root.after(0, coord_batch_finish)
         else:
@@ -1524,10 +1556,14 @@ def coord_batch_finish():
         except Exception:
             pass
     acked = set(bat["ok"].keys())
+    # D6: the rejected set (refused by the host, by the gateway or by the
+    # anchor) is handed to the caller as well.  What is neither acked nor
+    # rejected is what timed out — the caller can tell the two apart now.
+    rejected = dict(bat.get("rejected", {}))
     cb = getattr(S, "_coord_batch_cb", None)
     S._coord_batch_cb = None
     if cb:
-        cb(acked)
+        cb(acked, rejected)
 
 
 def handle_coordstat(parts):
@@ -3536,16 +3572,29 @@ def build_settings():
             set_status(f"正在组网 — Root=R{root_rank}，参与基站 {len(roster)} 个"
                        f"（槽位顺序 {'→'.join(f'R{r}' for r in roster)}）...", "info")
 
-        def _after_coord_write(acked, diffs, roster, root_rank):
-            """The re-write of the mismatched coordinates is done."""
+        def _after_coord_write(acked, rejected, diffs, roster, root_rank):
+            """The re-write of the mismatched coordinates is done.
+
+            D6: the refused anchors are named with their reason — before,
+            a refusal (out of range, malformed, refused by the anchor)
+            simply made the anchor disappear from the result, and the
+            operator could not tell it apart from a timeout."""
             if not _dlg_alive():
                 return
-            failed = [uid for uid, _exp, _got in diffs if uid not in acked]
-            if failed:
+            rejected = rejected or {}
+            failed = [uid for uid, _exp, _got in diffs
+                      if uid not in acked and uid not in rejected]
+            lines = []
+            for uid, reason in rejected.items():
+                lines.append(f"  {get_label(uid)} ({uid})：被拒绝（{reason}）")
+            for uid in failed:
+                lines.append(f"  {get_label(uid)} ({uid})：没有确认（超时）")
+            if lines:
                 try:
                     messagebox.showwarning("坐标写入未全部成功",
-                        "以下基站没有确认坐标写入：\n\n" +
-                        "\n".join(f"  {get_label(u)} ({u})" for u in failed) +
+                        f"{len(acked)} 个成功，{len(rejected)} 个被拒，"
+                        f"{len(failed)} 个超时：\n\n" +
+                        "\n".join(lines) +
                         "\n\n组网继续，但这些基站可能没有坐标。", parent=dlg)
                 except Exception:
                     pass
@@ -3582,7 +3631,8 @@ def build_settings():
                 rewrite = False
             if rewrite:
                 pairs = {uid: exp for uid, exp, got in diffs}
-                S._coord_batch_cb = lambda acked: _after_coord_write(acked, diffs, roster, root_rank)
+                S._coord_batch_cb = lambda acked, rejected: _after_coord_write(
+                    acked, rejected, diffs, roster, root_rank)
                 set_status(f"正在重新写入 {len(pairs)} 个基站的坐标…", "info")
                 coord_batch_write(pairs)
                 return

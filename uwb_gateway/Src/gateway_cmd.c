@@ -50,6 +50,12 @@ static void gateway_rx_flush(void);
  * error ("static declaration follows non-static declaration"). */
 static int fmt_coord(char *buf, int val_cm);
 
+/* D3/D5: the coordinate-error reporter is defined further down with the
+ * other AT helpers, but the UWB dispatcher above needs it (an anchor may
+ * refuse a coordinate at any time). */
+static void coord_err_report_txt(const char *uid_txt, const char *why);
+static void coord_err_report(uint16_t uid, const char *why);
+
 /* Write 4-digit uppercase hex to buf, return bytes written */
 static int fmt_hex4(char *buf, uint16_t val)
 {
@@ -1032,6 +1038,20 @@ static int gateway_cmd_tx_wait(uint16_t dst, uint8_t cmd_func,
                             }
                             break;
                         }
+                        /* D3: the anchor REFUSED the coordinate (it was out
+                         * of the deployment envelope).  That is a terminal
+                         * answer, not a frame to be forwarded: retrying the
+                         * same command would only be refused again.  It is
+                         * handed to the caller like an ACK, and the caller
+                         * checks the func code of the answer. */
+                        if (rb[9] == FUNC_COORD_ERR && ack_func == FUNC_COORD_ACK) {
+                            ack_ok = 1;
+                            if (ack_buf) {
+                                uint8_t n = (fl < (uint32_t)ack_max) ? (uint8_t)fl : ack_max;
+                                memcpy(ack_buf, rb, n);
+                            }
+                            break;
+                        }
                         /* P1-1: a frame that is NOT the answer we are waiting
                          * for is not thrown away.  The gateway is the only
                          * node that hears the whole grid, and the tag's
@@ -1251,6 +1271,18 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             sout[sp]='\0';
             test_run_info((unsigned char *)sout);
         }
+    }
+    else if (func == FUNC_COORD_ERR)
+    {
+        /* D3: the anchor refused a coordinate write.  When it arrives
+         * outside a waiting window (the gateway had already given up),
+         * report it to the host all the same — a silent refusal would
+         * leave the host believing in a coordinate that was never
+         * stored. */
+        coord_err_report(src_addr,
+                         (len > (uint16_t)GW_HDR_LEN &&
+                          frame[GW_HDR_LEN] == GW_COORD_ERR_REASON_FORMAT)
+                             ? "FORMAT" : "RANGE");
     }
     else if (func == FUNC_DL_POS_REPORT)
     {
@@ -1733,6 +1765,32 @@ static uint16_t parse_uid(const char *s)
     return val;
 }
 
+/* Strict uid parser (D5, stability plan).
+ *
+ * parse_uid() above accepts ANY junk and returns 0 for it — a broken uid
+ * in an AT command therefore produced an error report about device 0000,
+ * which does not exist.  This one tells the caller whether the field was
+ * a valid uid at all: 1..4 hex digits and nothing else. */
+static int parse_uid_checked(const char *s, uint16_t *out)
+{
+    uint16_t val = 0;
+    int n = 0;
+    while (*s && *s != ',' && *s != ' ' && *s != '\r' && *s != '\n') {
+        char c = *s++;
+        uint16_t d;
+        if      (c >= '0' && c <= '9') d = (uint16_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint16_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint16_t)(c - 'A' + 10);
+        else return 0;                       /* not a hex digit at all */
+        val = (uint16_t)((val << 4) | d);
+        n++;
+        if (n > 4) return 0;                 /* too long for a uid       */
+    }
+    if (n == 0) return 0;
+    if (out) *out = val;
+    return 1;
+}
+
 static int parse_int(const char *s)
 {
     int val = 0, neg = 0;
@@ -1745,9 +1803,13 @@ static int parse_int(const char *s)
  * 16-bit value in centimetres, so anything beyond +-32767 cm would wrap
  * around (e.g. 40000 cm → -25536 cm) and silently move the anchor to the
  * wrong side of the site — poisoning the whole zone's TDOA solution.
- * The host works in metres; 327.67 m is a generous site radius for a
- * grain silo and is far above anything a user can type by accident. */
-#define GW_COORD_ABS_MAX_CM 32767
+ *
+ * D3 (stability plan): the anchor now refuses an out-of-range coordinate
+ * itself, and a wrapped payload cannot be told apart from a legitimate
+ * negative one — so all three layers (host, gateway, anchor) use the SAME
+ * deployment envelope: +-300 m.  It is far below the int16 range (so a
+ * wrapped value is always caught) and far above any real site. */
+#define GW_COORD_ABS_MAX_CM 30000
 
 /* Parse coordinate — returns cm units.
  * Accepts optional decimal point with up to 2 fractional digits.
@@ -1776,8 +1838,13 @@ static int parse_coord(const char *s, int *ok)
             frac_digits++;
             s++;
         }
-        /* skip any remaining fractional digits beyond 2 */
-        while (*s >= '0' && *s <= '9') s++;
+        /* D4 (stability plan): more than two fractional digits is an
+         * ERROR, not something to swallow.  "2.345" used to become 2.34
+         * silently — the user believes the anchor was placed at 2.345 m
+         * while it sits 5 mm away, and a coordinate frame that is off by
+         * "a little" is exactly the fault this plan is about.  The
+         * caller turns this into COORD_ERR,FORMAT. */
+        if (*s >= '0' && *s <= '9') { if (ok) *ok = 0; return 0; }
     }
     /* Normalize: if only 1 fractional digit, scale to 2 digits */
     if (frac_digits == 1) frac *= 10;
@@ -1787,18 +1854,30 @@ static int parse_coord(const char *s, int *ok)
 
 /* Report a coordinate-write rejection to the host.
  * Format: "+COORD_ERR,<uid>,<RANGE|FORMAT>" — the uid stays in field 1
- * so the existing host dispatcher keeps working. */
-static void coord_err_report(uint16_t uid, const char *why)
+ * so the existing host dispatcher keeps working.
+ *
+ * D5: when the uid of the command itself is broken there is no device to
+ * point at, so the uid field carries a "-" placeholder and the host treats
+ * the WHOLE command as invalid. */
+static void coord_err_report_txt(const char *uid_txt, const char *why)
 {
     char err[40];
     int pos = 0, i;
     err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
     err[pos++]='_'; err[pos++]='E'; err[pos++]='R'; err[pos++]='R'; err[pos++]=',';
-    pos += fmt_hex4(&err[pos], uid);
+    for (i = 0; uid_txt[i] && i < 6; i++) err[pos++] = uid_txt[i];
     err[pos++]=',';
     for (i = 0; why[i] && i < 8; i++) err[pos++] = why[i];
     err[pos++]='\r'; err[pos++]='\n'; err[pos]='\0';
     test_run_info((unsigned char *)err);
+}
+
+static void coord_err_report(uint16_t uid, const char *why)
+{
+    char hex[6];
+    fmt_hex4(hex, uid);
+    hex[4] = '\0';
+    coord_err_report_txt(hex, why);
 }
 
 /* Format coordinate (cm) as meters string with 2 fractional digits.
@@ -1968,7 +2047,14 @@ static void gateway_coord_write(const char *cmd)
     if (*p != ',') return; p++;
     z = parse_coord(p, &okz);
 
-    dst = parse_uid(uid_str);
+    /* D5 (stability plan): a broken uid must not be reported as device
+     * 0000 — there is no such device and the host cannot tell which base
+     * station the complaint is about.  The whole command is invalid, so
+     * the uid field carries a "-" placeholder. */
+    if (!parse_uid_checked(uid_str, &dst)) {
+        coord_err_report_txt("-", "FORMAT");
+        return;
+    }
 
     /* Malformed field — refuse the write instead of pushing a garbage
      * coordinate into the anchor. */
@@ -1988,7 +2074,9 @@ static void gateway_coord_write(const char *cmd)
 
     {
         uint8_t payload[8];
+        uint8_t rbuf[32];
         int ack_ok = 0;
+        int refused = 0;
 #ifdef FUSION_DOWNLINK_MODE
         dl_set_anchor_coord((uint8_t)dst, (int16_t)x, (int16_t)y, (int16_t)z);
 #endif
@@ -2023,14 +2111,23 @@ static void gateway_coord_write(const char *cmd)
          * The host refuses to write a coordinate while the network is
          * running (P1-1, host side), so this path is used while the grid
          * is idle. */
-        ack_ok = gateway_send_cmd_wait_ack(dst, FUNC_COORD_WRITE,
-                                           payload, 8,
-                                           FUNC_COORD_ACK,
-                                           GW_COORD_ACK_WINDOW_MS,
-                                           GW_COORD_ACK_RETRIES,
-                                           GW_SLOT_PERIOD_MS);
+        ack_ok = gateway_cmd_tx_wait(dst, FUNC_COORD_WRITE,
+                                     payload, 8,
+                                     FUNC_COORD_ACK,
+                                     GW_COORD_ACK_WINDOW_MS,
+                                     GW_COORD_ACK_RETRIES,
+                                     GW_SLOT_PERIOD_MS,
+                                     rbuf, (int)sizeof(rbuf));
 
-        if (ack_ok) send_coord_ack(dst, x, y, z);
+        /* D3: the anchor may refuse the coordinate itself (its own range
+         * check).  Report the refusal to the host instead of pretending
+         * the write timed out. */
+        if (ack_ok && rbuf[9] == FUNC_COORD_ERR) {
+            refused = 1;
+            coord_err_report(dst, (rbuf[GW_HDR_LEN] == GW_COORD_ERR_REASON_FORMAT)
+                                   ? "FORMAT" : "RANGE");
+        }
+        else if (ack_ok) send_coord_ack(dst, x, y, z);
         else { char err[24]; int pos = 0;
             err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
             err[pos++]='_'; err[pos++]='E'; err[pos++]='R'; err[pos++]='R'; err[pos++]=',';
@@ -2049,7 +2146,7 @@ static void gateway_coord_write(const char *cmd)
             _dxp += fmt_str(&_dx[_dxp], ",");
             _dxp += fmt_coord(&_dx[_dxp], z);
             _dxp += fmt_str(&_dx[_dxp], "),");
-            _dx[_dxp++] = ack_ok ? 'O' : 'F';
+            _dx[_dxp++] = (ack_ok && !refused) ? 'O' : 'F';
             _dx[_dxp++] = '\r'; _dx[_dxp++] = '\n'; _dx[_dxp] = '\0';
             test_run_info((unsigned char *)_dx);
         }
