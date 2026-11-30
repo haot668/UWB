@@ -249,7 +249,7 @@ static struct {
     uint64_t ref_tx_raw;      /* last raw 40-bit value (wrap detection)       */
     uint64_t ref_local_ts;    /* our SYS_TIME when that frame arrived          */
     uint64_t base_origin;     /* cycle origin in OUR clock (ref ts mapped)     */
-    uint64_t base_local_time; /* our SYS_TIME when that beacon was received     */
+    uint64_t base_local_time; /* cycle-count epoch in OUR clock (= base_origin) */
     uint32_t ref_rx_ms;       /* SysTick when we received that beacon           */
     uint8_t  ref_slot;        /* reference's slot index (normally 0)            */
     bool     have_ref;        /* true once we've received a reference beacon   */
@@ -263,6 +263,24 @@ static uint64_t s_zone_grid_base = 0;
 /* Last grid instant (local clock) at which we actually transmitted.
  * Used to guarantee at most ONE transmission per TDMA cycle. */
 static uint64_t s_last_tx_target = 0;
+
+/* The ACTUAL grid period in OUR clock domain.
+ *
+ * Reference: the nominal period (DL_TIMESYNC_PERIOD_UUS x UUS_TO_DWT_TIME).
+ * Member:    period x factor (our clock rate relative to the reference's).
+ *
+ * The "at most one transmission per cycle" guard and the "wake up for the
+ * next grid instant" estimate MUST use this, not the nominal period: with a
+ * nominal period the guard compares a member's local grid instant against a
+ * threshold that is derived from a different clock domain.  It happens to be
+ * harmless today (the factor is clamped to (0.5, 2.0) and a cycle is 50 ms,
+ * so the two candidates stay far apart), but it is a silent trap: widening
+ * the clamp or redefining the period's meaning would turn it into "two
+ * beacons in one cycle" or "one cycle silently skipped".
+ *
+ * 0 = not known yet (no grid target computed); the callers then fall back to
+ * the nominal period. */
+static uint64_t s_grid_period = 0;
 
 /* Extended (64-bit) local SYS_TIME — the DW3000 counter wraps every ~17 s. */
 static uint64_t s_sys_time_ext = 0;
@@ -1005,6 +1023,9 @@ static bool tdma_grid_target(uint64_t *target_out, uint16_t *cycle_out)
             tgt += period;
             cyc = (uint16_t)(cyc + 1u);
         }
+        /* The reference owns the zone's grid: its cycle length IS the
+         * nominal period. */
+        s_grid_period = period;
         *target_out = tgt;
         *cycle_out  = cyc;
         return true;
@@ -1027,6 +1048,12 @@ static bool tdma_grid_target(uint64_t *target_out, uint16_t *cycle_out)
     if (!(f > 0.5 && f < 2.0)) f = 1.0;
     uint64_t period_local = (uint64_t)((double)period * f);
     if (period_local == 0) period_local = period;
+
+    /* A member's grid cycle is measured in ITS OWN clock: one reference cycle
+     * lasts period_local here, not period.  Publish it so the one-TX-per-cycle
+     * guard and the next-cycle wake-up estimate work in the same domain as
+     * the target instant they compare against. */
+    s_grid_period = period_local;
 
     uint64_t now = now_sys_ext();
     if (now < g_tdma_ref.base_local_time) return false;
@@ -1087,8 +1114,13 @@ static bool tdma_may_tx(uint64_t *target_out, uint16_t *cycle_out)
     if (!tdma_grid_target(target_out, cycle_out)) return false;
 
     /* At most one transmission per TDMA round: the grid instant of the round
-     * we already used must not be reused. */
-    uint64_t period = (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
+     * we already used must not be reused.  The threshold is HALF of the
+     * ACTUAL grid period (s_grid_period), not of the nominal one: a member's
+     * cycle is period x factor in its own clock, and comparing against a
+     * period taken from another clock domain is exactly the kind of silent
+     * mismatch that later turns into "two beacons in one cycle". */
+    uint64_t period = s_grid_period ? s_grid_period
+                   : (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
     if (s_last_tx_target != 0 && *target_out <= s_last_tx_target + period / 2u) {
         return false;   /* this round was already transmitted */
     }
@@ -2024,6 +2056,7 @@ static void anchor_handle_network_start(const uint8_t *rx_buf, uint32_t frame_le
      * defines the cycle origin, so a fresh zone needs a fresh origin. */
     s_zone_grid_base = 0;
     s_last_tx_target = 0;
+    s_grid_period = 0;
     g_tdma_ref.have_ref = false;
     g_tdma_ref.ref_cycle_id = 0;
     g_tdma_ref.ref_tx_ts = 0;
@@ -2485,7 +2518,26 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
             uint64_t dtx = (uint64_t)s_tx_delay_dtu;
             if (dtx < g_tdma_ref.base_origin) g_tdma_ref.base_origin -= dtx;
         }
-        g_tdma_ref.base_local_time = now_local;
+        /* The cycle counter MUST be counted from the same instant as the
+         * target instant.
+         *
+         * base_origin is the grid instant (the reference's beacon instant
+         * with the DS-TWR propagation delay, the reference's departure error
+         * and our own device delay taken off) — it lives in the grid's time
+         * domain.  The cycle index is computed as (now - base_local_time) /
+         * period_local, so base_local_time has to live in the SAME domain:
+         * using "the SYS_TIME at which we parsed the frame" (now_local) mixes
+         * two different instants and shifts the cycle index by
+         * (base_local_time - base_origin) — the DS-TWR propagation delay
+         * (~2.1e6 DTU for a 100 m path) plus the parse latency.
+         *
+         * The shift is small (≈6.9e-4 of a cycle, ≈34 µs ≈ 7 mm of path) and
+         * the "the instant has passed → take the next one" bump absorbs it, so
+         * today the two are equivalent — but the mismatch is a semantic trap:
+         * change the bump rule or turn one of the corrections into an addition
+         * and it becomes a whole 50 ms cycle of misalignment, which destroys
+         * every TDOA in the zone.  Same source, same domain. */
+        g_tdma_ref.base_local_time = g_tdma_ref.base_origin;
 
         /* DS-TWR: remember the instant we received this frame and the cycle
          * id it carried — the Root needs both to close the round trip with
@@ -2512,6 +2564,50 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
                         (long)err, (double)err * CM_PER_DTU_F,
                         (unsigned long)(s_twr_corr_valid ? s_twr_corr_dtu : 0));
                 DBG_PRINT(dbg);
+
+                /* Grid epoch diagnostic (P1-D).
+                 *
+                 * dom  = base_local_time - base_origin.  Must be 0: it is the
+                 *        distance between the two epochs the cycle index and
+                 *        the target instant are counted from.  Any non-zero
+                 *        value means the two domains drifted apart again.
+                 * k    = the cycle index derived from now.  Must increase
+                 *        monotonically, one step per cycle.
+                 * tgt  = the grid instant of the current cycle (origin + k*P
+                 *        + our slot offset).  (tgt - now) must stay inside
+                 *        [-P, +slot] and advance by one whole cycle each
+                 *        round; if it jumps between two values exactly one
+                 *        period apart, the "instant has passed" bump is
+                 *        compensating a cycle slip — worth a look at the
+                 *        factor estimate. */
+                {
+                    uint64_t gp = s_grid_period ? s_grid_period
+                                 : ((uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME);
+                    uint64_t now_dbg = now_sys_ext();
+                    int64_t  dom_dbg = (int64_t)(g_tdma_ref.base_local_time
+                                                - g_tdma_ref.base_origin);
+                    uint64_t k_dbg = 0;
+                    if (gp && now_dbg >= g_tdma_ref.base_local_time) {
+                        k_dbg = (now_dbg - g_tdma_ref.base_local_time) / gp;
+                    }
+                    double f_dbg = 1.0;
+                    const AnchorClockSync *sd = ref_sync();
+                    if (sd && sd->update_count >= 3) f_dbg = sd->factor;
+                    if (!(f_dbg > 0.5 && f_dbg < 2.0)) f_dbg = 1.0;
+                    uint64_t slot_off_dbg = (uint64_t)((double)((uint64_t)g_anchor.my_slot_idx
+                                             * ANCHOR_SLOT_DTU_US * UUS_TO_DWT_TIME) * f_dbg);
+                    uint64_t tgt_dbg = g_tdma_ref.base_origin + k_dbg * gp + slot_off_dbg;
+                    /* Only the DIFFERENCES are printed: the absolute DTU
+                     * stamps are 40+ bit and armcc's `unsigned long` is 32
+                     * bit, so printing them raw would truncate into
+                     * nonsense.  (tgt - now) is small and exact. */
+                    long dlt_dbg = (long)(int64_t)(tgt_dbg - now_dbg);
+                    char dbg2[96];
+                    sprintf(dbg2, "GRID k=%lu dom=%ld dlt=%ld slot=%u\r\n",
+                            (unsigned long)k_dbg, (long)dom_dbg, dlt_dbg,
+                            (unsigned)g_anchor.my_slot_idx);
+                    DBG_PRINT(dbg2);
+                }
             }
         }
     }
@@ -3123,8 +3219,11 @@ static void anchor_loop(void)
             if (t < wake_at) wake_at = t;
         } else if (!tx_armed && s_last_tx_target != 0) {
             /* No slot for this cycle — keep listening until the next grid
-             * instant so we do not leave a hole in the cycle. */
-            uint64_t period = (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
+             * instant so we do not leave a hole in the cycle.  The cycle
+             * length is the ACTUAL grid period of this anchor's clock
+             * domain (see s_grid_period), not the nominal one. */
+            uint64_t period = s_grid_period ? s_grid_period
+                           : (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
             uint64_t t = s_last_tx_target + period;
             if (t > ANCHOR_TX_LEAD_DTU && (t - ANCHOR_TX_LEAD_DTU) < wake_at) {
                 wake_at = t - ANCHOR_TX_LEAD_DTU;
@@ -3393,6 +3492,8 @@ static int anchor_init(void)
     g_tdma_ref.ref_cycle_id = 0;
     g_tdma_ref.base_origin = 0;
     g_tdma_ref.base_local_time = 0;
+    s_last_tx_target = 0;
+    s_grid_period = 0;
     s_zone_grid_base = 0;
 
     /* Manual network state: start in NET_IDLE (silent, waiting for Gateway command) */
