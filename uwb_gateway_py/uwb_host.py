@@ -172,8 +172,10 @@ class State:
         # (rate at which the low rank hears the high rank,
         #  rate at which the high rank hears the low rank,
         #  age of the last frame in either direction, ms,
-        #  when the host received the line).
-        self.link_matrix: dict[tuple[int, int], tuple[int, int, int, float]] = {}
+        #  when the host received the line,
+        #  P1-2: the gateway's bidirectional verdict — 0 = synced,
+        #  1 = the edge is NOT good enough to carry the time axis).
+        self.link_matrix: dict[tuple[int, int], tuple[int, int, int, float, int]] = {}
         # P1-1: the TWTT edges.  Key = (the anchor that measured, the peer);
         # value = (clock phase Ω in DTU, one-way delay p in DTU, when the
         # host received the line).  The anchor carries ONE edge per beacon
@@ -2225,6 +2227,13 @@ def handle_link(parts):
         d["beacon_rate"] = rate
 
 
+# P1-2: the bidirectional gate (the firmware's constant, see
+# shared/shared_data/downlink_protocol.h: DL_LINK_BI_RATE_MIN_PCT).  An edge
+# is only good enough to carry the zone's time axis when BOTH directions
+# carry at least this share of the frames.
+LINK_BI_RATE_MIN_PCT = 85
+
+
 def handle_linkm(parts):
     """+LINKM,<a>,<b>,<a<-b>,<b<-a>,<age_ms> — one link of the matrix.
 
@@ -2243,6 +2252,10 @@ def handle_linkm(parts):
         r_ab = int(parts[3].strip())
         r_ba = int(parts[4].strip())
         age = int(parts[5].strip()) if len(parts) >= 6 else 0
+        # P1-2: the gateway's verdict on the bidirectional gate.  An older
+        # gateway does not send it — then the host applies the same
+        # threshold itself.
+        synced = int(parts[6].strip()) if len(parts) >= 7 else None
     except (ValueError, IndexError):
         return
     if a == b:
@@ -2255,7 +2268,10 @@ def handle_linkm(parts):
         key, r_lo, r_hi = (b, a), r_ba, r_ab
     r_lo = max(0, min(100, r_lo))
     r_hi = max(0, min(100, r_hi))
-    S.link_matrix[key] = (r_lo, r_hi, age, time.time())
+    if synced is None:
+        synced = 0 if (r_lo >= LINK_BI_RATE_MIN_PCT
+                       and r_hi >= LINK_BI_RATE_MIN_PCT) else 1
+    S.link_matrix[key] = (r_lo, r_hi, age, time.time(), synced)
 
 
 # P1-1: the DTU conversions (the firmware's constants, see
@@ -2374,6 +2390,13 @@ def show_link_matrix():
                 r = link_rate(a, b)
                 txt = "?" if r is None else str(r)
                 bg, fg = _link_cell_color(r)
+                # P1-2: an edge that fails the bidirectional gate is
+                # marked, whatever its rate looks like: it must not be
+                # used to carry the zone's time axis.
+                e = S.link_matrix.get((a, b) if a < b else (b, a))
+                if e is not None and e[4] and time.time() - e[3] <= 5.0:
+                    txt = "✗" + txt
+                    bg, fg = "#fbdcdc", "#a32626"
             tk.Label(tbl, text=txt, bg=bg, fg=fg, width=7,
                      font=("Consolas", 9)).grid(row=i + 1, column=j + 1,
                                                padx=2, pady=2)
@@ -2382,13 +2405,14 @@ def show_link_matrix():
     tk.Label(body, text="单向链路（★ = 轴锚）", bg=C["bg"], fg=C["text"],
              font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(14, 4))
     notes = []
+    unsynced = []
     for x in range(len(roster)):
         for y in range(x + 1, len(roster)):
             a, b = roster[x], roster[y]
             e = S.link_matrix.get((a, b))
             if e is None:
                 continue
-            r_ab, r_ba, age, ts = e
+            r_ab, r_ba, age, ts, synced = e
             if time.time() - ts > 5.0:
                 continue        # stale line
             if r_ab >= 90 and r_ba < 10:
@@ -2399,12 +2423,30 @@ def show_link_matrix():
                 notes.append(f"R{a} ↔ R{b} 双向不通")
             if age >= 999999:
                 notes.append(f"R{a} ↔ R{b} 已 {age} ms 没有收到任何一帧")
+            # P1-2: the bidirectional gate.
+            if synced:
+                unsynced.append(
+                    f"R{a} ↔ R{b} 未同步（双向率 {r_ab}% / {r_ba}%，"
+                    f"门限 {LINK_BI_RATE_MIN_PCT}%）— 不得用于时间轴合成")
     if notes:
         for n in notes:
             tk.Label(body, text="• " + n, bg=C["bg"], fg=C["red"],
                      font=("Segoe UI", 9), anchor="w").pack(fill="x")
     else:
         tk.Label(body, text="• 没有单向或不通的链路", bg=C["bg"], fg=C["green"],
+                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
+
+    # P1-2: the unsynced edges — the ones the zone's time axis must not
+    # be built on.
+    tk.Label(body, text=f"未同步链路（双向率门限 {LINK_BI_RATE_MIN_PCT}%）",
+             bg=C["bg"], fg=C["text"],
+             font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(14, 4))
+    if unsynced:
+        for n in unsynced:
+            tk.Label(body, text="• " + n, bg=C["bg"], fg=C["red"],
+                     font=("Segoe UI", 9), anchor="w").pack(fill="x")
+    else:
+        tk.Label(body, text="• 所有链路都满足双向率门限", bg=C["bg"], fg=C["green"],
                  font=("Segoe UI", 9), anchor="w").pack(fill="x")
 
     lg = tk.Frame(body, bg=C["bg"])

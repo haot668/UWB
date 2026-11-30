@@ -501,6 +501,13 @@ static void gw_link_record(int ridx, uint16_t mask)
  * <a<-b> is the percentage of a's beacons in which a HEARD b (so 100 means
  * "a always hears b"); <b<-a> is the same the other way round.  <age_ms> is
  * how long ago the last frame was heard in EITHER direction (999999 = never).
+ *
+ * P1-2 appends a 7th field: the bidirectional gate.  0 = the edge is good
+ * enough to carry the zone's time axis, 1 = it is NOT.  An edge only
+ * qualifies when BOTH directions carry at least DL_LINK_BI_RATE_MIN_PCT
+ * (85%) of the frames — a one-way link cannot be part of a clock
+ * composition, and that is exactly the failure the whole stability plan is
+ * about.
  */
 static void gw_link_report(void)
 {
@@ -509,9 +516,9 @@ static void gw_link_report(void)
     if (gw_net_roster_n <= 1) return;
     for (a = 0; a < gw_net_roster_n; a++) {
         for (b = a + 1; b < gw_net_roster_n; b++) {
-            int ab = 0, ba = 0;
+            int ab = 0, ba = 0, synced;
             uint32_t la, lb, last, age;
-            char out[64];
+            char out[72];
             int pos = 0;
             if (gw_link_seen[a] == 0 && gw_link_seen[b] == 0) continue;
             if (gw_link_seen[a] > 0)
@@ -522,6 +529,8 @@ static void gw_link_report(void)
             lb = gw_link_last[b][a];
             last = (la > lb) ? la : lb;
             age = last ? (uint32_t)(now_ms - last) : 999999u;
+            synced = (ab >= (int)DL_LINK_BI_RATE_MIN_PCT
+                      && ba >= (int)DL_LINK_BI_RATE_MIN_PCT) ? 0 : 1;
             out[pos++]='+'; out[pos++]='L'; out[pos++]='I'; out[pos++]='N';
             out[pos++]='K'; out[pos++]='M'; out[pos++]=',';
             pos += fmt_dec(&out[pos], (int)gw_net_roster[a]);
@@ -533,6 +542,8 @@ static void gw_link_report(void)
             pos += fmt_dec(&out[pos], ba);
             out[pos++]=',';
             pos += fmt_dec(&out[pos], (int)age);
+            out[pos++]=',';
+            pos += fmt_dec(&out[pos], synced);
             out[pos]='\0';
             test_run_info((unsigned char *)out);
         }
