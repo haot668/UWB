@@ -342,6 +342,199 @@ static uint16_t gw_net_root = 0;
 static uint16_t gw_net_present = 0;
 static int      gw_net_present_valid = 0;
 
+/* P0-1 (stability plan): the presence bitmap now comes from EVERY member,
+ * not only from the zone's axis anchor.
+ *
+ * The old design had ONE source: the axis anchor's bitmap.  When the axis
+ * anchor went quiet the bitmap froze at its last value and the host went
+ * on believing the network was complete — the failure mode was invisible
+ * exactly when it mattered.
+ *
+ * Now every member publishes the bitmap of the members it has heard, and
+ * the gateway keeps ONE ENTRY PER REPORTER (with the time of its last
+ * frame).  The union over the reporters that are still fresh is the
+ * zone's presence: an anchor counts as present as long as ANY member of
+ * the zone can hear it.  A reporter that stops sending expires after
+ * DL_PRESENCE_TIMEOUT_MS, so its bits fall out of the union — that is how
+ * a member that really left is detected.
+ *
+ * The axis anchor's OWN view is kept separately (gw_net_axis_present):
+ * "the axis anchor cannot hear R5" is a different fact from "R5 is gone",
+ * and the host needs both. */
+typedef struct {
+    uint16_t addr;
+    uint16_t mask;
+    uint32_t last_ms;
+    uint8_t  used;
+} gw_presence_src_t;
+
+static gw_presence_src_t gw_presence[NET_MAX_PARTICIPANTS];
+static uint16_t gw_net_axis_present = 0;
+static int      gw_net_axis_present_valid = 0;
+
+/* P0-2: the link matrix (see below). */
+static void gw_link_reset(void);
+
+/* Record the presence bitmap of one reporter (P0-1). */
+static void gw_presence_record(uint16_t addr, uint16_t mask)
+{
+    int i, free_slot = -1;
+    uint32_t now_ms = HAL_GetTick();
+    for (i = 0; i < NET_MAX_PARTICIPANTS; i++) {
+        if (gw_presence[i].used && gw_presence[i].addr == addr) {
+            gw_presence[i].mask = mask;
+            gw_presence[i].last_ms = now_ms;
+            return;
+        }
+        if (!gw_presence[i].used && free_slot < 0) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        gw_presence[free_slot].used = 1;
+        gw_presence[free_slot].addr = addr;
+        gw_presence[free_slot].mask = mask;
+        gw_presence[free_slot].last_ms = now_ms;
+    }
+}
+
+/* The zone's presence: the union over the reporters that are still fresh.
+ * A reporter that has been quiet for longer than DL_PRESENCE_TIMEOUT_MS
+ * no longer counts — that is how a member that really left disappears
+ * from the union (and not before). */
+static uint16_t gw_presence_union(void)
+{
+    uint16_t uni = 0;
+    uint32_t now_ms = HAL_GetTick();
+    int i;
+    for (i = 0; i < NET_MAX_PARTICIPANTS; i++) {
+        if (!gw_presence[i].used) continue;
+        if ((int32_t)(now_ms - gw_presence[i].last_ms)
+            > (int32_t)DL_PRESENCE_TIMEOUT_MS) {
+            /* the reporter fell silent — drop its view */
+            gw_presence[i].used = 0;
+            continue;
+        }
+        uni |= gw_presence[i].mask;
+    }
+    return uni;
+}
+
+/* Forget every reporter (a new network starts with a clean slate). */
+static void gw_presence_reset(void)
+{
+    int i;
+    for (i = 0; i < NET_MAX_PARTICIPANTS; i++) gw_presence[i].used = 0;
+    gw_net_present_valid = 0;
+    gw_net_present = 0;
+    gw_net_axis_present_valid = 0;
+    gw_net_axis_present = 0;
+    gw_link_reset();
+}
+
+/* ---------------------------------------------------------------------------
+ * P0-2 (stability plan): the link matrix.
+ *
+ * Every member publishes the bitmap of the members it has heard (P0-1), so
+ * the gateway already sees, for every reporter, WHICH members that reporter
+ * hears.  That is the reception side of the matrix — the plan's rx_from[8]
+ * and last_rx_ms[8] — and it comes for free with the presence bitmap, so
+ * no new frame type and no anchor-side change is needed.
+ *
+ * The other direction is the same fact seen from the other end: "member m
+ * hears reporter r" is the reception rate of r AT m.  A link whose two
+ * directions differ is a ONE-WAY link: the anchor can hear the zone, but
+ * the zone cannot hear it.  That asymmetry is exactly the failure the
+ * stability plan is about, and it was invisible until now.
+ *
+ * The counters form a one-second sliding window: every report resets the
+ * window, so a rate is "of the last second".
+ *
+ * Indexing: both the reporter and the member are addressed by their ROSTER
+ * index (bit N of the bitmap == roster[N]), which is the same numbering
+ * the presence bitmap uses on every anchor. */
+static uint16_t gw_link_seen[NET_MAX_PARTICIPANTS];
+static uint16_t gw_link_hit[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
+static uint32_t gw_link_last[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
+
+static void gw_link_reset(void)
+{
+    int i, j;
+    for (i = 0; i < NET_MAX_PARTICIPANTS; i++) {
+        gw_link_seen[i] = 0;
+        for (j = 0; j < NET_MAX_PARTICIPANTS; j++) {
+            gw_link_hit[i][j] = 0;
+            gw_link_last[i][j] = 0;
+        }
+    }
+}
+
+/* One bitmap of one reporter: count it and count its members. */
+static void gw_link_record(int ridx, uint16_t mask)
+{
+    uint32_t now_ms = HAL_GetTick();
+    int m;
+    if (ridx < 0 || ridx >= NET_MAX_PARTICIPANTS) return;
+    gw_link_seen[ridx]++;
+    for (m = 0; m < gw_net_roster_n && m < NET_MAX_PARTICIPANTS; m++) {
+        if (mask & (uint16_t)(1u << m)) {
+            gw_link_hit[ridx][m]++;
+            gw_link_last[ridx][m] = now_ms;
+        }
+    }
+}
+
+/* The 1 Hz report: one line per unordered pair.
+ *
+ *   +LINKM,<a>,<b>,<a<-b>,<b<-a>,<age_ms>
+ *
+ * ("+LINKM", not "+LINK" — "+LINK" is already the beacon-rate line of a
+ * single anchor.)
+ *
+ * <a<-b> is the percentage of a's beacons in which a HEARD b (so 100 means
+ * "a always hears b"); <b<-a> is the same the other way round.  <age_ms> is
+ * how long ago the last frame was heard in EITHER direction (999999 = never).
+ */
+static void gw_link_report(void)
+{
+    int a, b;
+    uint32_t now_ms = HAL_GetTick();
+    if (gw_net_roster_n <= 1) return;
+    for (a = 0; a < gw_net_roster_n; a++) {
+        for (b = a + 1; b < gw_net_roster_n; b++) {
+            int ab = 0, ba = 0;
+            uint32_t la, lb, last, age;
+            char out[64];
+            int pos = 0;
+            if (gw_link_seen[a] == 0 && gw_link_seen[b] == 0) continue;
+            if (gw_link_seen[a] > 0)
+                ab = (int)((uint32_t)gw_link_hit[a][b] * 100u / gw_link_seen[a]);
+            if (gw_link_seen[b] > 0)
+                ba = (int)((uint32_t)gw_link_hit[b][a] * 100u / gw_link_seen[b]);
+            la = gw_link_last[a][b];
+            lb = gw_link_last[b][a];
+            last = (la > lb) ? la : lb;
+            age = last ? (uint32_t)(now_ms - last) : 999999u;
+            out[pos++]='+'; out[pos++]='L'; out[pos++]='I'; out[pos++]='N';
+            out[pos++]='K'; out[pos++]='M'; out[pos++]=',';
+            pos += fmt_dec(&out[pos], (int)gw_net_roster[a]);
+            out[pos++]=',';
+            pos += fmt_dec(&out[pos], (int)gw_net_roster[b]);
+            out[pos++]=',';
+            pos += fmt_dec(&out[pos], ab);
+            out[pos++]=',';
+            pos += fmt_dec(&out[pos], ba);
+            out[pos++]=',';
+            pos += fmt_dec(&out[pos], (int)age);
+            out[pos]='\0';
+            test_run_info((unsigned char *)out);
+        }
+    }
+    /* the window is over — start a new one */
+    for (a = 0; a < NET_MAX_PARTICIPANTS; a++) {
+        gw_link_seen[a] = 0;
+        for (b = 0; b < NET_MAX_PARTICIPANTS; b++) gw_link_hit[a][b] = 0;
+    }
+}
+
 /* The roster members that are really ON THE GRID, as a bitmap over the
  * roster order (bit N = roster[N]).
  *
@@ -891,6 +1084,16 @@ void gateway_check_timeout(void)
         if ((uint32_t)(now - last_gw_hb) >= 5000u) {
             last_gw_hb = now;
             test_run_info((unsigned char *)"+ONLINE,GW01,GATEWAY,0");
+        }
+    }
+
+    /* P0-2: the 1 Hz link matrix report.  One line per unordered pair of
+     * roster members, with the reception rate in both directions. */
+    {
+        static uint32_t last_link_ms = 0;
+        if ((uint32_t)(now - last_link_ms) >= 1000u) {
+            last_link_ms = now;
+            gw_link_report();
         }
     }
 
@@ -1707,23 +1910,39 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             }
         }
 
-        /* P1-1: the Root publishes a presence bitmap over the roster it was
-         * given in NETWORK_START.  Compare it with our copy of the roster and
-         * report the members that are still missing — that is the only way to
-         * detect an anchor that never joined (one-way link, out of range). */
-        if (gw_net_roster_n > 0 && src_addr == gw_net_root &&
-            len >= (uint16_t)(DL_TS_PRESENT_IDX + 2))
+        /* P1-1 / P0-1: the presence bitmap over the roster.  EVERY member
+         * publishes it now (not only the axis anchor), and the gateway
+         * takes the UNION over the reporters that are still fresh.
+         *
+         * The union is what the host gets as +NETMISS: "these roster
+         * members are missing" = nobody in the zone can hear them.
+         *
+         * The axis anchor's OWN view is reported separately as +NETAXIS:
+         * "the axis anchor cannot hear R5" is a different fact from "R5 is
+         * gone" — the first is a link problem around the axis, the second
+         * is a real absence.  The host needs both to tell a degraded zone
+         * from a broken one. */
+        if (gw_net_roster_n > 0 && len >= (uint16_t)(DL_TS_PRESENT_IDX + 2))
         {
             uint16_t mask = (uint16_t)(frame[DL_TS_PRESENT_IDX] |
                         ((uint16_t)frame[DL_TS_PRESENT_IDX + 1] << 8));
-            if (!gw_net_present_valid || mask != gw_net_present)
+            uint16_t uni;
+
+            gw_presence_record(src_addr, mask);
+            /* P0-2: the same bitmap is the reception side of the link
+             * matrix — the gateway already hears it, so the matrix costs
+             * no extra uplink. */
+            gw_link_record(gw_net_roster_index(src_addr), mask);
+            uni = gw_presence_union();
+
+            if (!gw_net_present_valid || uni != gw_net_present)
             {
                 uint16_t missing[NET_MAX_PARTICIPANTS];
                 int miss_n = 0, i2;
-                gw_net_present = mask;
+                gw_net_present = uni;
                 gw_net_present_valid = 1;
                 for (i2 = 0; i2 < gw_net_roster_n; i2++) {
-                    if ((mask & (uint16_t)(1u << i2)) == 0)
+                    if ((uni & (uint16_t)(1u << i2)) == 0)
                         missing[miss_n++] = gw_net_roster[i2];
                 }
                 {
@@ -1741,6 +1960,36 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                     }
                     out[pos]='\0';
                     test_run_info((unsigned char *)out);
+                }
+            }
+
+            /* The axis anchor's own view (P0-1). */
+            if (src_addr == gw_net_root) {
+                if (!gw_net_axis_present_valid || mask != gw_net_axis_present) {
+                    uint16_t amiss[NET_MAX_PARTICIPANTS];
+                    int amiss_n = 0, i2;
+                    gw_net_axis_present = mask;
+                    gw_net_axis_present_valid = 1;
+                    for (i2 = 0; i2 < gw_net_roster_n; i2++) {
+                        if ((mask & (uint16_t)(1u << i2)) == 0)
+                            amiss[amiss_n++] = gw_net_roster[i2];
+                    }
+                    {
+                        char out[128];
+                        int pos = 0;
+                        out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
+                        out[pos++]='A'; out[pos++]='X'; out[pos++]='I'; out[pos++]='S';
+                        out[pos++]=',';
+                        pos += fmt_dec(&out[pos], (int)gw_net_root);
+                        out[pos++]=',';
+                        pos += fmt_dec(&out[pos], amiss_n);
+                        for (i2 = 0; i2 < amiss_n; i2++) {
+                            out[pos++]=',';
+                            pos += fmt_dec(&out[pos], (int)amiss[i2]);
+                        }
+                        out[pos]='\0';
+                        test_run_info((unsigned char *)out);
+                    }
                 }
             }
         }
@@ -3478,6 +3727,9 @@ void gateway_poll_uart(void)
             gw_net_roster_n = roster_n;
             gw_net_root = (uint16_t)root_rank;
             gw_net_present_valid = 0;
+            /* P0-1: a fresh network starts with no reporter at all — the
+             * per-reporter presence table must not survive it. */
+            gw_presence_reset();
             /* A fresh network starts with nobody on the grid.  The bitmap
              * is filled from the beacons that follow. */
             gw_net_on_grid = 0;

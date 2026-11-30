@@ -48,6 +48,21 @@ NET_PHASE_LABEL = {
     NET_PHASE_DEGRADED: "降级运行",
 }
 
+# P0-3 (stability plan): the ZONE's three-state status.  It is not the
+# same question as the network phase: the phase asks "are all the members
+# on the grid", the zone status asks "does the zone still have a time
+# axis".  A zone whose axis anchor is gone keeps running for a few
+# seconds on an extrapolated grid and then stops — that has to be visible.
+ZONE_STATUS_OK       = "OK"
+ZONE_STATUS_DEGRADED = "DEGRADED"
+ZONE_STATUS_DOWN     = "DOWN"
+
+ZONE_STATUS_LABEL = {
+    ZONE_STATUS_OK:       "正常",
+    ZONE_STATUS_DEGRADED: "降级",
+    ZONE_STATUS_DOWN:     "停发",
+}
+
 # P1-5: how long the anchors are given to confirm their slot before the
 # host complains.  The anchor de-bounces NETWORK_START for 800 ms, answers
 # with an ALOHA beacon every 500 ms and needs up to 3 s to confirm its slot
@@ -121,7 +136,10 @@ class State:
 
         # Network formation (P1-1/P1-3)
         self.net_roster: list[int] = []       # ranks taking part in the network
-        self.net_missing_ranks: set[int] = set()  # roster members that never joined
+        self.net_missing_ranks: set[int] = set()  # roster members nobody hears
+        # P0-4: the roster members that never ACKED the network start —
+        # a DIFFERENT fact from the presence union above.
+        self.net_ack_missing_ranks: set[int] = set()
         self.net_root_rank: int = 0
         # rank -> how many anchors it hears.  The Root has to be heard by
         # everybody, so this is its coverage — and therefore the measure the
@@ -142,6 +160,20 @@ class State:
         self.net_grid_up: int | None = None
         self.net_grid_total: int | None = None
         self.net_up_count: int = -1
+        # P0-1/P0-3: the roster members the ZONE as a whole cannot hear
+        # (the union over all the members' presence bitmaps — the gateway
+        # sends it as +NETMISS), and the members the AXIS ANCHOR alone
+        # cannot hear (+NETAXIS).  The first is "who is really gone", the
+        # second is "whose link to the zone's time axis is impaired".
+        self.net_axis_missing_ranks: set[int] = set()
+        # The roster members that are really on the grid (from +NETGRID).
+        self.net_grid_ranks: set[int] = set()
+        # P0-2: the link matrix.  Key = (low rank, high rank); value =
+        # (rate at which the low rank hears the high rank,
+        #  rate at which the high rank hears the low rank,
+        #  age of the last frame in either direction, ms,
+        #  when the host received the line).
+        self.link_matrix: dict[tuple[int, int], tuple[int, int, int, float]] = {}
         self._net_recheck_id = None       # the 2 s re-check timer
         self._net_settle_at = 0.0         # when the anchors had their chance
         self._net_warned = False          # the "still missing" popup was shown
@@ -253,6 +285,8 @@ def parse_line(line: str):
         handle_offline(parts)
     elif head == "+NETMISS" and len(parts) >= 3:
         handle_netmiss(parts)
+    elif head == "+NETAXIS" and len(parts) >= 3:
+        handle_netaxis(parts)
     elif head == "+NETSTATE" and len(parts) >= 3:
         handle_netstate(parts)
     elif head == "+NETNBR" and len(parts) >= 3:
@@ -360,6 +394,8 @@ def parse_line(line: str):
         handle_ota_error(parts)
     elif head == "+LINK" and len(parts) >= 3:
         handle_link(parts)
+    elif head == "+LINKM" and len(parts) >= 5:
+        handle_linkm(parts)
     elif head == "+ZONE" and len(parts) >= 3:
         handle_zone(parts)
     elif head == "+FIND" and len(parts) >= 2:
@@ -448,7 +484,10 @@ def parse_line(line: str):
             set_status(f"组网启动 → {ack_count} 个基站响应 (Root=R{root_rank})，"
                        f"未加入: {miss_txt}", "warning")
             # Anchors that never joined must be kept out of the TDOA solve.
-            S.net_missing_ranks = set(miss_ranks)
+            # P0-4: the ACK shortfall and the presence shortfall are two
+            # DIFFERENT facts and are kept apart — the presence union
+            # (+NETMISS) overwrites its own set when the reports arrive.
+            S.net_ack_missing_ranks = set(miss_ranks)
             messagebox.showwarning("组网不完整",
                 f"以下基站未加入网络：\n\n  {miss_txt}\n\n"
                 "它们不会进入 TDOA 解算集合，定位精度会下降。\n"
@@ -456,7 +495,7 @@ def parse_line(line: str):
                 parent=root)
         else:
             set_status(f"组网启动成功 → {ack_count} 个基站响应 (Root=R{root_rank})", "success")
-            S.net_missing_ranks = set()
+            S.net_ack_missing_ranks = set()
         # M5: the answer belongs to the zone that is on the air right now.
         zone_on_netstart_ok(ack_count, root_rank, miss_ranks)
         if hasattr(S, "_netstart_btn") and S._netstart_btn:
@@ -691,6 +730,8 @@ def _anchor_running(rank):
         return False
     if rank in (getattr(S, "net_missing_ranks", None) or set()):
         return False
+    if rank in (getattr(S, "net_ack_missing_ranks", None) or set()):
+        return False
     return True
 
 
@@ -727,9 +768,17 @@ def set_net_phase(phase, dropped=None):
 
     The status bar auto-resets after a few seconds, so it cannot carry an
     alarm: a dropped anchor has to stay visible until it comes back.
+
+    P0-3: the ZONE status (OK / DEGRADED / DOWN) joins it, because the
+    zone's time axis is the more urgent of the two facts: a member that
+    dropped out degrades the solve, but the axis anchor that dropped out
+    ends the zone.
     """
     if not hasattr(S, "_net_label") or not S._net_label:
         return
+    zst = getattr(S, "zone_sys_status", None)
+    axis = getattr(S, "net_root_rank", 0) or 0
+    axis_gone = bool(axis) and (axis in (getattr(S, "net_missing_ranks", None) or set()))
     if phase == NET_PHASE_DEGRADED and dropped:
         txt = "⚠ " + NET_PHASE_LABEL[phase] + " — 掉线: " + \
               ", ".join(f"R{r}" for r in sorted(dropped))
@@ -743,7 +792,78 @@ def set_net_phase(phase, dropped=None):
     else:
         txt = ""
         fg = C["muted"]
+    if zst == ZONE_STATUS_DOWN:
+        txt = "⛔ 区停发 — 无可用轴锚"
+        fg = C["red"]
+    elif zst == ZONE_STATUS_DEGRADED and axis_gone:
+        txt = "⚠ 轴锚离线 — 区时钟轴待接管"
+        fg = C["red"]
     S._net_label.config(text=txt, fg=fg)
+
+
+def zone_sys_status():
+    """The zone's three-state status (P0-3, stability plan).
+
+    OK       — everybody is present.
+    DEGRADED — the AXIS ANCHOR is gone, but the other members are still
+               present and still on the grid.
+    DOWN     — no usable axis: the zone has no time axis left.
+
+    The axis anchor is the member whose clock the whole zone references
+    itself to.  When it goes quiet the members keep transmitting for up
+    to DL_REF_STALE_MS (3 s) on an extrapolated grid and then stop — so a
+    zone without an axis is a zone that is ABOUT TO STOP, not a zone that
+    is "slightly less accurate".  The difference has to be visible.
+
+    The inputs are the two presence views of P0-1: the union (+NETMISS,
+    "nobody hears them") and the axis anchor's own view (+NETAXIS, "the
+    axis cannot hear them").
+    """
+    roster = getattr(S, "net_roster", []) or []
+    if not roster:
+        return None
+    axis = getattr(S, "net_root_rank", 0) or 0
+    missing = getattr(S, "net_missing_ranks", None) or set()
+    grid = getattr(S, "net_grid_ranks", None) or set()
+    axis_missing = bool(axis) and (axis in missing)
+    if grid:
+        others_up = [r for r in roster if r != axis and r in grid]
+    else:
+        # The gateway has not reported the grid yet — fall back to the
+        # presence union, which is the same question asked differently.
+        others_up = [r for r in roster if r != axis and r not in missing]
+    if axis_missing:
+        return ZONE_STATUS_DOWN if not others_up else ZONE_STATUS_DEGRADED
+    if missing:
+        return ZONE_STATUS_DEGRADED
+    return ZONE_STATUS_OK
+
+
+def net_success_missing():
+    """Who is missing for the network to count as FORMED (P0-4).
+
+    The criterion has THREE parts, and all of them have to hold:
+
+      1. every roster member ACKED the network start — the ACK says
+         "the broadcast arrived at that anchor";
+      2. the presence union covers every roster member — the union says
+         "somebody in the zone can hear that anchor";
+      3. every roster member is on the grid — the gateway hears every
+         beacon, so it is the authority on "the anchor has a slot".
+
+    The old criterion was one of these at a time, and the weakest one
+    won: the ACK count alone turned a half-formed zone into a green
+    "✓ 组网成功".  The result is the list of the members that are NOT
+    covered, so the failure can name them.
+    """
+    roster = getattr(S, "net_roster", []) or []
+    miss = set(getattr(S, "net_missing_ranks", None) or set())
+    ack_miss = set(getattr(S, "net_ack_missing_ranks", None) or set())
+    out = []
+    for r in roster:
+        if r in miss or r in ack_miss or not _anchor_running(r):
+            out.append(r)
+    return out
 
 
 def _net_btn_update(phase, up, total):
@@ -761,12 +881,16 @@ def _net_btn_update(phase, up, total):
       组网中 n/m   — n of the m roster members are on the grid
       ✓ 组网成功   — every member is on the grid
       ⚠ 降级运行   — the network was up and a member dropped out
+
+    P0-4: the green button is additionally gated on the tightened
+    criterion (net_success_missing) — a phase of RUNNING with a member
+    that never ACKED is not a formed network.
     """
     btn = getattr(S, "_netstart_btn", None)
     if not btn:
         return
     try:
-        if phase == NET_PHASE_RUNNING:
+        if phase == NET_PHASE_RUNNING and not net_success_missing():
             btn.config(text="✓ 组网成功", state="disabled", bg=C["green"])
         elif phase == NET_PHASE_DEGRADED:
             btn.config(text="⚠ 降级运行", state="normal",
@@ -801,9 +925,17 @@ def _net_recheck():
     dropped = [r for r in roster if not _anchor_running(r)]
     up = len(roster) - len(dropped)
 
+    # P0-3: the zone's own three-state status.  It is derived from the
+    # multi-source presence (P0-1), not from the phase: a zone can be
+    # "running" while its axis anchor is already gone.
+    zst = zone_sys_status()
+    prev_zst = getattr(S, "zone_sys_status", None)
+    S.zone_sys_status = zst
+
     changed = (phase != prev
                or set(dropped) != set(getattr(S, "net_dropped_ranks", set()))
-               or up != getattr(S, "net_up_count", -1))
+               or up != getattr(S, "net_up_count", -1)
+               or zst != prev_zst)
     S.net_phase = phase
     S.net_dropped_ranks = set(dropped)
     S.net_up_count = up
@@ -848,17 +980,33 @@ def _net_recheck():
         else:
             set_status("网络已停止", "info")
 
-    # The one-shot complaints: only after the anchors have had their
-    # settling time, and only once.
+    # P0-3: the AXIS alarm.  A zone whose axis anchor is gone is a zone
+    # that is ABOUT TO STOP: the members keep transmitting for at most
+    # DL_REF_STALE_MS (3 s) on an extrapolated grid and then go quiet.
+    # This must NOT be shown as "组网成功" any more.
+    axis = getattr(S, "net_root_rank", 0) or 0
+    axis_gone = bool(axis) and (axis in (getattr(S, "net_missing_ranks", None) or set()))
+    if axis_gone and phase != NET_PHASE_IDLE:
+        others = ", ".join(f"R{r}" for r in sorted(dropped) if r != axis) or "无"
+        set_status(f"⚠ 轴锚 R{axis} 离线 — 区时钟轴待接管（区即将停发）；"
+                   f"其余掉线: {others}", "error")
+
+    # P0-4: the one-shot complaint, with the TIGHTENED criterion.  The
+    # network counts as formed only when EVERY member ACKED the network
+    # start AND the presence union covers everybody AND every member is
+    # on the grid.  Anything less is a FAILURE, and the failure has to
+    # name WHO is missing.
     if not S._net_warned and time.time() >= S._net_settle_at:
         S._net_warned = True
-        if dropped:
-            detail = ", ".join(f"R{r}" for r in sorted(dropped))
-            messagebox.showwarning("网络未完整",
-                f"以下基站在 {NET_SETTLE_MS // 1000} 秒后仍未进入运行状态：\n\n"
-                f"  {detail}\n\n"
-                "它们不会进入 TDOA 解算集合，定位精度会下降。\n"
-                "请检查这些基站的供电与射频链路。", parent=root)
+        missing = net_success_missing()
+        if missing:
+            detail = ", ".join(f"R{r}" for r in sorted(missing))
+            set_status(f"组网失败，缺 {detail}", "error")
+            messagebox.showwarning("组网失败",
+                f"组网未成功 — 缺 {detail}\n\n"
+                f"判据：全员 ACK（FUNC_NETWORK_ACK）且 presence 并集覆盖全员。\n"
+                "缺勤的基站不会进入 TDOA 解算集合，定位精度会下降。\n"
+                "请检查这些基站的供电与射频链路，然后重新组网。", parent=root)
         _check_root_coverage()
 
     S._net_recheck_id = root.after(NET_RECHECK_MS, _net_recheck)
@@ -1080,17 +1228,22 @@ def handle_netgrid(parts):
         return
     S.net_grid_up = up
     S.net_grid_total = total
+    # P0-3: keep the ranks themselves, not only the count — the zone's
+    # three-state status needs to know WHO is still on the grid.
+    grid_ranks = set()
     for p in parts[3:]:
         p = p.strip()
         if not p.isdigit():
             continue
         r = int(p)
+        grid_ranks.add(r)
         uid = f"{r:04X}"
         d = S.devices.get(uid)
         if d is not None and d.get("type") == "ANCHOR":
             if d.get("net_state") != 3:
                 d["net_state"] = 3
                 S._dirty = True
+    S.net_grid_ranks = grid_ranks
 
 def handle_seen(parts):
     """A device the gateway has sighted ONCE (the gateway needs 2 sightings
@@ -1137,8 +1290,15 @@ def handle_seen(parts):
     S._dirty = True; refresh_lists()
 
 def handle_netmiss(parts):
-    """+NETMISS,<root>,<cnt>,<rank1>,... — the Root has not heard these
-    roster members.  They are in the network by name but not by link."""
+    """+NETMISS,<root>,<cnt>,<rank1>,... — these roster members are missing.
+
+    P0-1 (stability plan): the source of the bitmap changed.  It used to
+    be the zone's axis anchor alone, so the list froze when the axis
+    anchor went quiet.  Now EVERY member publishes the members it has
+    heard and the gateway reports the UNION: a member is listed here only
+    when NOBODY in the zone can hear it.  The axis anchor's own view
+    arrives separately as +NETAXIS.
+    """
     try:
         root_rank = int(parts[1].strip())
         miss_cnt = int(parts[2].strip())
@@ -1152,11 +1312,40 @@ def handle_netmiss(parts):
     # had dropped out would stay excluded from the solve for ever.
     S.net_missing_ranks = set(miss_ranks)
     if not miss_ranks:
-        set_status(f"✓ Root R{root_rank} 报告全部成员在位", "success")
+        set_status(f"✓ 区 R{root_rank} 报告全部成员在位", "success")
         return
     miss_txt = ", ".join(f"R{r}" for r in miss_ranks)
-    set_status(f"⚠ Root R{root_rank} 未收到: {miss_txt} — 这些基站不参与 TDOA 解算",
+    set_status(f"⚠ 区 R{root_rank} 无人收到: {miss_txt} — 这些基站不参与 TDOA 解算",
                "warning")
+
+
+def handle_netaxis(parts):
+    """+NETAXIS,<axis>,<cnt>,<rank1>,... — the AXIS ANCHOR's own view.
+
+    P0-3 (stability plan): this is the early warning.  The axis anchor
+    hears the zone's members; when it stops hearing one of them, that
+    member's link to the zone's time axis is already impaired — long
+    before the member disappears from the union.  The host uses it to
+    raise the axis alarm instead of waiting for the member to vanish.
+    """
+    try:
+        axis_rank = int(parts[1].strip())
+        miss_cnt = int(parts[2].strip())
+    except (ValueError, IndexError):
+        return
+    miss_ranks = [int(p.strip()) for p in parts[3:3 + miss_cnt]
+                  if p.strip().isdigit()]
+    S.net_axis_missing_ranks = set(miss_ranks)
+    if not miss_ranks:
+        return
+    # Only interesting while the member is still present in the union —
+    # otherwise the union already reports the absence.
+    still_there = [r for r in miss_ranks
+                   if r not in (getattr(S, "net_missing_ranks", None) or set())]
+    if still_there:
+        txt = ", ".join(f"R{r}" for r in still_there)
+        set_status(f"⚠ 轴锚 R{axis_rank} 听不到: {txt} — 该链路到区时轴已受损",
+                   "warning")
 
 def handle_netstate(parts):
     """+NETSTATE,<uid>,<state> — anchor network state
@@ -2028,6 +2217,168 @@ def handle_link(parts):
         d["beacon_rate"] = rate
 
 
+def handle_linkm(parts):
+    """+LINKM,<a>,<b>,<a<-b>,<b<-a>,<age_ms> — one link of the matrix.
+
+    P0-2: <a<-b> is the percentage of a's beacons in which a HEARD b.
+    The TWO directions are what tell a one-way link from a dead one: a link
+    that only works in one direction is exactly the failure the whole
+    stability plan is about — the anchor hears the zone, but the zone
+    (and therefore the axis anchor) cannot hear the anchor.
+
+    The gateway derives the rates from the multi-source presence bitmaps
+    (P0-1), so the matrix costs no extra uplink.
+    """
+    try:
+        a = int(parts[1].strip())
+        b = int(parts[2].strip())
+        r_ab = int(parts[3].strip())
+        r_ba = int(parts[4].strip())
+        age = int(parts[5].strip()) if len(parts) >= 6 else 0
+    except (ValueError, IndexError):
+        return
+    if a == b:
+        return
+    # Normalise the key to (low rank, high rank) and keep the rates in
+    # the same order: [0] = low hears high, [1] = high hears low.
+    if a < b:
+        key, r_lo, r_hi = (a, b), r_ab, r_ba
+    else:
+        key, r_lo, r_hi = (b, a), r_ba, r_ab
+    r_lo = max(0, min(100, r_lo))
+    r_hi = max(0, min(100, r_hi))
+    S.link_matrix[key] = (r_lo, r_hi, age, time.time())
+
+
+def link_rate(a, b):
+    """The rate at which `a` hears `b` (0..100), or None if unknown."""
+    if a == b:
+        return None
+    key = (a, b) if a < b else (b, a)
+    e = S.link_matrix.get(key)
+    if e is None:
+        return None
+    return e[0] if a < b else e[1]
+
+
+def _link_cell_color(rate):
+    """Green = solid, yellow = lossy, red = broken, grey = unknown."""
+    if rate is None:
+        return C["border"], C["muted"]
+    if rate >= 90:
+        return "#d7f2dc", "#1f7a3d"
+    if rate >= 50:
+        return "#fdf0cd", "#8a6d00"
+    return "#fbdcdc", "#a32626"
+
+
+def show_link_matrix():
+    """The link matrix panel (P0-2).
+
+    One cell per ORDERED pair: the row is the reporter, the column the
+    member, and the number is the percentage of the reporter's beacons in
+    which the reporter HEARD the member.
+
+    A row that is green while the matching column is red is a ONE-WAY
+    link — the anchor hears the zone, but the zone cannot hear the
+    anchor.  That asymmetry is invisible in every other view of the
+    system and it is the failure mode the whole stability plan is about.
+    """
+    roster = sorted(set(getattr(S, "net_roster", []) or []) |
+                    {a for k in S.link_matrix for a in k})
+    if not roster:
+        messagebox.showinfo("链路矩阵",
+                            "还没有组网 — 先组网，链路矩阵才有数据。", parent=root)
+        return
+
+    dlg = tk.Toplevel(root)
+    dlg.title("链路矩阵")
+    dlg.configure(bg=C["bg"])
+    dlg.transient(root)
+    try:
+        dlg.geometry("+40+40")
+    except Exception:
+        pass
+
+    hdr = tk.Frame(dlg, bg=C["accent"], height=46)
+    hdr.pack(fill=tk.X)
+    tk.Label(hdr, text="链路矩阵", bg=C["accent"], fg="#ffffff",
+             font=("Segoe UI", 13, "bold")).pack(side="left", padx=14, pady=12)
+    tk.Label(hdr, text="行 = 听到方，列 = 被听到方；数字 = 对方的 beacon 中听到的比例",
+             bg=C["accent"], fg="#d6e9ff",
+             font=("Segoe UI", 9)).pack(side="left", padx=8)
+
+    body = tk.Frame(dlg, bg=C["bg"])
+    body.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
+
+    axis = getattr(S, "net_root_rank", 0) or 0
+    tbl = tk.Frame(body, bg=C["bg"])
+    tbl.pack(anchor="nw")
+
+    for j, b in enumerate(roster):
+        lbl = f"R{b}" + (" ★" if b == axis else "")
+        tk.Label(tbl, text=lbl, bg=C["bg"], fg=C["text"],
+                 font=("Consolas", 9, "bold"), width=7).grid(
+            row=0, column=j + 1, padx=2, pady=2)
+    for i, a in enumerate(roster):
+        lbl = f"R{a}" + (" ★" if a == axis else "")
+        tk.Label(tbl, text=lbl, bg=C["bg"], fg=C["text"],
+                 font=("Consolas", 9, "bold"), width=8).grid(
+            row=i + 1, column=0, padx=2, pady=2, sticky="e")
+        for j, b in enumerate(roster):
+            if a == b:
+                txt, bg, fg = "—", C["border"], C["muted"]
+            else:
+                r = link_rate(a, b)
+                txt = "?" if r is None else str(r)
+                bg, fg = _link_cell_color(r)
+            tk.Label(tbl, text=txt, bg=bg, fg=fg, width=7,
+                     font=("Consolas", 9)).grid(row=i + 1, column=j + 1,
+                                               padx=2, pady=2)
+
+    # ── the summary: which links are one-way ──
+    tk.Label(body, text="单向链路（★ = 轴锚）", bg=C["bg"], fg=C["text"],
+             font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(14, 4))
+    notes = []
+    for x in range(len(roster)):
+        for y in range(x + 1, len(roster)):
+            a, b = roster[x], roster[y]
+            e = S.link_matrix.get((a, b))
+            if e is None:
+                continue
+            r_ab, r_ba, age, ts = e
+            if time.time() - ts > 5.0:
+                continue        # stale line
+            if r_ab >= 90 and r_ba < 10:
+                notes.append(f"R{a} 能听到 R{b}，但 R{b} 听不到 R{a} — 单向可达")
+            elif r_ba >= 90 and r_ab < 10:
+                notes.append(f"R{b} 能听到 R{a}，但 R{a} 听不到 R{b} — 单向可达")
+            elif r_ab < 10 and r_ba < 10:
+                notes.append(f"R{a} ↔ R{b} 双向不通")
+            if age >= 999999:
+                notes.append(f"R{a} ↔ R{b} 已 {age} ms 没有收到任何一帧")
+    if notes:
+        for n in notes:
+            tk.Label(body, text="• " + n, bg=C["bg"], fg=C["red"],
+                     font=("Segoe UI", 9), anchor="w").pack(fill="x")
+    else:
+        tk.Label(body, text="• 没有单向或不通的链路", bg=C["bg"], fg=C["green"],
+                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
+
+    lg = tk.Frame(body, bg=C["bg"])
+    lg.pack(anchor="w", pady=(12, 0))
+    for txt, rate in (("≥90% 稳", 95), ("50–89% 有损", 60), ("<50% 差", 10),
+                      ("? 未知", None)):
+        bg, fg = _link_cell_color(rate)
+        tk.Label(lg, text=txt, bg=bg, fg=fg, font=("Segoe UI", 9),
+                 padx=8, pady=2).pack(side="left", padx=3)
+
+    tk.Button(body, text="关闭", bg=C["surface"], fg=C["text"],
+              font=("Segoe UI", 9), bd=1, relief="solid", padx=12, pady=4,
+              cursor="hand2", activebackground=C["border"],
+              command=dlg.destroy).pack(anchor="e", pady=(14, 0))
+
+
 def handle_zone(parts):
     """The zone and the slot of one anchor: +ZONE,<uid>,<zone>,<slot>.
 
@@ -2405,6 +2756,7 @@ def zone_send_one(zid):
     S.net_roster = list(ranks)
     S.net_root_rank = int(ranks[0])
     S.net_missing_ranks = set()
+    S.net_ack_missing_ranks = set()
     S.net_phase = NET_PHASE_STARTING
     set_net_phase(NET_PHASE_STARTING)
     S.zone_dispatch_deadline = time.time() + 4.0
@@ -2727,6 +3079,12 @@ def build_zones():
               font=("Segoe UI", 9), bd=1, relief="solid", padx=10, pady=4,
               cursor="hand2", activebackground=C["border"],
               command=zone_delete_selected).pack(side="left")
+    # P0-2: the link matrix.  It is the only view that shows a ONE-WAY
+    # link, which no other indicator in the system can show.
+    tk.Button(b, text="链路矩阵", bg=C["surface"], fg=C["text"],
+              font=("Segoe UI", 9), bd=1, relief="solid", padx=10, pady=4,
+              cursor="hand2", activebackground=C["border"],
+              command=show_link_matrix).pack(side="left", padx=4)
 
     # --- the list ---
     tk.Label(S._zone_frame, text="已定义的区", bg=C["bg"], fg=C["muted"],
@@ -3563,6 +3921,7 @@ def build_settings():
             S.net_roster = list(roster)
             S.net_root_rank = root_rank
             S.net_missing_ranks = set()
+            S.net_ack_missing_ranks = set()
             S.net_grid_up = 0
             S.net_grid_total = len(roster)
             S.net_phase = NET_PHASE_STARTING
@@ -3844,6 +4203,7 @@ def build_settings():
         # coordinate lock is released and the map stops showing the network.
         S.net_roster = []
         S.net_missing_ranks = set()
+        S.net_ack_missing_ranks = set()
         S.net_root_rank = 0
         _net_recheck_stop()
         for d in S.devices.values():

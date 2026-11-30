@@ -1412,37 +1412,47 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
     pkt[DL_TS_TAIL_PAD_IDX]     = 0xCC;
     pkt[DL_TS_TAIL_PAD_IDX + 1] = 0xDD;
 
-    /* P1-1: presence bitmap over the participant roster.  Only the Root
-     * fills it in: bit N is set when the Root has heard participant N.
+    /* P1-1: presence bitmap over the participant roster.  Bit N is set
+     * when the SENDER has heard roster member N.
      *
      * P1-6: "heard" has to mean heard RECENTLY.  The bitmap used to be
      * built from the neighbour list, which only ever grows — an anchor
      * that fell off the grid stayed in the bitmap for ever, the gateway
      * never saw the mask change and the host went on believing the
      * network was complete.  Now a member counts as present only while it
-     * has been heard within DL_PRESENCE_TIMEOUT_MS (500 ms = ten rounds). */
+     * has been heard within DL_PRESENCE_TIMEOUT_MS (500 ms = ten rounds).
+     *
+     * P0-1 (stability plan): EVERY member fills this bitmap, not only the
+     * zone reference.  The bitmap used to come from the axis anchor alone,
+     * so when the axis anchor went quiet the presence view froze at its
+     * last value — the host went on believing the network was complete
+     * while a third of the zone was missing.  The gateway now takes the
+     * UNION over all the reporters, which is the right semantic for a zone
+     * without a master station: an anchor is present as long as ANY member
+     * of the zone can hear it.
+     *
+     * Every anchor receives the SAME ordered roster (NETWORK_START), so
+     * bit N means the same anchor in every bitmap. */
     {
         uint16_t mask = 0;
-        if (am_zone_ref()) {
-            uint32_t now_ms = HAL_GetTick();
-            int i;
-            for (i = 0; i < s_roster_n; i++) {
-                uint16_t r = s_roster[i];
-                bool heard = (r == g_anchor.rank);
-                if (!heard) {
-                    int j;
-                    for (j = 0; j < ANCHOR_MAX_NEIGHBORS; j++) {
-                        if (g_anchor.neighbors[j].initialized
-                            && g_anchor.neighbors[j].neighbor_rank == r
-                            && (int32_t)(now_ms - g_anchor.last_heard_ms[j])
-                               <= (int32_t)DL_PRESENCE_TIMEOUT_MS) {
-                            heard = true;
-                            break;
-                        }
+        uint32_t now_ms = HAL_GetTick();
+        int i;
+        for (i = 0; i < s_roster_n; i++) {
+            uint16_t r = s_roster[i];
+            bool heard = (r == g_anchor.rank);
+            if (!heard) {
+                int j;
+                for (j = 0; j < ANCHOR_MAX_NEIGHBORS; j++) {
+                    if (g_anchor.neighbors[j].initialized
+                        && g_anchor.neighbors[j].neighbor_rank == r
+                        && (int32_t)(now_ms - g_anchor.last_heard_ms[j])
+                           <= (int32_t)DL_PRESENCE_TIMEOUT_MS) {
+                        heard = true;
+                        break;
                     }
                 }
-                if (heard) mask |= (uint16_t)(1u << i);
             }
+            if (heard) mask |= (uint16_t)(1u << i);
         }
         pkt[DL_TS_PRESENT_IDX]     = (uint8_t)(mask & 0xFF);
         pkt[DL_TS_PRESENT_IDX + 1] = (uint8_t)(mask >> 8);
