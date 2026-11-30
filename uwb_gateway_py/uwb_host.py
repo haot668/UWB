@@ -644,6 +644,25 @@ def _anchor_coord_map():
     return out
 
 
+def _anchor_xyz_map():
+    """rank -> (x_m, y_m, z_m) for every anchor that has a coordinate.
+
+    Same as _anchor_coord_map() but 3D — the per-link ranging residual
+    (P1-3) needs the height too, because the anchors are not always
+    mounted at the same level.
+    """
+    out = {}
+    for _uid, d in S.devices.items():
+        if d.get("type") != "ANCHOR":
+            continue
+        r = int(d.get("rank") or 0)
+        if r <= 0:
+            continue
+        if d.get("coord_ok") and d.get("ax") is not None:
+            out[r] = (float(d["ax"]), float(d["ay"]), float(d.get("az") or 0.0))
+    return out
+
+
 def _sort_roster_members(members, mode, coords, root_rank):
     """Order the roster members — the order becomes the slot order.
 
@@ -2503,7 +2522,8 @@ def show_twtt():
     body = tk.Frame(dlg, bg=C["bg"])
     body.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
 
-    cols = ("测量方", "对端", "时钟相位 Ω", "单程时延 p", "数据年龄")
+    cols = ("测量方", "对端", "时钟相位 Ω", "单程时延 p",
+            "实测距离", "期望距离", "测距残差", "数据年龄")
     tbl = tk.Frame(body, bg=C["bg"])
     tbl.pack(anchor="nw")
     for j, c in enumerate(cols):
@@ -2512,6 +2532,7 @@ def show_twtt():
             row=0, column=j, padx=4, pady=2)
 
     now = time.time()
+    xyz = _anchor_xyz_map()
     rows = sorted(S.twtt_edges.items(),
                   key=lambda kv: (kv[0][0], kv[0][1]))
     for i, ((uid, peer), (off, dly, ts)) in enumerate(rows):
@@ -2520,11 +2541,44 @@ def show_twtt():
         # the peer's counter runs AHEAD of the measurer's.
         off_ns = off * DTU_TO_NS
         dly_m = dly * 1000.0 / DTU_PER_CM_MILLI / 100.0
-        vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns",
-                f"{dly_m:.3f} m", f"{age:.0f} s")
+
+        # P1-3 — the per-link ranging residual.
+        # p_expected comes from the CONFIGURED coordinates of the two
+        # anchors; p_measured is the one-way delay the TWTT round trip
+        # produced.  The difference is what is left over once the geometry
+        # is taken out: the antenna delays, the clock error that survived
+        # the offset resolution and the calibration error.
+        #
+        # The anchors do NOT know each other's coordinates, so this can only
+        # be computed here, on the host, which has the zone layout.
+        meas_rank = int((S.devices.get(uid) or {}).get("rank") or 0)
+        a = xyz.get(meas_rank)
+        b = xyz.get(int(peer))
+        if a is not None and b is not None:
+            exp_m = math.sqrt((a[0] - b[0]) ** 2
+                              + (a[1] - b[1]) ** 2
+                              + (a[2] - b[2]) ** 2)
+            res_m = dly_m - exp_m
+            geo = (f"{dly_m:.3f} m", f"{exp_m:.3f} m", f"{res_m:+.3f} m")
+        else:
+            # No coordinate for one of the two — say so instead of
+            # printing a made-up zero.
+            res_m = None
+            geo = (f"{dly_m:.3f} m", "无坐标", "—")
+
+        vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns") + geo + (f"{age:.0f} s",)
         for j, v in enumerate(vals):
             fg = C["text"]
-            if j == 4 and age > 5.0:
+            if j == 7 and age > 5.0:
+                fg = C["muted"]
+            elif j == 6 and res_m is not None:
+                # A residual of one metre on a zone-wide layout is a real
+                # problem; a few centimetres is the antenna delay.
+                if abs(res_m) > 1.0:
+                    fg = C["red"]
+                elif abs(res_m) > 0.3:
+                    fg = C["yellow"]
+            elif j in (4, 5) and res_m is None:
                 fg = C["muted"]
             tk.Label(tbl, text=v, bg=C["bg"], fg=fg,
                      font=("Consolas", 9), width=13).grid(
@@ -2534,7 +2588,14 @@ def show_twtt():
              text="时钟相位以发送方自己的计数器历元为基准；"
                   "某个基站重启后它的相位会跳变（见架构文档 §3.17.5）。",
              bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
-             anchor="w").pack(fill="x", pady=(12, 0))
+             anchor="w").pack(fill="x", pady=(6, 0))
+    tk.Label(body,
+             text="测距残差 = 实测距离 − 期望距离（期望距离由两个基站的配置坐标算出）。"
+                  "残差里含收发天线延时这一段固定偏置，"
+                  "所以一条健康的链路残差也不一定是 0；"
+                  "看的是同一条边随时间的稳定性，以及各边之间是否一致。",
+             bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+             anchor="w").pack(fill="x", pady=(2, 0))
 
     tk.Button(body, text="关闭", bg=C["surface"], fg=C["text"],
               font=("Segoe UI", 9), bd=1, relief="solid", padx=12, pady=4,
