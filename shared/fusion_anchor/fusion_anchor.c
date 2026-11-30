@@ -44,6 +44,14 @@
 #include "downlink_protocol.h"
 #include "clock_sync.h"
 
+/* P1-1 — the TWTT engine (two-way time transfer between two anchors).
+ * Defined at the end of this file; twtt_publish_into() is called from the
+ * beacon builder, which sits in front of the definition. */
+static void twtt_publish_into(uint8_t *pkt);
+static void twtt_ping_round(uint64_t beacon_target);
+static void twtt_handle_req(const uint8_t *rx, uint32_t len, uint64_t rx_local);
+static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local);
+
 #if ENABLE_GATEWAY
 #include "gateway_cmd.h"
 #else
@@ -1307,9 +1315,11 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
     }
 
     /* The parent EUI64 field [19-26] is DEAD in M3: the zone mesh has no
-     * parent (no anchor belongs to another anchor).  The bytes stay in the
-     * frame so that the layout of the older fields does not move — they are
-     * simply zero (the buffer was zeroed). */
+     * parent (no anchor belongs to another anchor).  P1-1 gives the bytes
+     * to the TWTT block instead (the peer, the clock phase and the
+     * one-way delay of the most recently measured edge) — see
+     * twtt_publish_into() below.  Either way the layout of the older
+     * fields does not move. */
 
     /* The zone's TX slot table (8 slots × 2 bytes = 16 bytes).
      * Layout: uint16_t rank per slot, 0 = empty.  The table is the one the
@@ -1457,6 +1467,12 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
         pkt[DL_TS_PRESENT_IDX]     = (uint8_t)(mask & 0xFF);
         pkt[DL_TS_PRESENT_IDX + 1] = (uint8_t)(mask >> 8);
     }
+
+    /* P1-1: publish the most recent TWTT edge (the peer, the clock phase
+     * and the one-way delay of that edge).  The bytes [19-26] were the
+     * dead parent-EUI64 field, so this costs no air time and does not
+     * move any other field. */
+    twtt_publish_into(pkt);
 
     /* Quiet radio before TX: mask IRQ + force IDLE to avoid EXTI canceling DTX */
     port_DisableEXT_IRQ();
@@ -3087,10 +3103,438 @@ static void anchor_handle_coord_read(uint16_t src_uid)
 static uint32_t s_find_blink_until_ms;  /* 0 = no blink; non-zero = stop time */
 static uint32_t s_find_blink_next_ms;   /* next toggle time during blink */
 
+/*============================================================================
+ * P1-1 — TWTT: two-way time transfer between two anchors
+ *
+ * WHY: the beacon-based clock model measures (propagation delay − clock
+ * phase) of every edge it hears — the distance and the clock phase are
+ * MIXED and cannot be separated.  Two consumers need them SEPARATED:
+ *
+ *   • the zone's abstract time axis (P2) needs the clock phase ALONE —
+ *     a composition of edge offsets along a path;
+ *   • the per-link ranging residual (P1-3) needs the propagation delay
+ *     ALONE — the measured distance against the configured coordinates.
+ *
+ * One round trip separates them.  Four instants:
+ *
+ *      t1 = A's TX of the request   (A's clock, travels in the request)
+ *      t2 = B's RX of the request   (B's clock, travels in the answer)
+ *      t3 = B's TX of the answer    (B's clock, travels in the answer)
+ *      t4 = A's RX of the answer    (A's clock, local)
+ *
+ *      Ω_AB = [(t2 + t3) − (t1 + t4)] / 2   the peer's clock − mine
+ *      p_AB = [(t2 + t4) − (t1 + t3)] / 2   the one-way propagation delay
+ *
+ * ⚠️ The stability plan wrote the offset as
+ *      Δ_AB = [(t4 − t1) − (t3 − t2)] / 2
+ * which is p_AB — the PROPAGATION DELAY: in that expression the two clock
+ * offsets cancel.  The formulas above are the corrected ones (§3.17 of the
+ * architecture document).
+ *
+ * THE EPOCH PROBLEM: the four instants live on two free-running counters,
+ * each 40 bits wide, and every counter starts at 0 on power-up.  A
+ * timestamp therefore pins its instant down only modulo 2^40, and the
+ * halving in the formulas costs another factor 2 — both results are known
+ * only MODULO 2^39.
+ *
+ *   • the DELAY is resolved by the physics: it is a length, so the
+ *     representative that falls inside the deployment range is the right
+ *     one (a wrong representative is 2^39 DTU = 8600 s long).
+ *   • the OFFSET is resolved by CONTINUITY: the clock model already
+ *     carries an estimate (its offset absorbs the propagation delay, so
+ *     Ω_est = p − offset_model), and the offset of an edge changes by
+ *     picoseconds between two measurements.  The representative of Ω
+ *     modulo 2^39 that is closest to that estimate is the right one; if
+ *     it is further away than the tolerance, the measurement is REJECTED
+ *     instead of published.
+ *
+ * THE AIR TIME: one ping per TDMA round (50 ms), round-robin over the
+ * neighbours, so every edge is refreshed about three times a second.  The
+ * ping leaves 1 ms after our own beacon: no other beacon falls in that
+ * window (the slots are 6.25 ms apart) and the peer is still listening
+ * (it goes deaf only 4 ms before its own slot instant).  The answer
+ * leaves 0.7 ms after the request's arrival.  Both frames use a DELAYED
+ * TX, so the stamp they carry is exact — an immediate TX would be ~30 µs
+ * late, which is 9 m of path.
+ *==========================================================================*/
+
+#define TWTT_PING_OFFSET_US      1000u
+#define TWTT_RSP_DELAY_US         700u
+/* The published delay field is 16 bit, so the accepted one-way delay is
+ * 65000 DTU = 305 m — a zone is a room, not a campus. */
+#define TWTT_MAX_DELAY_DTU       65000u
+/* The estimate must be within 3.1 ms of the measured offset, otherwise
+ * the measurement is not published (the model is not good enough yet). */
+#define TWTT_OFFSET_TOL_DTU     200000u
+/* A request whose answer never comes is dropped after this long. */
+#define TWTT_REQ_TIMEOUT_MS        200u
+/* The 40-bit device counter wraps every 2^40 DTU (17.2 s); the halving
+ * in the formulas makes both results known only modulo 2^39. */
+#define TWTT_MOD              (1LL << 39)
+
+typedef struct {
+    uint8_t  used;         /* the slot belongs to a peer */
+    uint16_t peer_rank;
+    uint8_t  req_open;     /* a request is waiting for its answer */
+    uint16_t req_seq;
+    uint64_t req_tx_ts;    /* the stamp we advertised in the request */
+    uint32_t req_sent_ms;
+    uint32_t last_ms;      /* the last time this edge was touched */
+    uint8_t  have;         /* a usable result is available */
+    int32_t  offset_dtu;   /* the peer's clock − mine */
+    uint16_t delay_dtu;    /* the measured one-way delay */
+    uint32_t n_ok;
+    uint32_t n_err;
+} TwttEdge;
+
+static TwttEdge s_twtt[ANCHOR_MAX_NEIGHBORS];
+static uint16_t s_twtt_seq = 0;    /* the request's number */
+static uint8_t  s_twtt_rr  = 0;    /* the round-robin cursor */
+static int8_t   s_twtt_pub = -1;   /* the edge published in the beacon */
+
+/* The instant the current listen window ends.  The TWTT answer has to go
+ * out BEFORE it: the next beacon's TX would overwrite a frame that is
+ * still waiting in the TX buffer. */
+static uint64_t s_wake_at_ext = 0;
+
+static int twtt_find(uint16_t peer)
+{
+    int i;
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        if (s_twtt[i].used && s_twtt[i].peer_rank == peer) return i;
+    }
+    return -1;
+}
+
+/* Find the edge of a peer, or make room for one.  When every slot is
+ * taken, the edge that has been idle the longest is recycled. */
+static int twtt_alloc(uint16_t peer)
+{
+    int i, free_i = -1, oldest_i = -1;
+    uint32_t oldest_ms = 0;
+    uint32_t now_ms = HAL_GetTick();
+
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        if (!s_twtt[i].used) {
+            if (free_i < 0) free_i = i;
+            continue;
+        }
+        if (s_twtt[i].peer_rank == peer) return i;
+        if (oldest_i < 0
+            || (int32_t)(s_twtt[i].last_ms - oldest_ms) < 0) {
+            oldest_ms = s_twtt[i].last_ms;
+            oldest_i = i;
+        }
+    }
+    i = (free_i >= 0) ? free_i : oldest_i;
+    if (i < 0) return -1;
+    memset(&s_twtt[i], 0, sizeof(s_twtt[i]));
+    s_twtt[i].used      = 1;
+    s_twtt[i].peer_rank = peer;
+    s_twtt[i].last_ms   = now_ms;
+    return i;
+}
+
+/* The TX stamp a frame carries: the instant the preamble reaches the
+ * antenna = the programmed instant (floored to the DX_TIME granularity)
+ * PLUS the calibrated device TX delay.  The same expression the beacon
+ * publishes, so the two can be compared. */
+static uint64_t twtt_stamp(uint64_t target)
+{
+    return dx_time_programmed(target)
+         + (s_tx_delay_valid ? (uint64_t)s_tx_delay_dtu : 0ULL);
+}
+
+/* Send a frame at a PROGRAMMED instant and wait until it is over.
+ * Returns false when the delayed TX did not arm — the frame is then NOT
+ * sent at all: an immediate fallback would carry a stamp that is ~30 µs
+ * wrong, and a wrong stamp is worse than no measurement. */
+static bool twtt_tx_delayed(const uint8_t *pkt, uint32_t len, uint64_t target)
+{
+    uint64_t prog = dx_time_programmed(target);
+    int ret;
+
+    port_DisableEXT_IRQ();
+    dwt_forcetrxoff();
+    dwt_writetxdata((uint16_t)len, (uint8_t *)pkt, 0);
+    dwt_writetxfctrl((uint16_t)len, 0, 0);
+    dwt_setdelayedtrxtime((uint32_t)((prog & 0xFFFFFFFFFFULL) >> 8));
+    ret = dwt_starttx(DWT_START_TX_DELAYED);
+    if (ret != DWT_SUCCESS) {
+        dwt_write32bitreg(SYS_STATUS_ID,
+                          SYS_STATUS_TXFRS_BIT_MASK | SYS_STATUS_HPDWARN_BIT_MASK);
+        port_EnableEXT_IRQ();
+        return false;
+    }
+    { uint32_t dl = HAL_GetTick() + 30u;
+      while (!(dwt_read32bitreg(SYS_STATUS_ID) & SYS_STATUS_TXFRS_BIT_MASK)) {
+          if (HAL_GetTick() > dl) break;
+      }
+      dwt_write32bitreg(SYS_STATUS_ID,
+                        SYS_STATUS_TXFRS_BIT_MASK | SYS_STATUS_HPDWARN_BIT_MASK); }
+    port_EnableEXT_IRQ();
+    return true;
+}
+
+/*============================================================================
+ * The request (A → B): one per TDMA round, round-robin over the peers
+ *==========================================================================*/
+static void twtt_ping_round(uint64_t beacon_target)
+{
+    uint8_t  pkt[FUNC_ZONE_SYNC_REQ_LEN];
+    uint64_t target, stamp;
+    uint32_t now_ms;
+    uint16_t peer, seq;
+    int i, idx = -1;
+
+    if (s_net_state != NET_RUNNING) return;
+    if (g_anchor.run_state != STATE_SYNC) return;
+    /* No calibrated device TX delay → the stamp would be δ-biased. */
+    if (!s_tx_delay_valid) return;
+
+    now_ms = HAL_GetTick();
+
+    /* Drop the requests whose answer never came. */
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        if (s_twtt[i].used && s_twtt[i].req_open
+            && (int32_t)(now_ms - s_twtt[i].req_sent_ms) > (int32_t)TWTT_REQ_TIMEOUT_MS) {
+            s_twtt[i].req_open = 0;
+            s_twtt[i].n_err++;
+        }
+    }
+
+    /* The next peer in the round-robin — one whose beacon we still hear. */
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        int k  = (int)((s_twtt_rr + i) % ANCHOR_MAX_NEIGHBORS);
+        int ns = find_neighbor_slot_by_rank(s_twtt[k].peer_rank);
+        if (!s_twtt[k].used || ns < 0) continue;
+        if ((int32_t)(now_ms - g_anchor.last_heard_ms[ns])
+                > (int32_t)DL_PRESENCE_TIMEOUT_MS) continue;
+        idx = k;
+        break;
+    }
+    if (idx < 0) {
+        /* No edge yet: seed the first one from the neighbour table. */
+        int ns = -1;
+        for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+            if (!g_anchor.neighbors[i].initialized) continue;
+            if ((int32_t)(now_ms - g_anchor.last_heard_ms[i])
+                    > (int32_t)DL_PRESENCE_TIMEOUT_MS) continue;
+            ns = i;
+            break;
+        }
+        if (ns < 0) return;
+        idx = twtt_alloc(g_anchor.neighbors[ns].neighbor_rank);
+        if (idx < 0) return;
+    }
+    s_twtt_rr = (uint8_t)((idx + 1) % ANCHOR_MAX_NEIGHBORS);
+
+    /* The ping leaves 1 ms after our own beacon. */
+    target = beacon_target + (uint64_t)TWTT_PING_OFFSET_US * UUS_TO_DWT_TIME;
+    if (now_sys_ext() + ANCHOR_TX_PROGRAM_DTU > target) return;   /* too late to arm */
+
+    peer = s_twtt[idx].peer_rank;
+    seq  = s_twtt_seq;
+    stamp = twtt_stamp(target);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x41; pkt[1] = 0x88;
+    pkt[2] = (uint8_t)(g_anchor.seq & 0xFF);
+    pkt[3] = 0xCA; pkt[4] = 0xDE;
+    pkt[5] = (uint8_t)(peer & 0xFF);
+    pkt[6] = (uint8_t)((peer >> 8) & 0xFF);
+    pkt[7] = (uint8_t)(g_anchor.rank & 0xFF);
+    pkt[8] = (uint8_t)((g_anchor.rank >> 8) & 0xFF);
+    pkt[9] = FUNC_ZONE_SYNC_REQ;
+    pkt[DL_ZS_SEQ_IDX]     = (uint8_t)(seq & 0xFF);
+    pkt[DL_ZS_SEQ_IDX + 1] = (uint8_t)((seq >> 8) & 0xFF);
+    pack_40bit_ts(&pkt[DL_ZS_TXTS_IDX], stamp);
+    pkt[DL_ZS_REQ_PAD_IDX]     = 0xCC;
+    pkt[DL_ZS_REQ_PAD_IDX + 1] = 0xDD;
+
+    if (!twtt_tx_delayed(pkt, FUNC_ZONE_SYNC_REQ_LEN, target)) return;
+
+    s_twtt[idx].req_open    = 1;
+    s_twtt[idx].req_seq     = seq;
+    s_twtt[idx].req_tx_ts   = stamp & 0xFFFFFFFFFFULL;
+    s_twtt[idx].req_sent_ms = now_ms;
+    s_twtt[idx].last_ms     = now_ms;
+    s_twtt_seq++;
+    g_anchor.seq++;
+}
+
+/*============================================================================
+ * The answer (B → A): it carries t3 (B's TX), t2 (B's RX) and the echo
+ * of t1 (A's TX), so that A can solve the four-instant system.
+ *==========================================================================*/
+static void twtt_handle_req(const uint8_t *rx, uint32_t len, uint64_t rx_local)
+{
+    uint8_t  pkt[FUNC_ZONE_SYNC_RSP_LEN];
+    uint64_t peer_tx, target, stamp;
+    uint16_t dst, src, seq;
+
+    if (len < FUNC_ZONE_SYNC_REQ_LEN) return;
+    dst = (uint16_t)rx[5] | ((uint16_t)rx[6] << 8);
+    if (dst != g_anchor.rank) return;              /* not for me */
+    src = (uint16_t)rx[7] | ((uint16_t)rx[8] << 8);
+    if (src == 0 || src == g_anchor.rank) return;  /* self / invalid */
+    seq = (uint16_t)rx[DL_ZS_SEQ_IDX]
+        | (uint16_t)((uint16_t)rx[DL_ZS_SEQ_IDX + 1] << 8);
+    peer_tx = unpack_40bit_ts(&rx[DL_ZS_TXTS_IDX]);
+    if (peer_tx == 0) return;
+
+    /* Without the calibrated TX delay the answer could not carry an exact
+     * stamp — better no measurement than a wrong one. */
+    if (!s_tx_delay_valid) return;
+
+    target = rx_local + (uint64_t)TWTT_RSP_DELAY_US * UUS_TO_DWT_TIME;
+    /* The answer has to go out before the listen window ends, and there
+     * has to be enough time left to program it. */
+    if (s_wake_at_ext != 0 && target + ANCHOR_TX_PROGRAM_DTU > s_wake_at_ext) return;
+    if (now_sys_ext() + ANCHOR_TX_PROGRAM_DTU > target) return;
+
+    stamp = twtt_stamp(target);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x41; pkt[1] = 0x88;
+    pkt[2] = (uint8_t)(g_anchor.seq & 0xFF);
+    pkt[3] = 0xCA; pkt[4] = 0xDE;
+    pkt[5] = (uint8_t)(g_anchor.rank & 0xFF);
+    pkt[6] = (uint8_t)((g_anchor.rank >> 8) & 0xFF);
+    pkt[7] = (uint8_t)(src & 0xFF);
+    pkt[8] = (uint8_t)((src >> 8) & 0xFF);
+    pkt[9] = FUNC_ZONE_SYNC_RSP;
+    pkt[DL_ZS_SEQ_IDX]     = (uint8_t)(seq & 0xFF);
+    pkt[DL_ZS_SEQ_IDX + 1] = (uint8_t)((seq >> 8) & 0xFF);
+    pack_40bit_ts(&pkt[DL_ZS_TXTS_IDX], stamp);                    /* t3 */
+    pack_40bit_ts(&pkt[DL_ZS_RXTS_IDX], rx_local & 0xFFFFFFFFFFULL); /* t2 */
+    pack_40bit_ts(&pkt[DL_ZS_ECHO_IDX], peer_tx);                  /* t1 */
+    pkt[DL_ZS_RSP_PAD_IDX]     = 0xCC;
+    pkt[DL_ZS_RSP_PAD_IDX + 1] = 0xDD;
+
+    if (!twtt_tx_delayed(pkt, FUNC_ZONE_SYNC_RSP_LEN, target)) return;
+    g_anchor.seq++;
+}
+
+/*============================================================================
+ * The answer arriving at A: the measurement itself
+ *==========================================================================*/
+static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
+{
+    uint64_t t1, t2, t3, t4;
+    int64_t  nsum, msum, omega_raw, p_raw, p, omega, est, k;
+    uint16_t dst, src, seq;
+    int idx, ns;
+
+    if (len < FUNC_ZONE_SYNC_RSP_LEN) return;
+    dst = (uint16_t)rx[5] | ((uint16_t)rx[6] << 8);
+    if (dst != g_anchor.rank) return;
+    src = (uint16_t)rx[7] | ((uint16_t)rx[8] << 8);
+    if (src == 0 || src == g_anchor.rank) return;
+    seq = (uint16_t)rx[DL_ZS_SEQ_IDX]
+        | (uint16_t)((uint16_t)rx[DL_ZS_SEQ_IDX + 1] << 8);
+
+    idx = twtt_find(src);
+    if (idx < 0) return;
+    if (!s_twtt[idx].req_open) return;
+    if (s_twtt[idx].req_seq != seq) return;
+
+    t3 = unpack_40bit_ts(&rx[DL_ZS_TXTS_IDX]);
+    t2 = unpack_40bit_ts(&rx[DL_ZS_RXTS_IDX]);
+    t1 = unpack_40bit_ts(&rx[DL_ZS_ECHO_IDX]);
+    t4 = rx_local & 0xFFFFFFFFFFULL;
+    /* The echo has to be MY stamp — otherwise the answer belongs to
+     * somebody else's request. */
+    if ((s_twtt[idx].req_tx_ts & 0xFFFFFFFFFFULL) != t1) return;
+
+    s_twtt[idx].req_open = 0;
+
+    /* The sums are formed on the RAW 40-bit values: the two counters are
+     * free-running and their epochs are unknown, so both results are only
+     * known modulo 2^39. */
+    nsum = (int64_t)(t2 + t3) - (int64_t)(t1 + t4);
+    msum = (int64_t)(t2 + t4) - (int64_t)(t1 + t3);
+    omega_raw = nsum / 2;
+    p_raw     = msum / 2;
+
+    /* The delay is a length: the representative inside the deployment
+     * range is the right one. */
+    p = p_raw % TWTT_MOD;
+    if (p < 0) p += TWTT_MOD;
+    if (p > (int64_t)TWTT_MAX_DELAY_DTU) {
+        s_twtt[idx].n_err++;
+        return;
+    }
+
+    /* The offset is resolved by continuity with the clock model: the
+     * model's offset absorbs the propagation delay, so Ω_est = p − model. */
+    ns = find_neighbor_slot_by_rank(src);
+    if (ns < 0) {
+        s_twtt[idx].n_err++;
+        return;
+    }
+    est = p - (int64_t)g_anchor.neighbors[ns].offset_dtu;
+
+    /* The representative of Ω modulo 2^39 that is closest to the estimate. */
+    omega = omega_raw;
+    k = (est - omega) / TWTT_MOD;
+    omega += k * TWTT_MOD;
+    while (omega - est >  (TWTT_MOD / 2)) omega -= TWTT_MOD;
+    while (est - omega >  (TWTT_MOD / 2)) omega += TWTT_MOD;
+    if (omega - est >  (int64_t)TWTT_OFFSET_TOL_DTU
+        || est - omega >  (int64_t)TWTT_OFFSET_TOL_DTU
+        || omega >  2147483647LL || omega < -2147483648LL) {
+        /* The model and the measurement disagree too much — the model is
+         * not good enough yet (or the frame is not what it claims to
+         * be).  Publish nothing rather than a wrong offset. */
+        s_twtt[idx].n_err++;
+        return;
+    }
+
+    s_twtt[idx].have       = 1;
+    s_twtt[idx].offset_dtu = (int32_t)omega;
+    s_twtt[idx].delay_dtu  = (uint16_t)p;
+    s_twtt[idx].n_ok++;
+    s_twtt[idx].last_ms    = HAL_GetTick();
+    s_twtt_pub = (int8_t)idx;
+}
+
+/*============================================================================
+ * Publishing: the beacon carries the most recent edge, so the gateway
+ * can collect the per-edge table without asking every anchor.
+ *==========================================================================*/
+static void twtt_publish_into(uint8_t *pkt)
+{
+    const TwttEdge *e;
+    uint32_t off;
+    uint16_t dly;
+
+    if (s_twtt_pub < 0 || s_twtt_pub >= ANCHOR_MAX_NEIGHBORS) return;
+    e = &s_twtt[s_twtt_pub];
+    if (!e->used || !e->have) return;
+
+    off = (uint32_t)e->offset_dtu;
+    dly = e->delay_dtu;
+
+    pkt[DL_TS_TWTT_PEER_IDX]     = (uint8_t)(e->peer_rank & 0xFF);
+    pkt[DL_TS_TWTT_PEER_IDX + 1] = (uint8_t)((e->peer_rank >> 8) & 0xFF);
+    pkt[DL_TS_TWTT_OFFSET_IDX]     = (uint8_t)(off & 0xFF);
+    pkt[DL_TS_TWTT_OFFSET_IDX + 1] = (uint8_t)((off >> 8) & 0xFF);
+    pkt[DL_TS_TWTT_OFFSET_IDX + 2] = (uint8_t)((off >> 16) & 0xFF);
+    pkt[DL_TS_TWTT_OFFSET_IDX + 3] = (uint8_t)((off >> 24) & 0xFF);
+    pkt[DL_TS_TWTT_DELAY_IDX]     = (uint8_t)(dly & 0xFF);
+    pkt[DL_TS_TWTT_DELAY_IDX + 1] = (uint8_t)((dly >> 8) & 0xFF);
+    pkt[DL_TS_FLAGS_IDX] |= DL_TS_FLAG_TWTT_VALID;
+}
+
 static void anchor_process_rx(uint8_t *rx_buf, uint32_t frame_len)
 {
     uint16_t src = (uint16_t)rx_buf[7] | ((uint16_t)rx_buf[8] << 8);
     uint8_t  func = rx_buf[9];
+    /* P1-1: the RX latch, sampled BEFORE the buffer is parsed — the TWTT
+     * answer has to carry the instant the request arrived, and the parsing
+     * must not eat into it. */
+    uint64_t rx_local = rx_ts_ext();
 
     /* OTA frames take priority and abort normal RX */
     if (func == FUNC_OTA_DATA && frame_len >= GW_HDR_LEN + 4) {
@@ -3118,6 +3562,17 @@ static void anchor_process_rx(uint8_t *rx_buf, uint32_t frame_len)
 
     if (func == FUNC_DOWNLINK_BEACON) {
         anchor_rx_timesync(rx_buf, frame_len);
+        return;
+    }
+
+    /* P1-1: the TWTT request (a peer wants our clock) and the answer to
+     * our own request. */
+    if (func == FUNC_ZONE_SYNC_REQ) {
+        twtt_handle_req(rx_buf, frame_len, rx_local);
+        return;
+    }
+    if (func == FUNC_ZONE_SYNC_RSP) {
+        twtt_handle_rsp(rx_buf, frame_len, rx_local);
         return;
     }
 
@@ -3333,6 +3788,11 @@ static void anchor_loop(void)
             }
         }
 
+        /* P1-1: the TWTT answer has to go out before this window ends —
+         * the next beacon's TX would overwrite a frame that is still
+         * waiting in the TX buffer. */
+        s_wake_at_ext = wake_at;
+
         while (now_sys_ext() < wake_at) {
             Sleep(1);
             status = dwt_read32bitreg(SYS_STATUS_ID);
@@ -3373,6 +3833,8 @@ static void anchor_loop(void)
                     case FUNC_OTA_DATA:
                     case FUNC_OTA_END:
                     case FUNC_OTA_ABORT:
+                    case FUNC_ZONE_SYNC_REQ:   /* P1-1: TWTT request */
+                    case FUNC_ZONE_SYNC_RSP:   /* P1-1: TWTT answer  */
                         handled = 1;
                         break;
                     default:
@@ -3419,6 +3881,13 @@ static void anchor_loop(void)
                  * frame stays inside our own slot window and cannot collide
                  * with a child's beacon. */
                 anchor_twr_corr_poll();
+                /* P1-1: the TWTT ping goes out 1 ms after our own beacon.
+                 * It is a DELAYED TX, so the stamp it carries is exact.
+                 * The RX is off while it waits — no beacon falls in that
+                 * window (the slots are 6.25 ms apart and we are 1 ms
+                 * behind our own), and the answer that comes back is
+                 * handled in the next listen window. */
+                twtt_ping_round(tx_target);
             } else {
                 { char dbg[48]; sprintf(dbg, "TX_SKIP late cycle=%u\r\n",
                     (unsigned)tx_cycle); DBG_PRINT(dbg); }
@@ -3515,6 +3984,29 @@ static void anchor_loop(void)
                             (unsigned long)s->update_count,
                             (unsigned int)(s->quality * 100.0f));
                     DBG_PRINT(gl);
+                }
+            }
+
+            /* P1-1: the TWTT edges — the clock phase and the one-way delay
+             * of every edge we have measured.  This is the raw material of
+             * the zone's time axis (P2) and of the per-link ranging
+             * residual (P1-3). */
+            {
+                int ti;
+                for (ti = 0; ti < ANCHOR_MAX_NEIGHBORS; ti++) {
+                    char tl[112];
+                    if (!s_twtt[ti].used) continue;
+                    sprintf(tl, "TWTT[R=%u>R=%u] off=%lddtu(%.2fns) p=%udtu(%.2fm) "
+                                "ok=%lu err=%lu\r\n",
+                            (unsigned)g_anchor.rank,
+                            (unsigned)s_twtt[ti].peer_rank,
+                            (long)s_twtt[ti].offset_dtu,
+                            (double)s_twtt[ti].offset_dtu * 0.015649,
+                            (unsigned)s_twtt[ti].delay_dtu,
+                            (double)s_twtt[ti].delay_dtu * CM_PER_DTU_F / 100.0,
+                            (unsigned long)s_twtt[ti].n_ok,
+                            (unsigned long)s_twtt[ti].n_err);
+                    DBG_PRINT(tl);
                 }
             }
         }

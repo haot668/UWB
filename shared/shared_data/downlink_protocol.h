@@ -59,13 +59,16 @@ extern "C" {
 
 /* Zone mesh (M2) — per-edge clock sync inside a zone.
  *
- * M6 note: these two codes are NOT sent by the current firmware.  The
- * per-edge clock sync is carried by the beacon's own rate/offset fields
- * (see DL_TS_* below), and the DS-TWR path correction (FUNC_TWR_CORR) is
- * still broadcast by the zone reference -- the correction is what places
- * the members' beacons on the zone grid, so it must stay. */
-#define FUNC_ZONE_SYNC_REQ     0xEAu   /* Anchor → zone broadcast: my clock     */
-#define FUNC_ZONE_SYNC_RSP     0xEBu   /* Anchor → unicast: my reference clock  */
+ * M6 note: until P1-1 these two codes were NOT sent by the firmware.  The
+ * per-edge clock sync rode on the beacon's own rate/offset fields, and the
+ * DS-TWR path correction (FUNC_TWR_CORR) is still broadcast by the zone
+ * reference -- the correction is what places the members' beacons on the
+ * zone grid, so it must stay.
+ *
+ * P1-1: the two codes now carry the TWTT exchange between two anchors
+ * (see the frame layout below).  Nothing else uses them. */
+#define FUNC_ZONE_SYNC_REQ     0xEAu   /* Anchor → anchor unicast: TWTT request  */
+#define FUNC_ZONE_SYNC_RSP     0xEBu   /* Anchor → anchor unicast: TWTT answer   */
 
 /*============================================================================
  * Zone mesh (M2) — the "no Root" architecture
@@ -520,6 +523,19 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TS_TX_ERR_IDX          63u    /* int16 LE: this frame's TX departure
                                            * error in the sender's DTU             */
 #define DL_TS_SLOT_IDX            18u    /* own TDMA slot (255 = unassigned)        */
+/* P1-1: the TWTT result of ONE edge, published in the sender's own beacon.
+ * The bytes [19-26] were reserved since the hierarchy died (they used to
+ * hold the parent's EUI64), so this costs nothing in air time and nothing
+ * in the frame length:
+ *   [19-20] peer rank  (uint16 LE) — the edge this result belongs to
+ *   [21-24] offset     (int32 LE, DTU) — the peer's clock − my clock
+ *   [25-26] delay      (uint16 LE, DTU) — the measured one-way delay
+ * Only valid while DL_TS_FLAG_TWTT_VALID is set.  The anchor publishes the
+ * edge it measured most recently; the host collects the results of all the
+ * beacons into a per-edge table. */
+#define DL_TS_TWTT_PEER_IDX      19u
+#define DL_TS_TWTT_OFFSET_IDX    21u
+#define DL_TS_TWTT_DELAY_IDX     25u
 #define DL_TS_ROLE_IDX            27u    /* zone role: DL_ZONE_ROLE_MEMBER (0) or
                                            * DL_ZONE_ROLE_REF (1) — the MIRROR
                                            * of the zone role at [67].  M7/P0-1
@@ -555,6 +571,13 @@ typedef char dl_zone_role_polarity_check[
                                            * meaningless — receivers must drop the
                                            * frame from the TDOA pairing instead of
                                            * poisoning the average with it.        */
+#define DL_TS_FLAG_TWTT_VALID     0x40u  /* P1-1: the TWTT block at [19-26] holds a
+                                           * usable result — the peer rank, the
+                                           * clock offset (peer's clock − mine)
+                                           * and the measured one-way delay of
+                                           * that edge.  When this bit is clear
+                                           * the block is meaningless and the
+                                           * receiver must ignore it.            */
 #define DL_TS_FLAG_ROLE_V2        0x20u  /* M7/P0-1: the role byte at [27] uses
                                            * the DL_ZONE_ROLE_* encoding (0 =
                                            * member, 1 = reference).  Firmware
@@ -594,46 +617,68 @@ typedef char dl_zone_role_polarity_check[
                                            * item of the review). */
 
 /*============================================================================
- * ZONE_SYNC frames (M2) — the replacement for the Root's clock broadcast
+ * ZONE_SYNC frames (P1-1) — the TWTT exchange between two anchors
  *
- * In the "no Root" architecture there is no anchor that owns the time axis
- * of the network.  Instead, every anchor keeps a CLOCK EDGE to every
- * neighbour it hears, and picks the best edge as its reference.  Two
- * mechanisms make the zone converge on ONE axis:
+ * These two codes existed since M2 but NOTHING in the firmware ever sent
+ * them (the per-edge clock sync rides on the beacon's own rate/offset
+ * fields).  P1-1 gives them their real job: a TWO-WAY TIME TRANSFER
+ * between two anchors.
  *
- *   1. ZONE_SYNC_REQ (0xEA) — a periodic broadcast inside the zone.  Every
- *      anchor publishes the instant of its own reference anchor, already
- *      mapped onto the zone time base.  An anchor that hears two members
- *      publishing DIFFERENT instants for the same reference knows that they
- *      are not aligned and can re-solve its own edge.
+ * WHY A TWTT: the beacon-based clock model measures (propagation delay −
+ * clock phase) of every edge it hears — the distance and the clock phase
+ * are mixed and cannot be separated.  The zone's abstract time axis (P2)
+ * needs the clock phase ALONE, and the per-link ranging residual (P1-3)
+ * needs the propagation delay ALONE.  One round trip separates them:
  *
- *   2. ZONE_SYNC_RSP (0xEB) — the unicast answer to a request.  The
- *      requester gets the peer's own clock model (not just an instant), so
- *      it can re-derive its edge to that peer instead of trusting a
- *      stale broadcast.
+ *      t1 = A's TX instant        (A's clock, travels in the request)
+ *      t2 = B's RX of A's frame   (B's clock, travels back in the answer)
+ *      t3 = B's TX instant        (B's clock, travels in the answer)
+ *      t4 = A's RX of B's frame   (A's clock, local)
  *
- * Both frames carry the same payload:
- *   [0-9]   header (10 B)
- *   [10]    zone_id        (uint8, the zone this belongs to)
- *   [11]    role           (uint8, DL_ZONE_ROLE_*)
- *   [12]    quality        (uint8, quality of my own reference edge)
- *   [13]    flags          (uint8)
- *   [14-18] zone_ts40      (5 bytes, my reference instant on the zone axis)
- *   [19-20] cycle_id       (uint16, the TDMA cycle the instant belongs to)
- *   [21-22] ref_rank       (uint16 LE, the anchor I use as my reference;
- *                           0xFFFF = none yet)
- *   [23-24] pad 0xCC 0xDD
+ *      Ω_AB = [(t2 + t3) − (t1 + t4)] / 2     the peer's clock − mine
+ *      p_AB = [(t2 + t4) − (t1 + t3)] / 2     the one-way propagation delay
+ *
+ * ⚠️ The stability plan wrote the offset as
+ *      Δ_AB = [(t4 − t1) − (t3 − t2)] / 2
+ * which is p_AB — the PROPAGATION DELAY, not the clock offset: the two
+ * clock offsets cancel in that expression.  See §3.17 of the architecture
+ * document for the derivation.
+ *
+ *   FUNC_ZONE_SYNC_REQ (0xEA) — anchor A → anchor B (unicast), 20 bytes
+ *     [0-9]   header (frame ctrl, seq8, pan, dst, src, func)
+ *     [10-11] seq          (uint16 LE, the request's number)
+ *     [12-16] tx_ts40      (5 bytes, A's TX instant, 40-bit device time)
+ *     [17]    flags        (reserved, 0)
+ *     [18-19] tail pad 0xCC 0xDD
+ *
+ *   FUNC_ZONE_SYNC_RSP (0xEB) — anchor B → anchor A (unicast), 29 bytes
+ *     [0-9]   header
+ *     [10-11] seq          (uint16 LE, the request's seq, echoed)
+ *     [12-16] tx_ts40      (5 bytes, B's TX instant)
+ *     [17-21] rx_ts40      (5 bytes, B's RX instant of the request)
+ *     [22-26] echo_tx_ts40 (5 bytes, the request's tx_ts40, echoed)
+ *     [27-28] tail pad 0xCC 0xDD
+ *
+ * WHY THE ANSWER CARRIES THREE STAMPS: the TWTT needs FOUR instants, and
+ * only two of them live on the sender's side.  The plan's sketch of the
+ * answer carried B's TX stamp and the echo of A's stamp — t2 was MISSING,
+ * and without t2 the clock phase cannot be separated from the distance.
+ * The payload therefore carries t3 AND t2 (plus the echo, so that A can
+ * verify that the answer belongs to its own request).
+ *
+ * Both frames go out with a DELAYED TX, so the stamp they carry is exact:
+ * the programmed instant (floored to the DX_TIME granularity) plus the
+ * calibrated device TX delay — the same expression the beacon publishes.
  *==========================================================================*/
-#define FUNC_ZONE_SYNC_LEN         25u
-#define DL_ZS_ZONE_IDX             10u
-#define DL_ZS_ROLE_IDX             11u
-#define DL_ZS_QUALITY_IDX          12u
-#define DL_ZS_FLAGS_IDX            13u
-#define DL_ZS_TS_IDX               14u    /* 5-byte instant on the zone axis  */
-#define DL_ZS_TS_LEN                5u
-#define DL_ZS_CYCLE_IDX            19u
-#define DL_ZS_REF_RANK_IDX         21u    /* 2 bytes                          */
-#define DL_ZS_PAD_IDX              23u
+#define FUNC_ZONE_SYNC_REQ_LEN    20u
+#define FUNC_ZONE_SYNC_RSP_LEN    29u
+#define DL_ZS_SEQ_IDX             10u    /* uint16 LE                        */
+#define DL_ZS_TXTS_IDX            12u    /* 5 bytes, 40-bit device time      */
+#define DL_ZS_TXTS_LEN             5u
+#define DL_ZS_RXTS_IDX            17u    /* 5 bytes (the answer only)        */
+#define DL_ZS_ECHO_IDX            22u    /* 5 bytes (the answer only)        */
+#define DL_ZS_REQ_PAD_IDX         18u
+#define DL_ZS_RSP_PAD_IDX         27u
 
 /*============================================================================
  * TWR correction frame (zone reference → broadcast, variable length)
