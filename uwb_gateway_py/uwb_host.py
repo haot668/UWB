@@ -174,6 +174,12 @@ class State:
         #  age of the last frame in either direction, ms,
         #  when the host received the line).
         self.link_matrix: dict[tuple[int, int], tuple[int, int, int, float]] = {}
+        # P1-1: the TWTT edges.  Key = (the anchor that measured, the peer);
+        # value = (clock phase Ω in DTU, one-way delay p in DTU, when the
+        # host received the line).  The anchor carries ONE edge per beacon
+        # and rotates through its neighbours, so the table fills up over
+        # time instead of being complete every round.
+        self.twtt_edges: dict[tuple[str, int], tuple[int, int, float]] = {}
         self._net_recheck_id = None       # the 2 s re-check timer
         self._net_settle_at = 0.0         # when the anchors had their chance
         self._net_warned = False          # the "still missing" popup was shown
@@ -396,6 +402,8 @@ def parse_line(line: str):
         handle_link(parts)
     elif head == "+LINKM" and len(parts) >= 5:
         handle_linkm(parts)
+    elif head == "+TWTT" and len(parts) >= 5:
+        handle_twtt(parts)
     elif head == "+ZONE" and len(parts) >= 3:
         handle_zone(parts)
     elif head == "+FIND" and len(parts) >= 2:
@@ -2250,6 +2258,40 @@ def handle_linkm(parts):
     S.link_matrix[key] = (r_lo, r_hi, age, time.time())
 
 
+# P1-1: the DTU conversions (the firmware's constants, see
+# shared/shared_data/shared_defines.h): 1 cm = 2.132 DTU, 1 DTU = 15.649 ps.
+DTU_PER_CM_MILLI = 2132
+DTU_TO_NS = 0.015649
+
+
+def handle_twtt(parts):
+    """+TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu> — one measured edge (P1-1).
+
+    The anchor publishes the edge it measured most recently: the clock
+    phase between itself and the peer (the peer's clock − its own) and the
+    one-way propagation delay of that edge.
+
+    These are the two quantities the beacon-based clock model CANNOT
+    separate: the model only ever sees their DIFFERENCE (the propagation
+    delay − the clock phase), because one frame cannot tell a long path
+    from a late clock.  One round trip does.
+
+    The gateway forwards one line per anchor per second and the anchor
+    rotates through its neighbours, so the table fills up over a few
+    seconds rather than being complete every round.
+    """
+    try:
+        uid = parts[1].strip()
+        peer = int(parts[2].strip())
+        off = int(parts[3].strip())
+        dly = int(parts[4].strip())
+    except (ValueError, IndexError):
+        return
+    if not uid:
+        return
+    S.twtt_edges[(uid, peer)] = (off, dly, time.time())
+
+
 def link_rate(a, b):
     """The rate at which `a` hears `b` (0..100), or None if unknown."""
     if a == b:
@@ -2372,6 +2414,85 @@ def show_link_matrix():
         bg, fg = _link_cell_color(rate)
         tk.Label(lg, text=txt, bg=bg, fg=fg, font=("Segoe UI", 9),
                  padx=8, pady=2).pack(side="left", padx=3)
+
+    tk.Button(body, text="关闭", bg=C["surface"], fg=C["text"],
+              font=("Segoe UI", 9), bd=1, relief="solid", padx=12, pady=4,
+              cursor="hand2", activebackground=C["border"],
+              command=dlg.destroy).pack(anchor="e", pady=(14, 0))
+
+
+def show_twtt():
+    """The per-edge TWTT table (P1-1).
+
+    One row per measured edge: who measured whom, the clock phase between
+    the two (the peer's clock − the measurer's) and the one-way
+    propagation delay of that edge.
+
+    This is the first view in the system that shows the two quantities
+    SEPARATED.  Everywhere else (the beacon clock model, the slot
+    compensation) only their difference is visible, and that difference is
+    exactly what a long path looks like.
+    """
+    if not S.twtt_edges:
+        messagebox.showinfo(
+            "TWTT 链路",
+            "还没有 TWTT 数据。\n\n"
+            "TWTT 需要基站两两互 ping（每轮一次），"
+            "所以要组网之后跑几秒才有。", parent=root)
+        return
+
+    dlg = tk.Toplevel(root)
+    dlg.title("TWTT 链路")
+    dlg.configure(bg=C["bg"])
+    dlg.transient(root)
+    try:
+        dlg.geometry("+60+60")
+    except Exception:
+        pass
+
+    hdr = tk.Frame(dlg, bg=C["accent"], height=46)
+    hdr.pack(fill=tk.X)
+    tk.Label(hdr, text="TWTT 链路", bg=C["accent"], fg="#ffffff",
+             font=("Segoe UI", 13, "bold")).pack(side="left", padx=14, pady=12)
+    tk.Label(hdr, text="每条边一次往返的结果：时钟相位与单程时延（信标模型只能看到两者的差）",
+             bg=C["accent"], fg="#d6e9ff",
+             font=("Segoe UI", 9)).pack(side="left", padx=8)
+
+    body = tk.Frame(dlg, bg=C["bg"])
+    body.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
+
+    cols = ("测量方", "对端", "时钟相位 Ω", "单程时延 p", "数据年龄")
+    tbl = tk.Frame(body, bg=C["bg"])
+    tbl.pack(anchor="nw")
+    for j, c in enumerate(cols):
+        tk.Label(tbl, text=c, bg=C["bg"], fg=C["text"],
+                 font=("Segoe UI", 9, "bold"), width=13).grid(
+            row=0, column=j, padx=4, pady=2)
+
+    now = time.time()
+    rows = sorted(S.twtt_edges.items(),
+                  key=lambda kv: (kv[0][0], kv[0][1]))
+    for i, ((uid, peer), (off, dly, ts)) in enumerate(rows):
+        age = now - ts
+        # The offset is the peer's clock − the measurer's: positive means
+        # the peer's counter runs AHEAD of the measurer's.
+        off_ns = off * DTU_TO_NS
+        dly_m = dly * 1000.0 / DTU_PER_CM_MILLI / 100.0
+        vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns",
+                f"{dly_m:.3f} m", f"{age:.0f} s")
+        for j, v in enumerate(vals):
+            fg = C["text"]
+            if j == 4 and age > 5.0:
+                fg = C["muted"]
+            tk.Label(tbl, text=v, bg=C["bg"], fg=fg,
+                     font=("Consolas", 9), width=13).grid(
+                row=i + 1, column=j, padx=4, pady=1)
+
+    tk.Label(body,
+             text="时钟相位以发送方自己的计数器历元为基准；"
+                  "某个基站重启后它的相位会跳变（见架构文档 §3.17.5）。",
+             bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+             anchor="w").pack(fill="x", pady=(12, 0))
 
     tk.Button(body, text="关闭", bg=C["surface"], fg=C["text"],
               font=("Segoe UI", 9), bd=1, relief="solid", padx=12, pady=4,
@@ -3085,6 +3206,13 @@ def build_zones():
               font=("Segoe UI", 9), bd=1, relief="solid", padx=10, pady=4,
               cursor="hand2", activebackground=C["border"],
               command=show_link_matrix).pack(side="left", padx=4)
+    # P1-1: the TWTT table.  The link matrix shows HOW WELL two anchors
+    # hear each other; this shows the CLOCK PHASE and the DISTANCE of the
+    # same edge — the two quantities the matrix cannot tell apart.
+    tk.Button(b, text="TWTT 链路", bg=C["surface"], fg=C["text"],
+              font=("Segoe UI", 9), bd=1, relief="solid", padx=10, pady=4,
+              cursor="hand2", activebackground=C["border"],
+              command=show_twtt).pack(side="left", padx=4)
 
     # --- the list ---
     tk.Label(S._zone_frame, text="已定义的区", bg=C["bg"], fg=C["muted"],

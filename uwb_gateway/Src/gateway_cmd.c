@@ -321,6 +321,15 @@ typedef struct
      * no longer hear. */
     uint16_t beacon_cnt;     /* beacons since the last report             */
     uint8_t  beacon_rate;    /* the last reported rate (per second)       */
+    /* P1-1: the TWTT edge this anchor published in its last beacon —
+     * the peer it measured, the clock phase (DTU) and the one-way delay
+     * (DTU).  The anchor carries ONE edge per beacon and rotates through
+     * the neighbours, so the gateway reports one line per anchor per
+     * second and the HOST assembles the per-edge table. */
+    uint16_t twtt_peer;
+    int32_t  twtt_off;
+    uint16_t twtt_delay;
+    uint32_t twtt_ms;
 } gw_dev_t;
 
 static gw_dev_t gw_devs[GW_MAX_DEVICES];
@@ -1849,6 +1858,49 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                 sp += fmt_str(&sout[sp], uid);
                 sout[sp++]=',';
                 sout[sp++] = (char)('0' + st);
+                sout[sp]='\0';
+                test_run_info((unsigned char *)sout);
+            }
+        }
+
+        /* P1-1: the TWTT edge this anchor measured last.
+         *
+         * The anchor publishes the edge it measured most recently in the
+         * bytes [19-26] of its beacon, and it ROTATES through the
+         * neighbours (one ping per TDMA round).  A line per beacon would
+         * be 20 per anchor per second, so the gateway reports one line per
+         * anchor per second and the HOST assembles the per-edge table.
+         *
+         * The line is +TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>:
+         *   offset = the peer's clock − this anchor's clock (DTU)
+         *   delay = the measured one-way propagation delay (DTU) */
+        if (len >= (uint16_t)(DL_TS_TWTT_DELAY_IDX + 2)
+            && len >= (uint16_t)(DL_TS_FLAGS_IDX + 1)
+            && (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_TWTT_VALID)) {
+            gw_dev_t *d = gw_find_dev(uid);
+            uint16_t peer = (uint16_t)frame[DL_TS_TWTT_PEER_IDX]
+                          | (uint16_t)((uint16_t)frame[DL_TS_TWTT_PEER_IDX + 1] << 8);
+            int32_t  off  = (int32_t)((uint32_t)frame[DL_TS_TWTT_OFFSET_IDX]
+                          | ((uint32_t)frame[DL_TS_TWTT_OFFSET_IDX + 1] << 8)
+                          | ((uint32_t)frame[DL_TS_TWTT_OFFSET_IDX + 2] << 16)
+                          | ((uint32_t)frame[DL_TS_TWTT_OFFSET_IDX + 3] << 24));
+            uint16_t dly  = (uint16_t)frame[DL_TS_TWTT_DELAY_IDX]
+                          | (uint16_t)((uint16_t)frame[DL_TS_TWTT_DELAY_IDX + 1] << 8);
+            if (d && (HAL_GetTick() - d->twtt_ms) >= 1000u) {
+                char sout[48]; int sp = 0;
+                d->twtt_ms    = HAL_GetTick();
+                d->twtt_peer  = peer;
+                d->twtt_off   = off;
+                d->twtt_delay = dly;
+                sout[sp++]='+'; sout[sp++]='T'; sout[sp++]='W';
+                sout[sp++]='T'; sout[sp++]=',';
+                sp += fmt_str(&sout[sp], uid);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)peer);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)off);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)dly);
                 sout[sp]='\0';
                 test_run_info((unsigned char *)sout);
             }
