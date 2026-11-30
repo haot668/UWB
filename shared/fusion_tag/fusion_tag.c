@@ -324,6 +324,15 @@ typedef struct {
     uint8_t  rate_win_n;
     uint32_t last_rx_ms;         /* last frame of ANY anchor of the zone  */
     uint8_t  seen;
+    /* P2-2: the seed of the TDOA solve, ONE PER ZONE.
+     *
+     * The solver starts its iteration at the previous solution of the SAME
+     * network: the tag moves a few centimetres between two rounds, so that
+     * point is a far better start than the centroid of the anchors.  With
+     * one shared seed for the whole tag the solution of zone A became the
+     * start of zone B -- the iteration started outside B's geometry and a
+     * good fix was lost.  One seed per zone removes that coupling. */
+    dl_tdoa_seed_t solve_seed;
 } TagZoneBucket;
 
 static TagZoneBucket s_zones[DL_MAX_ZONES];
@@ -654,6 +663,55 @@ typedef struct {
     int      n_valid;
 } TagZoneFix;
 
+/*============================================================================
+ * The acceptance window for a TDOA difference.
+ *
+ * Light covers 1 m in 3.3356 ns = 213.20 DTU (1 DTU = 15.65 ps), so the
+ * window has to cover the largest legitimate path difference of the site.
+ * The dominant error source (a beacon from a different TDMA round, 50 ms
+ * = 3.19 M DTU) is removed by the cycle-id pairing -- and by this window
+ * as a second line of defence.
+ *
+ * P2-4: the unit was the truncated 213 and the cap 100 m -- both too
+ * tight for a site whose anchors are more than 100 m apart.  The value
+ * now comes from shared_defines.h (213.20 DTU/m, kept at 1/1000
+ * resolution).
+ *
+ * P2-3: the cap is now DERIVED FROM THE GEOMETRY of the solve instead of
+ * being a magic constant.  A TDOA is a path difference between the tag
+ * and two anchors, so it can never exceed the distance between those two
+ * anchors -- the largest separation of the set is the exact upper bound.
+ * The old fixed 150 m was wrong in both directions: far too wide for a
+ * 20 m site (a broken timestamp of +-3 km still passed and poisoned the
+ * solve) and still a magic number that had to be re-tuned per deployment.
+ * The absolute cap below stays as the last line of defence for a set
+ * whose geometry is unknown. */
+#define TDOA_DTU_PER_M_MILLI  ((int64_t)DTU_PER_M_MILLI)  /* shared_defines.h */
+#define TDOA_MAX_PATH_M        150LL     /* absolute cap: +-150 m of path    */
+#define TDOA_MAX_DTU           ((TDOA_MAX_PATH_M * TDOA_DTU_PER_M_MILLI) / 1000LL)
+
+/* The largest path difference the given anchor set can produce, in DTU.
+ *
+ * The bound is the largest distance between two anchors of the set; 5 m
+ * of room are added for the timing noise (the TX departure error is up to
+ * 255 DTU = 1.2 m of path, plus the RX jitter and the clock-rate error of
+ * the slot compensation). */
+static int64_t tdoa_cap_from_anchors(const dl_anchor_entry_t *a, int n)
+{
+    double worst_cm = 0.0;
+    int i, j;
+    for (i = 0; i < n; i++) {
+        for (j = i + 1; j < n; j++) {
+            double dx = (double)a[i].x_cm - (double)a[j].x_cm;
+            double dy = (double)a[i].y_cm - (double)a[j].y_cm;
+            double dz = (double)a[i].z_cm - (double)a[j].z_cm;
+            double d = sqrt(dx * dx + dy * dy + dz * dz);
+            if (d > worst_cm) worst_cm = d;
+        }
+    }
+    return (int64_t)((worst_cm + 500.0) * (double)TDOA_DTU_PER_M_MILLI / 1000.0);
+}
+
 /* Solve one zone's anchor set.  Returns true when the zone produced a
  * usable fix; the fix is written into *out either way. */
 static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
@@ -683,23 +741,6 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * never cancel the 0..43.75 ms spread between the slots, every TDOA was
      * rejected and the solver collapsed onto the centroid of the anchors. */
     #define DTU_PER_SLOT  ((int64_t)DL_SLOT_DTU_US * (int64_t)UUS_TO_DWT_TIME)
-
-    /* Acceptance window for a TDOA difference.  Light covers 1 m in 3.3356 ns
-     * = 213.20 DTU (1 DTU = 15.65 ps), so the window has to cover the
-     * largest legitimate path difference of the site.  The dominant error
-     * source (a beacon from a different TDMA round, 50 ms = 3.19 M DTU) is
-     * removed by the cycle-id pairing below — and by this window as a second
-     * line of defence: with the old (1000x too large) constant the window
-     * was ±100 km and let cross-round frames through.
-     *
-     * P2-4: the unit was the truncated 213 and the cap 100 m — both too
-     * tight for a site whose anchors are more than 100 m apart.  The value
-     * now comes from shared_defines.h (213.20 DTU/m, kept at 1/1000
-     * resolution) and the cap is 150 m of path difference, which is still
-     * two orders of magnitude below the cross-round error. */
-    #define TDOA_DTU_PER_M_MILLI  ((int64_t)DTU_PER_M_MILLI)  /* shared_defines.h */
-    #define TDOA_MAX_PATH_M        150LL     /* ±150 m of path difference    */
-    #define TDOA_MAX_DTU           ((TDOA_MAX_PATH_M * TDOA_DTU_PER_M_MILLI) / 1000LL)
 
     /* ── Slot spacing is defined in the zone reference's clock, not ours ────
      * The anchors place their beacons on the reference's grid: anchor k
@@ -806,6 +847,23 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         n_sel = k2;
     }
 
+    /* P2-3: the acceptance window of THIS solve, derived from its own
+     * geometry.  Every anchor of the set has a configured coordinate (the
+     * selection above dropped the ones without), so the largest distance
+     * between two of them is the largest path difference the set can
+     * possibly produce -- and therefore the exact bound of a sane TDOA.
+     * The absolute cap stays as the backstop for a degenerate set. */
+    int64_t tdoa_limit_dtu = TDOA_MAX_DTU;
+    if (n_sel >= 2) {
+        dl_anchor_entry_t geo[DL_MAX_TRACKED_ANCHORS];
+        int n_geo = 0;
+        for (i2 = 0; i2 < n_sel; i2++)
+            geo[n_geo++] = s_trackers[sel_idx[i2]].pos;
+        tdoa_limit_dtu = tdoa_cap_from_anchors(geo, n_geo);
+        if (tdoa_limit_dtu > TDOA_MAX_DTU) tdoa_limit_dtu = TDOA_MAX_DTU;
+        if (tdoa_limit_dtu < 0) tdoa_limit_dtu = 0;
+    }
+
     for (i2 = 0; i2 < n_set; i2++) {
         uint16_t c = s_trackers[set[i2]].cycle_id;
         int cnt = 0;
@@ -864,7 +922,7 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (!s_trackers[idx].tdoa_valid) continue;
 
                 int64_t tdoa_dtu = s_trackers[idx].tdoa_avg;
-                if (tdoa_dtu > TDOA_MAX_DTU || tdoa_dtu < -TDOA_MAX_DTU) continue;
+                if (tdoa_dtu > tdoa_limit_dtu || tdoa_dtu < -tdoa_limit_dtu) continue;
                 s_n_pair++;
 
                 toa_dtu[n_valid] = (uint64_t)(int64_t)tdoa_dtu;
@@ -901,7 +959,7 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 }
                 int64_t tdoa_dtu = toa_equiv - (int64_t)toa_dtu[0];
 
-                if (tdoa_dtu > TDOA_MAX_DTU || tdoa_dtu < -TDOA_MAX_DTU) continue;
+                if (tdoa_dtu > tdoa_limit_dtu || tdoa_dtu < -tdoa_limit_dtu) continue;
                 s_n_pair++;
 
                 toa_dtu[n_valid] = (uint64_t)toa_equiv;
@@ -926,6 +984,33 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             return false;
         }
 
+        /* P2-3: the raw fallback needs a window of its own -- the set it
+         * works on is NOT the slot-known set, it is the off-grid anchors of
+         * the dominant cycle.  It is derived from their coordinates, the
+         * same way as above.
+         *
+         * An anchor WITHOUT a coordinate is dropped here as well: it would
+         * enter the solve at the origin (0,0,0) and drag the whole
+         * solution towards the origin.  The slot-compensated path has
+         * always dropped those. */
+        int64_t tdoa_limit_raw = TDOA_MAX_DTU;
+        {
+            dl_anchor_entry_t geo[DL_MAX_TRACKED_ANCHORS];
+            int n_geo = 0;
+            int n_nocoord_raw = 0;
+            for (i = 0; i < n_set; i++) {
+                int idx = set[i];
+                if (s_trackers[idx].cycle_id != best_cycle_all) continue;
+                if (!s_trackers[idx].coord_valid) { n_nocoord_raw++; continue; }
+                geo[n_geo++] = s_trackers[idx].pos;
+            }
+            if (n_geo >= 2 && n_nocoord_raw == 0) {
+                tdoa_limit_raw = tdoa_cap_from_anchors(geo, n_geo);
+                if (tdoa_limit_raw > TDOA_MAX_DTU) tdoa_limit_raw = TDOA_MAX_DTU;
+                if (tdoa_limit_raw < 0) tdoa_limit_raw = 0;
+            }
+        }
+
         ref_idx = -1;
         for (i = 0; i < n_set; i++) {
             int idx = set[i];
@@ -940,6 +1025,16 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
              * would mix a slot-compensated anchor into the difference. */
             { char dbg[56];
               sprintf(dbg, "TDOA_CYCLE_WAIT z=%u n=%d\r\n", z->zone_id, best_cnt_all);
+              TAG_DIAG_SOLVE(dbg); }
+            return false;
+        }
+        if (!s_trackers[ref_idx].coord_valid) {
+            /* The reference of the raw fallback has no coordinate: it would
+             * enter the solve at the origin.  Say so instead of waiting
+             * for a cycle that will not help. */
+            { char dbg[64];
+              sprintf(dbg, "NO_COORD ref z=%u R%d excluded from the solve\r\n",
+                      z->zone_id, s_trackers[ref_idx].rank);
               TAG_DIAG_SOLVE(dbg); }
             return false;
         }
@@ -964,9 +1059,12 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
              * the difference therefore injects a pseudo TDOA of up to a
              * metre that passes the +-150 m window and poisons the solve. */
             if (s_trackers[idx].slot != 255) continue;
+            /* No coordinate, no anchor: it would sit at the origin and
+             * drag the solution towards (0,0). */
+            if (!s_trackers[idx].coord_valid) continue;
 
             int64_t tdoa_dtu = (int64_t)(s_trackers[idx].last_rx_ts - toa_dtu[0]);
-            if (tdoa_dtu > TDOA_MAX_DTU || tdoa_dtu < -TDOA_MAX_DTU) continue;
+            if (tdoa_dtu > tdoa_limit_raw || tdoa_dtu < -tdoa_limit_raw) continue;
             s_n_pair++;
 
             toa_dtu[n_valid] = s_trackers[idx].last_rx_ts;
@@ -1054,8 +1152,10 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
 
     float x_cm = 0, y_cm = 0, z_cm = 0, rms = 0;
     uint8_t n_inlier = 0;
-    int ret = tdoa_solve(anchors, toa_dtu, (uint8_t)n_valid,
-                         &x_cm, &y_cm, &z_cm, &rms, &n_inlier);
+    /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed. */
+    int ret = tdoa_solve_seeded(anchors, toa_dtu, (uint8_t)n_valid,
+                                &z->solve_seed,
+                                &x_cm, &y_cm, &z_cm, &rms, &n_inlier);
     if (ret < 0) return false;
 
     /* THE QUALITY SCALE.
@@ -1159,6 +1259,42 @@ static void tag_solve(void)
     int n_nozone = 0;
 
     for (zi = 0; zi < DL_MAX_ZONES; zi++) zone_n[zi] = 0;
+
+    /* P2-5: drop the anchors that have gone silent.
+     *
+     * The tracker table used to keep an anchor FOREVER: is_active was set
+     * when the anchor was heard once and never cleared.  The table holds
+     * DL_MAX_TRACKED_ANCHORS entries, so the ghosts of the anchors that
+     * were around when the tag was switched on filled it up — and every
+     * newcomer then went through the eviction path, which throws out the
+     * anchor with the LOWEST quality.  That threw out a perfectly good
+     * anchor to make room for a ghost.
+     *
+     * An anchor that has not been heard for TAG_ROOT_TIMEOUT_MS (2 s) is
+     * considered gone: it is dropped from the table and its slot is free
+     * again.  The beacons come every 50 ms, so 2 s is 40 missed frames --
+     * far beyond anything a healthy link can produce, and well past the
+     * 250 ms after which the anchor is already excluded from the solve
+     * (TAG_TRACKER_FRESH_MS). */
+    for (i = 0; i < DL_MAX_TRACKED_ANCHORS; i++) {
+        if (!s_trackers[i].is_active) continue;
+        /* Unsigned arithmetic: the tick counter wraps, and the
+ * difference is then still the right age. */
+        uint32_t age_ms = now_ms - s_trackers[i].last_seen_ms;
+        if (age_ms <= TAG_ROOT_TIMEOUT_MS) continue;
+        s_trackers[i].is_active   = 0;
+        s_trackers[i].tdoa_valid  = 0;
+        s_trackers[i].tdoa_n      = 0;
+        s_trackers[i].sc_valid    = 0;
+        s_trackers[i].quality     = 0.0f;
+        s_trackers[i].desynced    = 0;
+        s_trackers[i].desync_count = 0;
+        s_trackers[i].zone_id     = (uint8_t)DL_ZONE_ID_NONE;
+        s_trackers[i].coord_valid = 0;
+        s_trackers[i].slot        = 255;
+        s_trackers[i].last_rx_ts  = 0;
+        s_trackers[i].cycle_id    = 0;
+    }
 
     for (i = 0; i < DL_MAX_TRACKED_ANCHORS; i++) {
         if (!s_trackers[i].is_active) continue;

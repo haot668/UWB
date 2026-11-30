@@ -288,6 +288,23 @@ def parse_line(line: str):
             if hasattr(S, "_coord_timeout_id") and S._coord_timeout_id:
                 root.after_cancel(S._coord_timeout_id)
                 S._coord_timeout_id = None
+        reason = parts[2].strip().upper() if len(parts) >= 3 else ""
+        if reason == "RANGE":
+            set_status(f"坐标写入被拒绝 → {label}: 坐标超出量程", "error")
+            messagebox.showerror("坐标写入失败",
+                f"基站 {label} ({uid})\n\n"
+                "坐标超出有效范围（±327.67 m），未下发到基站。\n"
+                "请检查输入的坐标数值。",
+                parent=root)
+            return
+        if reason == "FORMAT":
+            set_status(f"坐标写入被拒绝 → {label}: 坐标格式错误", "error")
+            messagebox.showerror("坐标写入失败",
+                f"基站 {label} ({uid})\n\n"
+                "坐标格式无法解析，未下发到基站。\n"
+                "请检查输入的坐标数值。",
+                parent=root)
+            return
         set_status(f"坐标写入失败 → {label}: 主基站未确认", "error")
         messagebox.showerror("坐标写入失败",
             f"基站 {label} ({uid})\n\n"
@@ -1456,6 +1473,22 @@ def coord_batch_write(pairs, timeout_ms=20000):
     _coord_batch_next()
 
 
+# The coordinate is shipped to the anchor as a signed 16-bit centimetre
+# value.  Anything beyond +-327.67 m wraps around inside the anchor and
+# places it at a mirrored position, which silently destroys the TDOA
+# solution for the whole zone — so the host refuses it up front.
+COORD_ABS_MAX_M = 327.67
+
+
+def _coord_range_ok(x, y, z):
+    """True when all three coordinates fit the int16 centimetre field."""
+    try:
+        vals = (float(x), float(y), float(z))
+    except (TypeError, ValueError):
+        return False
+    return all(abs(v) <= COORD_ABS_MAX_M for v in vals)
+
+
 def _coord_batch_next():
     """Write to the next anchor — one at a time, so that the gateway's UART
     ring never holds more than one command."""
@@ -1464,6 +1497,19 @@ def _coord_batch_next():
         return
     uid = next(iter(bat["want"]))
     x, y, z = bat["want"][uid]
+    if not _coord_range_ok(x, y, z):
+        # Drop it from the batch and report it — never send a coordinate
+        # the anchor would have to wrap around.
+        bat["want"].pop(uid, None)
+        set_status(f"坐标超量程，未下发 → {get_label(uid)}", "error")
+        messagebox.showerror("坐标写入失败",
+            f"基站 {get_label(uid)} ({uid})\n\n"
+            f"坐标 ({x}, {y}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m）。")
+        if not bat["want"]:
+            root.after(0, coord_batch_finish)
+        else:
+            _coord_batch_next()
+        return
     send_cmd(f"AT+COORD={uid},{x:.2f},{y:.2f},{z:.2f}")
 
 
@@ -2203,31 +2249,41 @@ def zone_coord(rank):
     return None
 
 
-def zone_check(zid):
-    """The geometric sanity of a zone.
+def zone_check_detail(zid):
+    """The geometric sanity of a zone, split into BLOCKING and WARNING.
 
     Two things make a zone unusable, and BOTH are visible from the
     coordinates the operator entered — no hardware needed:
 
     * fewer than three anchors: two TDOAs for two unknowns is exactly
-      determined, there is nothing left to check the solution against;
+      determined, there is nothing left to check the solution against.
+      Such a zone can carry the time sync but it can NEVER produce a
+      position, so forming it is pointless — this one is BLOCKING.
+    * a missing coordinate: the anchor would enter the solve at the
+      origin and drag the whole solution towards (0,0).  BLOCKING as
+      well — the operator has to set the coordinates first.
     * a collinear layout: the TDOA hyperbolas of anchors on one line do
       not intersect in a unique point, so the solve is degenerate however
-      good the measurements are.
+      good the measurements are.  This one is only a WARNING: the mesh
+      still comes up, the tags just get a poor fix, and the operator may
+      have a reason for it.
 
     The collinearity test is the area of the triangle spanned by the
     anchors against the square of their spread: below 1 % the layout is
     a line for every practical purpose.
+
+    Returns (blocking, warnings) — two lists of readable text.
     """
     ranks = zone_ranks(zid)
     pts = [zone_coord(r) for r in ranks]
     pts = [p for p in pts if p is not None]
-    problems = []
+    blocking = []
+    warnings = []
     if len(ranks) < 3:
-        problems.append(f"只有 {len(ranks)} 个基站（至少 3 个）")
+        blocking.append(f"只有 {len(ranks)} 个基站（TDOA 定位至少要 3 个）")
     missing = [r for r in ranks if zone_coord(r) is None]
     if missing:
-        problems.append("未设坐标: " + ",".join(f"R{r}" for r in missing))
+        blocking.append("未设坐标: " + ",".join(f"R{r}" for r in missing))
     if len(pts) >= 3:
         # The convex hull (monotone chain).  Collinear points are dropped
         # from the hull, so a hull of fewer than three points means the
@@ -2235,7 +2291,7 @@ def zone_check(zid):
         # exactly the one a naive "area of the hull" test would miss.
         hull = convex_hull(pts)
         if len(hull) < 3:
-            problems.append("基站共线（TDOA 几何退化）")
+            warnings.append("基站共线（TDOA 几何退化）")
         else:
             a = 0.0
             for i in range(len(hull)):
@@ -2247,8 +2303,14 @@ def zone_check(zid):
             ys = [p[1] for p in hull]
             span = max(max(xs) - min(xs), max(ys) - min(ys))
             if span > 0 and area / (span * span) < 0.01:
-                problems.append("基站共线（TDOA 几何退化）")
-    return problems
+                warnings.append("基站共线（TDOA 几何退化）")
+    return blocking, warnings
+
+
+def zone_check(zid):
+    """Every problem of a zone, blocking ones first."""
+    blocking, warnings = zone_check_detail(zid)
+    return blocking + warnings
 
 
 def zone_status(zid):
@@ -2284,12 +2346,19 @@ def zone_send_one(zid):
         return False
     if z["ref"] not in ranks:
         ranks = [z["ref"]] + [r for r in ranks if r != z["ref"]]
-    if len(ranks) < 2:
-        set_status(f"区 {zid} 至少要 2 个基站（1 参考 + 1 成员）", "error")
+    # P2-1: the check that used to run here only looked at the GEOMETRY
+    # and printed a warning; a zone with two anchors, or with anchors
+    # without coordinates, was formed anyway — and then it could never
+    # produce a position, which looks like a broken tag rather than a
+    # broken roster.  The blocking problems (fewer than three anchors,
+    # missing coordinates) now stop the dispatch, the degenerate geometry
+    # stays a warning.
+    blocking, warnings = zone_check_detail(zid)
+    if blocking:
+        set_status(f"区 {zid} 不能组网：{'；'.join(blocking)}", "error")
         return False
-    probs = zone_check(zid)
-    if probs:
-        set_status(f"区 {zid} 几何有问题：{'；'.join(probs)}", "warning")
+    if warnings:
+        set_status(f"区 {zid} 几何有问题：{'；'.join(warnings)}", "warning")
     send_cmd(f"AT+ZONE={zid}")
     send_cmd("AT+NETSTART=" + str(ranks[0]) + "," + ",".join(str(r) for r in ranks[1:]))
     z["sent"] = True
@@ -2321,12 +2390,15 @@ def zone_send_all():
     zids = sorted(S.zones.keys())
     good = []
     for zid in zids:
-        if zone_get(zid).get("ref") and len(zone_ranks(zid)) >= 2:
+        # P2-1: the same rule as zone_send_one() -- a zone that cannot
+        # produce a position is not dispatched at all.
+        blocking, _ = zone_check_detail(zid)
+        if zone_get(zid).get("ref") and not blocking:
             good.append(zid)
         else:
-            zone_get(zid)["note"] = "跳过（缺参考或成员太少）"
+            zone_get(zid)["note"] = "跳过（缺参考、基站太少或没设坐标）"
     if not good:
-        set_status("没有可下发的区 — 每个区至少要有参考锚点和 1 个成员", "error")
+        set_status("没有可下发的区 — 每个区至少要有 3 个基站、1 个参考，且都已设坐标", "error")
         return
     S.zone_queue = list(good)
     zone_send_next()
@@ -3680,6 +3752,11 @@ def build_settings():
             messagebox.showwarning("统一写入Z", "没有在线且已设置 X/Y 的基站。\n\n请先逐个写入各基站的 X/Y 坐标。")
             return
         for uid, ax, ay in targets:
+            if not _coord_range_ok(ax, ay, z):
+                messagebox.showerror("统一写入Z",
+                    f"基站 {get_label(uid)} ({uid}) 的坐标 "
+                    f"({ax}, {ay}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m），未下发。")
+                return
             send_cmd(f"AT+COORD={uid},{ax:.2f},{ay:.2f},{z:.2f}")
             S.devices[uid]["az"] = z
             S.anchor_coords[uid] = (ax, ay, z)
@@ -4154,6 +4231,11 @@ def open_coord_dialog(uid):
             z = float(entries["az"].get())
         except ValueError:
             messagebox.showerror("无效输入", "坐标必须为数字值。", parent=dialog)
+            return
+        if not _coord_range_ok(x, y, z):
+            messagebox.showerror("无效输入",
+                f"坐标 ({x}, {y}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m）。",
+                parent=dialog)
             return
         if not send_cmd(f"AT+COORD={uid},{x:.2f},{y:.2f},{z:.2f}"):
             messagebox.showerror("发送失败", "串口未连接或写入错误。", parent=dialog)

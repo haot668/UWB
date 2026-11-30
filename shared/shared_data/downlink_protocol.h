@@ -895,6 +895,41 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
                uint8_t *n_inlier_out);
 
 /*============================================================================
+ * tdoa_solve_seeded -- the same solver with an EXPLICIT seed.
+ *
+ * Why this exists
+ * ---------------
+ * tdoa_solve() keeps the previous solution in a FILE-LEVEL static and uses
+ * it as the primary seed of the next solve.  That is right for a solver
+ * that serves ONE network, but the tag solves SEVERAL ZONES in one round
+ * (zone 0 .. DL_MAX_ZONES-1), each of them an independent anchor set with
+ * its own coordinates and its own clock.  With a shared static the
+ * solution of zone A became the seed of zone B: the solver started
+ * outside B's geometry, the residual came out large, and a good fix was
+ * thrown away for a bad one.  With one zone only the bug is invisible.
+ *
+ * The caller therefore owns the seed and keeps ONE per zone.  The seed is
+ * updated in place on a successful solve (the position just found is the
+ * best seed for the next round of the SAME zone).
+ *============================================================================*/
+typedef struct {
+    float    x_cm;
+    float    y_cm;
+    float    z_cm;
+    uint8_t  valid;      /* 0 = no previous solution yet (start at the
+                           *        centroid); 1 = the fields hold the
+                           *        previous solution of this network.  */
+} dl_tdoa_seed_t;
+
+int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
+                      const uint64_t *toa_dtu,
+                      uint8_t num_anchors,
+                      dl_tdoa_seed_t *seed,
+                      float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                      float *rms_out,
+                      uint8_t *n_inlier_out);
+
+/*============================================================================
  * Anchor runtime state (set via AT+COORD from host, broadcast in TimeSync)
  *============================================================================*/
 void dl_set_anchor_coord(uint16_t rank, int16_t x_cm, int16_t y_cm, int16_t z_cm);

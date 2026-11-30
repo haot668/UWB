@@ -515,28 +515,44 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
  *   start with the smaller residual wins.
  *============================================================================*/
 
-/* The last solution, used as the seed of the next solve. */
-static float s_prev_x_cm = 0.0f;
-static float s_prev_y_cm = 0.0f;
-static float s_prev_z_cm = 0.0f;
-static int   s_prev_valid = 0;
+/* The last solution, used as the seed of the next solve.
+ *
+ * This seed belongs to the SINGLE-NETWORK entry point tdoa_solve().  The
+ * multi-zone tag must NOT use it: every zone is an independent anchor set
+ * with its own coordinates, so the solution of zone A must never be the
+ * starting point of zone B.  For that case the caller owns the seed and
+ * calls tdoa_solve_seeded() with one seed per zone. */
+static dl_tdoa_seed_t s_global_seed = { 0.0f, 0.0f, 0.0f, 0u };
 
-int tdoa_solve(const dl_anchor_entry_t *anchors,
-               const uint64_t *toa_dtu,
-               uint8_t num_anchors,
-               float *x_cm_out, float *y_cm_out, float *z_cm_out,
-               float *rms_out,
-               uint8_t *n_inlier_out)
+int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
+                      const uint64_t *toa_dtu,
+                      uint8_t num_anchors,
+                      dl_tdoa_seed_t *seed,
+                      float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                      float *rms_out,
+                      uint8_t *n_inlier_out)
 {
     float tdoa_cm[DL_MAX_ANCHORS];
     float x = 0.0f, y = 0.0f, z = 0.0f;
     float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+    /* The seed of the primary start.  A NULL seed means "no previous
+     * solution" -- the solve then starts at the centroid, exactly like a
+     * first-ever solve. */
+    float seed_x = 0.0f, seed_y = 0.0f, seed_z = 0.0f;
+    int   seed_valid = 0;
     int k, j;
     uint8_t n = num_anchors;
     int use_2d = 0;
     int z_valid = 0;
     /* The largest distance between two anchors: no TDOA can exceed it. */
     float spread = 0.0f;
+
+    if (seed) {
+        seed_x     = seed->x_cm;
+        seed_y     = seed->y_cm;
+        seed_z     = seed->z_cm;
+        seed_valid = seed->valid ? 1 : 0;
+    }
 
     /* Two anchors make ONE TDOA, and one TDOA cannot place a tag in a
      * plane.  The old guard was "n < 2", which let a two-anchor call
@@ -661,7 +677,7 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
         {
             int try_2d = use_2d || (attempt > 0);
 
-            if (s_prev_valid)
+            if (seed_valid)
             {
                 float tx, ty, tz, tr;
                 uint8_t tu; float tzi;
@@ -672,9 +688,9 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
                  * only the REPORTED height was replaced afterwards, so the
                  * position that came out did not satisfy the height that
                  * was published with it.) */
-                float sz = try_2d ? cz : s_prev_z_cm;
+                float sz = try_2d ? cz : seed_z;
                 if (gn_solve(anchors, tdoa_cm, n, try_2d,
-                             s_prev_x_cm, s_prev_y_cm, sz,
+                             seed_x, seed_y, sz,
                              &tx, &ty, &tz, &tr, &tu, &tzi) == 0
                     && z_result_usable(try_2d, tzi))
                 {
@@ -715,8 +731,12 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
 
         x = bx; y = by; z = bz;
 
-        /* Remember the solution as the seed of the next round. */
-        s_prev_x_cm = bx; s_prev_y_cm = by; s_prev_z_cm = bz; s_prev_valid = 1;
+        /* Remember the solution as the seed of the next round -- in the
+         * caller's seed, i.e. in the ONE that belongs to this network. */
+        if (seed) {
+            seed->x_cm = bx; seed->y_cm = by; seed->z_cm = bz;
+            seed->valid = 1;
+        }
 
         /* In the horizontal-plane solve the height carries no information:
          * the plane of the anchors.  The solve ran with that very height
@@ -735,4 +755,25 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
      * 3D fit).  The caller must NOT read a height in the second case as
      * a measured one. */
     return z_valid ? 1 : 0;
+}
+
+/*============================================================================
+ * tdoa_solve -- the single-network entry point.
+ *
+ * It keeps the seed in a file-level static, which is what the tag used to
+ * do for ALL of its zones at once.  The seed is now owned by the caller
+ * (tdoa_solve_seeded); this wrapper exists for the single-network
+ * callers and for the host-side solver test, whose signature must not
+ * change.
+ *============================================================================*/
+int tdoa_solve(const dl_anchor_entry_t *anchors,
+               const uint64_t *toa_dtu,
+               uint8_t num_anchors,
+               float *x_cm_out, float *y_cm_out, float *z_cm_out,
+               float *rms_out,
+               uint8_t *n_inlier_out)
+{
+    return tdoa_solve_seeded(anchors, toa_dtu, num_anchors, &s_global_seed,
+                             x_cm_out, y_cm_out, z_cm_out,
+                             rms_out, n_inlier_out);
 }

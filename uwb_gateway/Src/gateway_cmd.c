@@ -1741,14 +1741,34 @@ static int parse_int(const char *s)
     return neg ? -val : val;
 }
 
+/* Coordinate limits.  The coordinate is shipped to the anchor as a signed
+ * 16-bit value in centimetres, so anything beyond +-32767 cm would wrap
+ * around (e.g. 40000 cm → -25536 cm) and silently move the anchor to the
+ * wrong side of the site — poisoning the whole zone's TDOA solution.
+ * The host works in metres; 327.67 m is a generous site radius for a
+ * grain silo and is far above anything a user can type by accident. */
+#define GW_COORD_ABS_MAX_CM 32767
+
 /* Parse coordinate — returns cm units.
  * Accepts optional decimal point with up to 2 fractional digits.
- *    "2.50" → 250    "1.0" → 100    "-3.5" → -350    "0" → 0   */
-static int parse_coord(const char *s)
+ *    "2.50" → 250    "1.0" → 100    "-3.5" → -350    "0" → 0
+ * *ok is cleared when the field has no digits or the number is absurd —
+ * the caller must then refuse the command instead of writing a wrapped
+ * value into the anchor. */
+static int parse_coord(const char *s, int *ok)
 {
-    int val = 0, neg = 0, frac = 0, frac_digits = 0;
+    long val = 0, frac = 0;
+    int neg = 0, frac_digits = 0, digits = 0;
+
+    if (ok) *ok = 1;
     if (*s == '-') { neg = 1; s++; }
-    while (*s >= '0' && *s <= '9') { val = val * 10 + (*s - '0'); s++; }
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10 + (*s - '0');
+        s++;
+        digits++;
+        if (val > 100000L) { if (ok) *ok = 0; return 0; }
+    }
+    if (digits == 0) { if (ok) *ok = 0; return 0; }
     if (*s == '.') {
         s++;
         while (*s >= '0' && *s <= '9' && frac_digits < 2) {
@@ -1762,7 +1782,23 @@ static int parse_coord(const char *s)
     /* Normalize: if only 1 fractional digit, scale to 2 digits */
     if (frac_digits == 1) frac *= 10;
     val = val * 100 + frac;
-    return neg ? -val : val;
+    return (int)(neg ? -val : val);
+}
+
+/* Report a coordinate-write rejection to the host.
+ * Format: "+COORD_ERR,<uid>,<RANGE|FORMAT>" — the uid stays in field 1
+ * so the existing host dispatcher keeps working. */
+static void coord_err_report(uint16_t uid, const char *why)
+{
+    char err[40];
+    int pos = 0, i;
+    err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
+    err[pos++]='_'; err[pos++]='E'; err[pos++]='R'; err[pos++]='R'; err[pos++]=',';
+    pos += fmt_hex4(&err[pos], uid);
+    err[pos++]=',';
+    for (i = 0; why[i] && i < 8; i++) err[pos++] = why[i];
+    err[pos++]='\r'; err[pos++]='\n'; err[pos]='\0';
+    test_run_info((unsigned char *)err);
 }
 
 /* Format coordinate (cm) as meters string with 2 fractional digits.
@@ -1912,6 +1948,8 @@ static void gateway_coord_write(const char *cmd)
     const char *p = cmd;
     char uid_str[8];
     int x, y, z, i;
+    int okx, oky, okz;
+    uint16_t dst;
 
     if (*p != '=') return;
     p++;
@@ -1922,16 +1960,33 @@ static void gateway_coord_write(const char *cmd)
     uid_str[i] = '\0';
 
     if (*p != ',') return; p++;
-    x = parse_coord(p);
+    x = parse_coord(p, &okx);
     while (*p && *p != ',') p++;
     if (*p != ',') return; p++;
-    y = parse_coord(p);
+    y = parse_coord(p, &oky);
     while (*p && *p != ',') p++;
     if (*p != ',') return; p++;
-    z = parse_coord(p);
+    z = parse_coord(p, &okz);
+
+    dst = parse_uid(uid_str);
+
+    /* Malformed field — refuse the write instead of pushing a garbage
+     * coordinate into the anchor. */
+    if (!okx || !oky || !okz) {
+        coord_err_report(dst, "FORMAT");
+        return;
+    }
+    /* Out of the int16 range the anchor understands — a wrapped value
+     * would place the anchor at a mirrored position and destroy the
+     * TDOA solution for the whole zone. */
+    if (x > GW_COORD_ABS_MAX_CM || x < -GW_COORD_ABS_MAX_CM ||
+        y > GW_COORD_ABS_MAX_CM || y < -GW_COORD_ABS_MAX_CM ||
+        z > GW_COORD_ABS_MAX_CM || z < -GW_COORD_ABS_MAX_CM) {
+        coord_err_report(dst, "RANGE");
+        return;
+    }
 
     {
-        uint16_t dst = parse_uid(uid_str);
         uint8_t payload[8];
         int ack_ok = 0;
 #ifdef FUSION_DOWNLINK_MODE
