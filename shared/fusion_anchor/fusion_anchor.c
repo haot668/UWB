@@ -1026,6 +1026,29 @@ static bool tdma_grid_target(uint64_t *target_out, uint16_t *cycle_out)
         /* The reference owns the zone's grid: its cycle length IS the
          * nominal period. */
         s_grid_period = period;
+
+        /* Reference-side grid diagnostic — the mirror of the member's GRID
+         * line.  Without it the reference's grid would be invisible in the
+         * log (a reference never receives its own beacon, so the member-side
+         * diagnostic never runs on it).
+         *
+         * dlt sweeps 0..period by DESIGN here: the reference schedules the
+         * NEXT grid instant, so the margin grows until that instant passes
+         * and then jumps back to a full period.  The cycle index k is the
+         * quantity to watch — it must advance by one per cycle. */
+        {
+            static uint32_t s_last_diag_ms;
+            uint32_t now_ms = HAL_GetTick();
+            if (now_ms - s_last_diag_ms > 2000u) {
+                s_last_diag_ms = now_ms;
+                long dlt_us = (long)(((int64_t)tgt - (int64_t)now)
+                                     / (int64_t)UUS_TO_DWT_TIME);
+                char dbg[64];
+                sprintf(dbg, "GRID_REF k=%lu cyc=%u dlt_us=%ld\r\n",
+                        (unsigned long)k, (unsigned)cyc, dlt_us);
+                DBG_PRINT(dbg);
+            }
+        }
         *target_out = tgt;
         *cycle_out  = cyc;
         return true;
@@ -1426,8 +1449,6 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
     dwt_forcetrxoff();
     dwt_writetxdata(DL_TIMESYNC_LEN, pkt, 0);
     dwt_writetxfctrl(DL_TIMESYNC_LEN, 0, 0);
-
-    uint64_t period_dtu = (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
 
     /* SPI jitter test: dwt_starttx() command time, measured with SYS_TIME hi32.
      * Separated for IMMEDIATE vs DELAYED modes (different jitter characteristics).
@@ -2567,44 +2588,58 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
 
                 /* Grid epoch diagnostic (P1-D).
                  *
-                 * dom  = base_local_time - base_origin.  Must be 0: it is the
-                 *        distance between the two epochs the cycle index and
-                 *        the target instant are counted from.  Any non-zero
-                 *        value means the two domains drifted apart again.
                  * k    = the cycle index derived from now.  Must increase
-                 *        monotonically, one step per cycle.
-                 * tgt  = the grid instant of the current cycle (origin + k*P
-                 *        + our slot offset).  (tgt - now) must stay inside
-                 *        [-P, +slot] and advance by one whole cycle each
-                 *        round; if it jumps between two values exactly one
-                 *        period apart, the "instant has passed" bump is
-                 *        compensating a cycle slip — worth a look at the
-                 *        factor estimate. */
+                 *        monotonically, one step per cycle (≈ 40 per 2 s at
+                 *        20 cycles/s).
+                 * dlt  = (target instant - now), in MICROSECONDS.  For a
+                 *        member this is the margin to its own slot of the
+                 *        current cycle; because the reference refreshes
+                 *        base_origin on every beacon, it stays CONSTANT
+                 *        (≈ the slot offset: 6.25 ms per slot) instead of
+                 *        advancing a whole cycle per round.  If it jumps
+                 *        between two values exactly one period (50 ms) apart,
+                 *        the "instant has passed" bump is compensating a
+                 *        cycle slip — look at the factor estimate.
+                 * dom  = base_local_time - base_origin.  Since P1-D assigns
+                 *        one from the other, it is 0 BY CONSTRUCTION: it only
+                 *        proves the assignment ran.  Do NOT read it as a
+                 *        drift detector — k's monotonicity and dlt's
+                 *        stability are the real indicators.
+                 *
+                 * dlt is printed in microseconds, not in DTU: a slot-7
+                 * member's margin is 2.8e9 DTU, which does NOT fit in
+                 * armcc's 32-bit `long` (and would print with the sign
+                 * flipped).  1 µs = UUS_TO_DWT_TIME DTU.
+                 *
+                 * gp and slot_off are both derived from the SAME live
+                 * factor, so the printed margin is internally consistent
+                 * even if s_grid_period (which the guard uses) was computed
+                 * one call earlier with a slightly different factor. */
                 {
-                    uint64_t gp = s_grid_period ? s_grid_period
-                                 : ((uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME);
-                    uint64_t now_dbg = now_sys_ext();
-                    int64_t  dom_dbg = (int64_t)(g_tdma_ref.base_local_time
-                                                - g_tdma_ref.base_origin);
-                    uint64_t k_dbg = 0;
-                    if (gp && now_dbg >= g_tdma_ref.base_local_time) {
-                        k_dbg = (now_dbg - g_tdma_ref.base_local_time) / gp;
-                    }
                     double f_dbg = 1.0;
                     const AnchorClockSync *sd = ref_sync();
                     if (sd && sd->update_count >= 3) f_dbg = sd->factor;
                     if (!(f_dbg > 0.5 && f_dbg < 2.0)) f_dbg = 1.0;
+                    uint64_t gp = (uint64_t)((double)((uint64_t)DL_TIMESYNC_PERIOD_UUS
+                                                 * UUS_TO_DWT_TIME) * f_dbg);
+                    if (gp == 0) gp = (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
+                    uint64_t now_dbg = now_sys_ext();
+                    int64_t  dom_dbg = (int64_t)g_tdma_ref.base_local_time
+                                     - (int64_t)g_tdma_ref.base_origin;
+                    uint64_t k_dbg = 0;
+                    if (now_dbg >= g_tdma_ref.base_local_time) {
+                        k_dbg = (now_dbg - g_tdma_ref.base_local_time) / gp;
+                    }
                     uint64_t slot_off_dbg = (uint64_t)((double)((uint64_t)g_anchor.my_slot_idx
                                              * ANCHOR_SLOT_DTU_US * UUS_TO_DWT_TIME) * f_dbg);
                     uint64_t tgt_dbg = g_tdma_ref.base_origin + k_dbg * gp + slot_off_dbg;
-                    /* Only the DIFFERENCES are printed: the absolute DTU
-                     * stamps are 40+ bit and armcc's `unsigned long` is 32
-                     * bit, so printing them raw would truncate into
-                     * nonsense.  (tgt - now) is small and exact. */
-                    long dlt_dbg = (long)(int64_t)(tgt_dbg - now_dbg);
+                    /* Signed 64-bit difference: both operands are < 2^63, so
+                     * the subtraction is exact and the sign is right. */
+                    int64_t dlt_dtu = (int64_t)tgt_dbg - (int64_t)now_dbg;
+                    long dlt_us = (long)(dlt_dtu / (int64_t)UUS_TO_DWT_TIME);
                     char dbg2[96];
-                    sprintf(dbg2, "GRID k=%lu dom=%ld dlt=%ld slot=%u\r\n",
-                            (unsigned long)k_dbg, (long)dom_dbg, dlt_dbg,
+                    sprintf(dbg2, "GRID k=%lu dom=%ld dlt_us=%ld slot=%u\r\n",
+                            (unsigned long)k_dbg, (long)dom_dbg, dlt_us,
                             (unsigned)g_anchor.my_slot_idx);
                     DBG_PRINT(dbg2);
                 }
