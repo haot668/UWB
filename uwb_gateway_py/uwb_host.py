@@ -166,6 +166,15 @@ class State:
         # cannot hear (+NETAXIS).  The first is "who is really gone", the
         # second is "whose link to the zone's time axis is impaired".
         self.net_axis_missing_ranks: set[int] = set()
+        # R1-3: the AXIS ANCHOR ITSELF is gone (+NETAXIS,...,LOST).  This
+        # is not "the axis cannot hear R5" — it is "there is no axis any
+        # more", and the zone has no time axis to be degraded about.
+        self.net_axis_lost: bool = False
+        # R1-5: when the host last received a +NETMISS line.  The gateway
+        # only sends it when the union CHANGES, so the age of this stamp
+        # is what tells "everything is fine" from "the gateway stopped
+        # telling us".
+        self.netmiss_ts: float = 0.0
         # The roster members that are really on the grid (from +NETGRID).
         self.net_grid_ranks: set[int] = set()
         # P0-2: the link matrix.  Key = (low rank, high rank); value =
@@ -854,6 +863,10 @@ def zone_sys_status():
     axis = getattr(S, "net_root_rank", 0) or 0
     missing = getattr(S, "net_missing_ranks", None) or set()
     grid = getattr(S, "net_grid_ranks", None) or set()
+    # R1-3: the axis anchor itself may be gone (+NETAXIS,...,LOST).  That
+    # is a stronger statement than "the axis cannot hear R5": there is no
+    # axis any more, so the zone has no time axis to be degraded about.
+    axis_lost = bool(getattr(S, "net_axis_lost", False))
     axis_missing = bool(axis) and (axis in missing)
     if grid:
         others_up = [r for r in roster if r != axis and r in grid]
@@ -861,7 +874,7 @@ def zone_sys_status():
         # The gateway has not reported the grid yet — fall back to the
         # presence union, which is the same question asked differently.
         others_up = [r for r in roster if r != axis and r not in missing]
-    if axis_missing:
+    if axis_missing or axis_lost:
         return ZONE_STATUS_DOWN if not others_up else ZONE_STATUS_DEGRADED
     if missing:
         return ZONE_STATUS_DEGRADED
@@ -892,6 +905,11 @@ def net_success_missing():
     for r in roster:
         if r in miss or r in ack_miss or not _anchor_running(r):
             out.append(r)
+    # R1-3: the axis anchor being gone means the zone has no time axis —
+    # it counts as missing even when somebody else still hears it.
+    axis = getattr(S, "net_root_rank", 0) or 0
+    if axis and getattr(S, "net_axis_lost", False) and axis not in out:
+        out.append(axis)
     return out
 
 
@@ -1340,6 +1358,11 @@ def handle_netmiss(parts):
     # "everybody is back", and without clearing the set here a member that
     # had dropped out would stay excluded from the solve for ever.
     S.net_missing_ranks = set(miss_ranks)
+    # R1-5: when did this report arrive?  The gateway only sends the line
+    # when the union CHANGES, so a host that has not heard from the
+    # gateway for a while is holding an old view — the freshness is what
+    # tells "everything is fine" from "the gateway stopped telling us".
+    S.netmiss_ts = time.time()
     if not miss_ranks:
         set_status(f"✓ 区 R{root_rank} 报告全部成员在位", "success")
         return
@@ -1356,6 +1379,12 @@ def handle_netaxis(parts):
     member's link to the zone's time axis is already impaired — long
     before the member disappears from the union.  The host uses it to
     raise the axis alarm instead of waiting for the member to vanish.
+
+    R1-3: the line may end with ",LOST".  That is a DIFFERENT statement:
+    the axis anchor ITSELF has gone silent, so its view is stale and says
+    nothing about who is in the zone any more.  The tail is at the end of
+    the line so that an old parser (count in parts[2], the ranks right
+    after it) still reads the line correctly.
     """
     try:
         axis_rank = int(parts[1].strip())
@@ -1364,6 +1393,16 @@ def handle_netaxis(parts):
         return
     miss_ranks = [int(p.strip()) for p in parts[3:3 + miss_cnt]
                   if p.strip().isdigit()]
+    axis_lost = (parts[-1].strip().upper() == "LOST")
+    S.net_axis_lost = bool(axis_lost)
+    if axis_lost:
+        # R1-3: the view is stale.  It does NOT say that the axis cannot
+        # hear these members — it says there is no view any more, because
+        # the axis anchor itself has gone silent.  Keeping the member list
+        # would blame the wrong link.
+        S.net_axis_missing_ranks = set()
+        set_status(f"⛔ 轴锚 R{axis_rank} 失联 — 区时轴失去参考", "error")
+        return
     S.net_axis_missing_ranks = set(miss_ranks)
     if not miss_ranks:
         return

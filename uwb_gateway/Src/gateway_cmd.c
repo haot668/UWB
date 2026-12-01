@@ -266,6 +266,14 @@ static int hex_byte(char hi, char lo, uint8_t *out)
 #define GW_MAX_DEVICES        48
 #define GW_TIMEOUT_MS         15000  /* 15 s → offline */
 #define GW_HEARTBEAT_MS        8000  /*  8 s heartbeat */
+/* R1-3: how long the zone's reference anchor may stay silent before its
+ * presence view is declared stale ("+NETAXIS,...,LOST").
+ *
+ * The axis anchor beacons once per TDMA round (50 ms), so 200 ms is four
+ * missed rounds — long enough that a single lost frame does not raise the
+ * alarm, short enough that the alarm is raised within 400 ms including the
+ * 200 ms presence tick. */
+#define GW_AXIS_STALE_MS        200
 /* How often a type conflict may be reported for the same id.  A colliding
  * anchor/tag pair flips the type on every frame, so the report has to be
  * rate-limited or the serial link drowns in it. */
@@ -381,6 +389,22 @@ static gw_presence_src_t gw_presence[NET_MAX_PARTICIPANTS];
 static uint16_t gw_net_axis_present = 0;
 static int      gw_net_axis_present_valid = 0;
 
+/* R1: the ageing of the two presence views.
+ *
+ * gw_net_axis_last_ms   — when the zone's reference anchor last sent a
+ *                          frame.  +NETAXIS used to be refreshed ONLY by the
+ *                          axis anchor itself, so when the axis anchor died
+ *                          the data source disappeared for ever and the host
+ *                          kept the last snapshot — which looks exactly like
+ *                          "the axis is fine, it just cannot hear R5".
+ * gw_net_root_last_ms   — same for the reference anchor as a whole.
+ * gw_net_axis_lost_reported — the "the axis is gone" line already went out;
+ *                          do not repeat it until the axis comes back. */
+static uint32_t gw_net_axis_last_ms = 0;
+static uint32_t gw_net_root_last_ms = 0;
+static uint8_t  gw_net_axis_lost_reported = 0;
+static uint8_t  gw_net_root_lost = 0;
+
 /* P0-2: the link matrix (see below). */
 static void gw_link_reset(void);
 
@@ -436,7 +460,178 @@ static void gw_presence_reset(void)
     gw_net_present = 0;
     gw_net_axis_present_valid = 0;
     gw_net_axis_present = 0;
+    gw_net_axis_lost_reported = 0;
+    gw_net_root_lost = 0;
+    gw_net_axis_last_ms = HAL_GetTick();
+    gw_net_root_last_ms = HAL_GetTick();
     gw_link_reset();
+}
+
+/* ---------------------------------------------------------------------------
+ * R1: the presence reports.
+ *
+ * R1-1: the zone's presence union goes out as +NETMISS.
+ *
+ * "These roster members are missing" = NOBODY in the zone can hear them.
+ *
+ * The line is emitted only when the union CHANGES — with one exception:
+ * the FIRST time always goes out.  A gateway that has just been given a
+ * roster must say "nobody is there yet" instead of staying silent; the
+ * silence is what the host cannot distinguish from "everything is fine".
+ *
+ * Before there is a roster there is no network to report on, so the line is
+ * suppressed entirely (a "+NETMISS,0,0" would look like a zone whose
+ * reference anchor is R0). */
+static void gw_emit_netmiss(uint16_t uni)
+{
+    uint16_t missing[NET_MAX_PARTICIPANTS];
+    int miss_n = 0, i2;
+    char out[128];
+    int pos = 0;
+
+    if (gw_net_roster_n <= 0) return;
+    if (gw_net_present_valid && uni == gw_net_present) return;
+    gw_net_present = uni;
+    gw_net_present_valid = 1;
+
+    for (i2 = 0; i2 < gw_net_roster_n; i2++) {
+        if ((uni & (uint16_t)(1u << i2)) == 0)
+            missing[miss_n++] = gw_net_roster[i2];
+    }
+
+    out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
+    out[pos++]='M'; out[pos++]='I'; out[pos++]='S'; out[pos++]='S';
+    out[pos++]=',';
+    pos += fmt_dec(&out[pos], (int)gw_net_root);
+    out[pos++]=',';
+    pos += fmt_dec(&out[pos], miss_n);
+    for (i2 = 0; i2 < miss_n; i2++) {
+        out[pos++]=',';
+        pos += fmt_dec(&out[pos], (int)missing[i2]);
+    }
+    out[pos]='\0';
+    test_run_info((unsigned char *)out);
+}
+
+/* R1-3: the axis anchor's own view.
+ *
+ * Two meanings share this line now:
+ *
+ *   +NETAXIS,<axis>,<cnt>,<rank>...        the axis anchor is ALIVE; these
+ *                                          are the roster members it cannot
+ *                                          hear
+ *   +NETAXIS,<axis>,<cnt>,<rank>...,LOST   the AXIS ANCHOR ITSELF is gone,
+ *                                          so its view is stale and says
+ *                                          nothing about who is there
+ *
+ * The ",LOST" tail is appended at the END on purpose: a host that reads the
+ * count in parts[2] and the ranks right after it still parses the line
+ * correctly, and only a new host looks at the last field. */
+static void gw_emit_netaxis(uint16_t mask, int lost)
+{
+    uint16_t amiss[NET_MAX_PARTICIPANTS];
+    int amiss_n = 0, i2;
+    char out[128];
+    int pos = 0;
+
+    for (i2 = 0; i2 < gw_net_roster_n; i2++) {
+        if ((mask & (uint16_t)(1u << i2)) == 0)
+            amiss[amiss_n++] = gw_net_roster[i2];
+    }
+
+    out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
+    out[pos++]='A'; out[pos++]='X'; out[pos++]='I'; out[pos++]='S';
+    out[pos++]=',';
+    pos += fmt_dec(&out[pos], (int)gw_net_root);
+    out[pos++]=',';
+    pos += fmt_dec(&out[pos], amiss_n);
+    for (i2 = 0; i2 < amiss_n; i2++) {
+        out[pos++]=',';
+        pos += fmt_dec(&out[pos], (int)amiss[i2]);
+    }
+    if (lost) {
+        out[pos++]=','; out[pos++]='L'; out[pos++]='O'; out[pos++]='S'; out[pos++]='T';
+    }
+    out[pos]='\0';
+    test_run_info((unsigned char *)out);
+}
+
+/* R1-3: the axis anchor's view ages.
+ *
+ * The view is only worth something while the axis anchor keeps talking.
+ * Once it has been silent for GW_AXIS_STALE_MS the view is stale: it says
+ * nothing about who is in the zone any more, and the host has to be told
+ * so — otherwise it keeps the last snapshot for ever. */
+static void gw_axis_presence_check(uint32_t now)
+{
+    if (!gw_net_axis_present_valid) return;
+    if (gw_net_axis_lost_reported) return;
+    if ((uint32_t)(now - gw_net_axis_last_ms) <= GW_AXIS_STALE_MS) return;
+
+    gw_net_axis_lost_reported = 1;
+    /* The view is stale: report it as unusable (mask 0 = nobody known). */
+    gw_emit_netaxis(0, 1);
+}
+
+/* R1-4: the zone's reference anchor has gone silent for longer than the
+ * device timeout ⇒ the zone's reference is gone.
+ *
+ * The gateway does NOT forget WHICH anchor was the reference: the zone
+ * table on the anchors still names it, and if it comes back the whole
+ * zone heals itself (the beacon path picks it up again and the host
+ * sees it running once more).  What the gateway does is tell the host
+ * that the anchor is no longer running — the +NETSTATE line carries the
+ * anchor's uid, so the host can grey it out.
+ *
+ * (The zone-level statement — "the axis anchor itself is gone" — is the
+ * +NETAXIS,...,LOST line, which goes out much earlier, after
+ * GW_AXIS_STALE_MS.) */
+static void gw_root_check(uint32_t now)
+{
+    uint16_t root;
+    int i;
+
+    if (gw_net_root == 0) return;
+    if (gw_net_root_lost) return;
+    if ((uint32_t)(now - gw_net_root_last_ms) <= GW_TIMEOUT_MS) return;
+
+    gw_net_root_lost = 1;
+    root = gw_net_root;
+
+    for (i = 0; i < gw_dev_count; i++) {
+        char out[32];
+        int pos = 0;
+        if (gw_devs[i].rank != root) continue;
+        if (gw_devs[i].net_state == GW_NETSTATE_IDLE) break;
+        gw_devs[i].net_state = GW_NETSTATE_IDLE;
+        out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
+        out[pos++]='S'; out[pos++]='T'; out[pos++]='A'; out[pos++]='T';
+        out[pos++]='E'; out[pos++]=',';
+        pos += fmt_str(&out[pos], gw_devs[i].uid);
+        out[pos++]=',';
+        out[pos++]='0';
+        out[pos]='\0';
+        test_run_info((unsigned char *)out);
+        break;
+    }
+}
+
+/* R1-2: the periodic presence task.
+ *
+ * The union used to be recomputed ONLY when a UWB frame arrived.  When the
+ * whole zone went silent that code path was never reached again — and the
+ * union is exactly what says "this member has left".  So the departure of
+ * the LAST member could never be reported: the host kept the union of the
+ * moment before the silence.
+ *
+ * The task runs every 200 ms, twice as fast as DL_PRESENCE_TIMEOUT_MS
+ * (500 ms), so a member that stops answering is noticed within one
+ * timeout plus one tick. */
+static void gw_presence_tick(uint32_t now)
+{
+    gw_emit_netmiss(gw_presence_union());
+    gw_axis_presence_check(now);
+    gw_root_check(now);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1114,6 +1309,21 @@ void gateway_check_timeout(void)
         if ((uint32_t)(now - last_link_ms) >= 1000u) {
             last_link_ms = now;
             gw_link_report();
+        }
+    }
+
+    /* R1-2: the presence tick.
+     *
+     * The presence union used to be computed only inside the UWB receive
+     * path, so the "somebody has left" information could never be sent
+     * when the zone went quiet — exactly when it matters most.  The tick
+     * is 200 ms, half of DL_PRESENCE_TIMEOUT_MS (500 ms), so a member
+     * that stops answering is noticed within one timeout plus one tick. */
+    {
+        static uint32_t last_presence_ms = 0;
+        if ((uint32_t)(now - last_presence_ms) >= 200u) {
+            last_presence_ms = now;
+            gw_presence_tick(now);
         }
     }
 
@@ -1998,61 +2208,34 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             gw_link_record(gw_net_roster_index(src_addr), mask);
             uni = gw_presence_union();
 
-            if (!gw_net_present_valid || uni != gw_net_present)
-            {
-                uint16_t missing[NET_MAX_PARTICIPANTS];
-                int miss_n = 0, i2;
-                gw_net_present = uni;
-                gw_net_present_valid = 1;
-                for (i2 = 0; i2 < gw_net_roster_n; i2++) {
-                    if ((uni & (uint16_t)(1u << i2)) == 0)
-                        missing[miss_n++] = gw_net_roster[i2];
-                }
-                {
-                    char out[128];
-                    int pos = 0;
-                    out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
-                    out[pos++]='M'; out[pos++]='I'; out[pos++]='S'; out[pos++]='S';
-                    out[pos++]=',';
-                    pos += fmt_dec(&out[pos], (int)gw_net_root);
-                    out[pos++]=',';
-                    pos += fmt_dec(&out[pos], miss_n);
-                    for (i2 = 0; i2 < miss_n; i2++) {
-                        out[pos++]=',';
-                        pos += fmt_dec(&out[pos], (int)missing[i2]);
-                    }
-                    out[pos]='\0';
-                    test_run_info((unsigned char *)out);
-                }
-            }
+            /* R1-1: the union goes out from one place only — the periodic
+             * task (gw_presence_tick) recomputes it every 200 ms, so a
+             * member that leaves while the zone is otherwise silent is
+             * still reported.  The line itself is emitted only when the
+             * union changes. */
+            gw_emit_netmiss(uni);
 
             /* The axis anchor's own view (P0-1). */
             if (src_addr == gw_net_root) {
+                /* R1-3: the view ages — remember when the axis anchor was
+                 * last heard, and let it come back to life if it returns. */
+                gw_net_axis_last_ms = HAL_GetTick();
+                gw_net_root_last_ms = gw_net_axis_last_ms;
+                if (gw_net_root_lost) {
+                    /* The reference anchor is back — the zone heals itself. */
+                    gw_net_root_lost = 0;
+                }
+                if (gw_net_axis_lost_reported) {
+                    /* The axis is back: the "LOST" line is stale, and the
+                     * view has to be sent again even if it did not change
+                     * (force the next frame to re-emit it). */
+                    gw_net_axis_lost_reported = 0;
+                    gw_net_axis_present_valid = 0;
+                }
                 if (!gw_net_axis_present_valid || mask != gw_net_axis_present) {
-                    uint16_t amiss[NET_MAX_PARTICIPANTS];
-                    int amiss_n = 0, i2;
                     gw_net_axis_present = mask;
                     gw_net_axis_present_valid = 1;
-                    for (i2 = 0; i2 < gw_net_roster_n; i2++) {
-                        if ((mask & (uint16_t)(1u << i2)) == 0)
-                            amiss[amiss_n++] = gw_net_roster[i2];
-                    }
-                    {
-                        char out[128];
-                        int pos = 0;
-                        out[pos++]='+'; out[pos++]='N'; out[pos++]='E'; out[pos++]='T';
-                        out[pos++]='A'; out[pos++]='X'; out[pos++]='I'; out[pos++]='S';
-                        out[pos++]=',';
-                        pos += fmt_dec(&out[pos], (int)gw_net_root);
-                        out[pos++]=',';
-                        pos += fmt_dec(&out[pos], amiss_n);
-                        for (i2 = 0; i2 < amiss_n; i2++) {
-                            out[pos++]=',';
-                            pos += fmt_dec(&out[pos], (int)amiss[i2]);
-                        }
-                        out[pos]='\0';
-                        test_run_info((unsigned char *)out);
-                    }
+                    gw_emit_netaxis(mask, 0);
                 }
             }
         }
@@ -3790,6 +3973,11 @@ void gateway_poll_uart(void)
             gw_net_roster_n = roster_n;
             gw_net_root = (uint16_t)root_rank;
             gw_net_present_valid = 0;
+            /* R1-4: the reference anchor's age counter starts NOW — the
+             * gateway has been running for a while already, and a zero
+             * here would make the root look "gone" the very next tick. */
+            gw_net_root_last_ms = HAL_GetTick();
+            gw_net_axis_last_ms = gw_net_root_last_ms;
             /* P0-1: a fresh network starts with no reporter at all — the
              * per-reporter presence table must not survive it. */
             gw_presence_reset();
