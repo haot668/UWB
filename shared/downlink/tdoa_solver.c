@@ -34,6 +34,7 @@
  *          measurement is known — in the tag's TDOA assembly.
  *============================================================================*/
 #include <math.h>
+#include <stddef.h>
 #include <shared_defines.h>
 #include "downlink_protocol.h"
 
@@ -195,6 +196,11 @@ static int solve_3x3(float H[3][3], const float g[3], float x[3])
  *
  *   anchors[]   : N anchor positions (id, x_cm, y_cm, z_cm)
  *   tdoa_cm[]   : N-1 TDOA values in cm, relative to anchor 0
+ *   prior_w[]   : the noise weight of each measurement (R3), indexed like
+ *                 anchors[]; NULL means "no noise information", every
+ *                 measurement then counts exactly once.  It multiplies the
+ *                 weight of the measurement in the normal equations; it is
+ *                 NOT the outlier state, which lives in its own array.
  *   use_2d      : solve in the horizontal plane only (z is not solved for)
  *   x0/y0/z0    : the seed of the iteration
  *   n_used_out  : number of surviving TDOA measurements (may be NULL)
@@ -207,6 +213,7 @@ static int solve_3x3(float H[3][3], const float g[3], float x[3])
 static int gn_solve(const dl_anchor_entry_t *anchors,
                     const float *tdoa_cm,
                     uint8_t num_anchors,
+                    const float *prior_w,
                     int use_2d,
                     float x0, float y0, float z0,
                     float *x_out, float *y_out, float *z_out,
@@ -266,8 +273,49 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
 
             float pred = r[k] - r[0];
             res[k] = pred - tdoa_cm[k];
+            /* Two independent things carry a weight here:
+             *
+             *   weight[k]  -- the OUTLIER state of this iteration.  It is
+             *                 demoted by the residual test below and it is
+             *                 what the inlier count reads.  It must stay a
+             *                 separate array: it carries state between the
+             *                 iterations.
+             *   prior_w[k] -- the NOISE WEIGHT the caller measured for this
+             *                 measurement (R3).  It is constant across the
+             *                 iterations and it says how much this TDOA is
+             *                 worth, not whether it is an outlier.
+             *
+             * Folding the prior into weight[] would corrupt both: the
+             * demotion "weight *= 0.5" would then also halve the prior,
+             * and the inlier test "weight >= 0.999" would stop counting a
+             * perfectly clean but noisy measurement as an inlier.
+             *
+             * The prior enters the NORMAL EQUATIONS only.  The residual
+             * scale (w_rms) that the outlier test and the convergence test
+             * read is left on its own scale, so a quiet anchor cannot make
+             * the iteration stop early and a noisy one cannot widen the
+             * outlier threshold until the outliers are accepted. */
+            float pw = prior_w ? prior_w[k] : 1.0f;
+            if (!(pw > 0.0f)) pw = 0.0f;   /* also kills a NaN */
+            /* A weight of zero means the caller dropped the measurement
+             * outright (its noise was too large to be worth anything).  It
+             * is dropped here too, and it is not counted as a used
+             * measurement -- counting it would let the residual of a
+             * dropped measurement drag the fit around. */
+            if (pw <= 0.0f) { weight[k] = 0.0f; continue; }
             float w = weight[k];
+            float we = w * pw;
             rms += res[k] * res[k];
+            /* The weighted RMS is the scale of the FIT.  It is built from
+             * the outlier weight alone, not from the prior: the prior says
+             * how much a measurement is worth, and a measurement that is
+             * worth little must not be allowed to widen the outlier
+             * threshold until the real outliers are accepted -- and a
+             * dominant anchor must not be able to hide its own outlier
+             * behind its own weight.
+             *
+             * For the unweighted call (prior == NULL) this is bit-for-bit
+             * the old behaviour. */
             weighted_rms += (res[k] * res[k]) * w;
             used_count++;
 
@@ -283,15 +331,15 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
             float J1 = dyk - dy0;
             float J2 = dzk - dz0;
 
-            H[0][0] += J0 * J0 * w;
-            H[0][1] += J0 * J1 * w;
-            H[0][2] += J0 * J2 * w;
-            H[1][1] += J1 * J1 * w;
-            H[1][2] += J1 * J2 * w;
-            H[2][2] += J2 * J2 * w;
-            g[0] -= J0 * res[k] * w;
-            g[1] -= J1 * res[k] * w;
-            g[2] -= J2 * res[k] * w;
+            H[0][0] += J0 * J0 * we;
+            H[0][1] += J0 * J1 * we;
+            H[0][2] += J0 * J2 * we;
+            H[1][1] += J1 * J1 * we;
+            H[1][2] += J1 * J2 * we;
+            H[2][2] += J2 * J2 * we;
+            g[0] -= J0 * res[k] * we;
+            g[1] -= J1 * res[k] * we;
+            g[2] -= J2 * res[k] * we;
         }
 
         /* Fill lower triangle */
@@ -524,15 +572,43 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
  * calls tdoa_solve_seeded() with one seed per zone. */
 static dl_tdoa_seed_t s_global_seed = { 0.0f, 0.0f, 0.0f, 0u };
 
-int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
-                      const uint64_t *toa_dtu,
-                      uint8_t num_anchors,
-                      dl_tdoa_seed_t *seed,
-                      float *x_cm_out, float *y_cm_out, float *z_cm_out,
-                      float *rms_out,
-                      uint8_t *n_inlier_out)
+/*============================================================================
+ * tdoa_solve_seeded_w -- the noise-weighted entry point (R3)
+ *
+ *   prior_weight[] : one weight per measurement, indexed like anchors[]
+ *                    (index 0 is the reference anchor and carries no
+ *                    measurement, so its value is ignored).  A weight of
+ *                    0 drops the measurement out of the fit; 1 is the
+ *                    neutral weight; a larger value says the measurement is
+ *                    worth more than the others.
+ *
+ *   The weights are NORMALISED to a mean of 1 over the measurements before
+ *   they are used.  That keeps the scale of the fit unchanged: the residual
+ *   and the outlier threshold are absolute numbers (centimetres), so a set
+ *   of weights that all happened to be 0.001 would otherwise shrink every
+ *   residual and make the iteration stop early on a bad fit.
+ *
+ *   The weights are also CLAMPED to [PRIOR_W_MIN, PRIOR_W_MAX] after the
+ *   normalisation: one anchor with a very small sigma must not be able to
+ *   carry the whole fit on its own, and one anchor with a very large sigma
+ *   must not be able to be dragged along by the others.
+ *============================================================================*/
+#define PRIOR_W_MIN  0.05f
+#define PRIOR_W_MAX 20.0f
+
+int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
+                        const uint64_t *toa_dtu,
+                        uint8_t num_anchors,
+                        dl_tdoa_seed_t *seed,
+                        const float *prior_weight,
+                        float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                        float *rms_out,
+                        uint8_t *n_inlier_out)
 {
     float tdoa_cm[DL_MAX_ANCHORS];
+    /* The normalised prior weights.  NULL means "no noise information" and
+     * every measurement then counts exactly once. */
+    float prior_n[DL_MAX_ANCHORS];
     float x = 0.0f, y = 0.0f, z = 0.0f;
     float cx = 0.0f, cy = 0.0f, cz = 0.0f;
     /* The seed of the primary start.  A NULL seed means "no previous
@@ -563,6 +639,50 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
      * position it cannot justify.) */
     if (n < 3)
         return -2;
+
+    /* 0b. Normalise the caller's noise weights.
+     *
+     * The weights arrive as 1/sigma^2 in units of 1/cm^2, so their absolute
+     * scale depends on the sigma the tag measured and carries no meaning of
+     * its own.  What matters is their RATIO: a TDOA measured with a sigma
+     * of 5 cm should count ten times as much as one with a sigma of 50 cm.
+     *
+     * The mean is therefore forced to 1.  Without it a set of weights that
+     * all happen to be small would shrink every weighted residual, and the
+     * convergence test ("the weighted RMS stopped moving") would stop the
+     * iteration while the fit was still far from the answer -- the fit
+     * would quietly get worse the quieter the network was.
+     *
+     * The clamp afterwards bounds how much a single anchor can dominate:
+     * an anchor with a very small sigma is worth up to PRIOR_W_MAX times
+     * the average one, but not more.  Without the clamp one lucky anchor
+     * could carry the whole fit and the position would then be decided by
+     * that anchor alone.
+     */
+    for (k = 0; k < DL_MAX_ANCHORS; k++) prior_n[k] = 1.0f;
+    if (prior_weight) {
+        float sum = 0.0f;
+        int cnt = 0;
+        for (k = 1; k < (int)n; k++) {
+            float w = prior_weight[k];
+            if (!(w > 0.0f)) w = 0.0f;   /* also kills a NaN */
+            prior_n[k] = w;
+            if (w > 0.0f) { sum += w; cnt++; }
+        }
+        if (cnt > 0 && sum > 0.0f) {
+            float mean = sum / (float)cnt;
+            for (k = 1; k < (int)n; k++) {
+                if (prior_n[k] <= 0.0f) continue;
+                float w = prior_n[k] / mean;
+                if (w < PRIOR_W_MIN) w = PRIOR_W_MIN;
+                if (w > PRIOR_W_MAX) w = PRIOR_W_MAX;
+                prior_n[k] = w;
+            }
+        } else {
+            /* Every measurement was dropped: there is nothing to fit. */
+            for (k = 1; k < (int)n; k++) prior_n[k] = 0.0f;
+        }
+    }
 
     /* 1. Convert TDOA to cm */
     {
@@ -689,7 +809,7 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
                  * position that came out did not satisfy the height that
                  * was published with it.) */
                 float sz = try_2d ? cz : seed_z;
-                if (gn_solve(anchors, tdoa_cm, n, try_2d,
+                if (gn_solve(anchors, tdoa_cm, n, prior_n, try_2d,
                              seed_x, seed_y, sz,
                              &tx, &ty, &tz, &tr, &tu, &tzi) == 0
                     && z_result_usable(try_2d, tzi))
@@ -701,7 +821,7 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
             {
                 float tx, ty, tz, tr;
                 uint8_t tu; float tzi;
-                if (gn_solve(anchors, tdoa_cm, n, try_2d, cx, cy, cz,
+                if (gn_solve(anchors, tdoa_cm, n, prior_n, try_2d, cx, cy, cz,
                              &tx, &ty, &tz, &tr, &tu, &tzi) == 0
                     && z_result_usable(try_2d, tzi))
                 {
@@ -755,6 +875,27 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
      * 3D fit).  The caller must NOT read a height in the second case as
      * a measured one. */
     return z_valid ? 1 : 0;
+}
+
+/*============================================================================
+ * tdoa_solve_seeded -- the plain entry point.
+ *
+ * It is the noise-weighted solve with no noise information: every
+ * measurement counts exactly once, which is what the tag used to do
+ * before the per-anchor sigma was measured (R3).  The signature is kept so
+ * that the existing callers -- and the host-side solver test -- do not
+ * change.
+ *============================================================================*/
+int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
+                      const uint64_t *toa_dtu,
+                      uint8_t num_anchors,
+                      dl_tdoa_seed_t *seed,
+                      float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                      float *rms_out,
+                      uint8_t *n_inlier_out)
+{
+    return tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed, NULL,
+                               x_cm_out, y_cm_out, z_cm_out, rms_out, n_inlier_out);
 }
 
 /*============================================================================

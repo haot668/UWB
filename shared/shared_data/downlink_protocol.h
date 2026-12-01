@@ -998,6 +998,36 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
                       uint8_t *n_inlier_out);
 
 /*============================================================================
+ * tdoa_solve_seeded_w -- the NOISE-WEIGHTED solve (R3).
+ *
+ * The same solver as tdoa_solve_seeded(), but every measurement carries a
+ * weight that says how much it is worth:
+ *
+ *   prior_weight[k] is indexed like anchors[] -- index 0 is the reference
+ *   anchor and carries no measurement, so its value is ignored.  A weight
+ *   of 0 drops the measurement out of the fit, 1 is the neutral weight, and
+ *   a larger value means the measurement is worth more than the others.
+ *   The natural weight is 1/sigma^2 in cm^-2, with sigma the standard
+ *   deviation the caller measured for that TDOA.
+ *
+ *   The weights are normalised to a mean of 1 over the measurements before
+ *   they are used, so the absolute scale of 1/sigma^2 does not matter --
+ *   only the ratios between the measurements do.  They are clamped so that
+ *   no single anchor can dominate the fit.
+ *
+ *   prior_weight may be NULL, which means "no noise information" and is
+ *   exactly what tdoa_solve_seeded() does.
+ *============================================================================*/
+int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
+                        const uint64_t *toa_dtu,
+                        uint8_t num_anchors,
+                        dl_tdoa_seed_t *seed,
+                        const float *prior_weight,
+                        float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                        float *rms_out,
+                        uint8_t *n_inlier_out);
+
+/*============================================================================
  * Anchor runtime state (set via AT+COORD from host, broadcast in TimeSync)
  *============================================================================*/
 void dl_set_anchor_coord(uint16_t rank, int16_t x_cm, int16_t y_cm, int16_t z_cm);

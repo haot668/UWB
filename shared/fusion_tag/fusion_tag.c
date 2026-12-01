@@ -33,6 +33,7 @@
 #include "firmware_version.h"
 #include "../gw_ota/gw_ota.h"
 #include "clock_sync.h"
+#include "tdoa_window.h"
 #include "deca_device_api.h"
 
 #if defined(TEST_FUSION_TAG)
@@ -123,6 +124,18 @@ static const uint8_t match_timesync[] = {0x41, 0x88, 0,
                                          0,    0,    0xEE};
 
 /*============================================================================
+ * TDOA averaging and noise (R3)
+ *==========================================================================*/
+/* The window itself -- its size, its noise floor, the 3-sigma gate -- lives
+ * in tdoa_window.h, together with the arithmetic, so that the host test can
+ * check it.  What is left here is the tuning of the QUALITY factor built
+ * from the measured noise: a position that rests on TDOAs whose noise is
+ * still 5 cm after averaging is excellent, one that rests on TDOAs of
+ * 40 cm is worthless. */
+#define TAG_SIGMA_GOOD_CM        5.0f
+#define TAG_SIGMA_BAD_CM         40.0f
+
+/*============================================================================
  * Per-anchor tracking state
  *============================================================================*/
 typedef struct {
@@ -163,8 +176,22 @@ typedef struct {
      * the TDOA is.  So the average is taken on the difference. */
     int64_t            tdoa_now;         /* this cycle's TDOA against the Root   */
     uint8_t            tdoa_valid;       /* tdoa_now holds a value                */
-    int64_t            tdoa_avg;         /* multi-cycle average of tdoa_now       */
-    uint8_t            tdoa_n;           /* samples in that average               */
+
+    /* ── R3: the sliding window (its mean, its drift) and the NOISE it
+     * carries.
+     *
+     * The window is a ring buffer: the newest sample overwrites the
+     * oldest one, a running sum keeps the total and the mean is
+     * therefore O(1).  Its noise is what the weight of this anchor in
+     * the solve is built from.
+     *
+     * The window and its arithmetic live in tdoa_window.h, which the host
+     * test checks -- the arithmetic that decides the weight of a
+     * measurement must not be verified by the next bench run.
+     *
+     * Cost: 32 + 4 + 4 + 8 + 8 bytes per tracker, 8 trackers -> ~450 B of
+     * IRAM.  The tag has 40 KB of IRAM, so this is affordable. */
+    dl_tdoa_window_t   tdoa_win;
 
     /* ── P1-1: grid self-check ─────────────────────────────────────────
      * The beacon advertises the instant it was actually transmitted.  The
@@ -203,10 +230,23 @@ typedef struct {
 #define TAG_SELFCHECK_BASELINE   16u   /* frames between re-baselining (0.8 s) */
 #define TAG_DESYNC_DTU           2000LL
 #define TAG_DESYNC_LIMIT         3u    /* consecutive failures before exclusion */
-#define TAG_TOA_AVG_N            8u    /* rounds in the TDOA average (0.4 s)     */
 #define TAG_TRACKER_FRESH_MS     250u  /* drop an anchor after 5 silent rounds  */
 
 static TagAnchorTracker s_trackers[DL_MAX_TRACKED_ANCHORS];
+
+/*============================================================================
+ * The TDOA window (R3)
+ *
+ * The window and its arithmetic live in tdoa_window.h (shared with the host
+ * test).  What is left here is the tracker-level part: the value of this
+ * cycle and the flag that says it is usable.
+ *==========================================================================*/
+static void tag_tdoa_clear(TagAnchorTracker *t)
+{
+    t->tdoa_now   = 0;
+    t->tdoa_valid = 0;
+    dl_tdoa_win_clear(&t->tdoa_win);
+}
 
 /* P0-4 diagnostics: how many beacons were paired and how many had to be
  * dropped because they belonged to a different TDMA cycle. */
@@ -774,6 +814,11 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     uint64_t toa_dtu[DL_MAX_TRACKED_ANCHORS];
     dl_anchor_entry_t anchors[DL_MAX_TRACKED_ANCHORS];
     int valid_idx[DL_MAX_TRACKED_ANCHORS];  /* tracker index for each valid anchor */
+    /* R3: the weight of every measurement -- the inverse of the square of
+     * its measured noise.  Index 0 is the reference anchor and carries no
+     * measurement, so its value is ignored by the solver. */
+    float prior_w[DL_MAX_TRACKED_ANCHORS];
+    for (i = 0; i < DL_MAX_TRACKED_ANCHORS; i++) prior_w[i] = 1.0f;
 
     /* Select the anchors that can take part in the solve: they need a known
      * slot (otherwise their beacon cannot be placed on the grid) AND a
@@ -920,6 +965,15 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
          * slot. */
         bool ref_is_zoneref = (ref_idx >= 0);
         if (ref_is_zoneref) {
+            /* The zone reference is DESIGNATED by the gateway and owns
+             * slot 0 of the zone's grid -- the tag does not get to choose
+             * it.  Its noise enters every TDOA of the zone in COMMON MODE
+             * (each TDOA is a difference against it), which is exactly why
+             * the noise of every anchor is measured against THAT origin
+             * and why the common part is left in the weights below: it is
+             * the same for all of them, so it does not distort their
+             * relative weight, and taking it out would claim a quietness
+             * the data does not support. */
             ref_idx = ref_idx;
         } else {
             ref_idx = sel_idx[0];
@@ -927,6 +981,32 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (s_trackers[sel_idx[i]].slot < s_trackers[ref_idx].slot) {
                     ref_idx = sel_idx[i];
                 }
+            }
+            /* R3-4: the origin's own noise enters EVERY TDOA of the set in
+             * common mode, so when the tag has the choice the QUIETEST
+             * anchor becomes the origin -- the old rule (lowest slot) is
+             * kept only for the anchors whose noise is unknown, which is
+             * the case when the zone reference was never heard (there is
+             * then no difference to measure the noise of).
+             *
+             * The noise estimates in question were measured against the
+             * zone reference; the part the reference contributed is common
+             * to all of them, so their ORDER is still the anchors' own
+             * quietness. */
+            {
+                int   quiet = -1;
+                float quiet_sigma = 0.0f;
+                for (i = 0; i < n_sel; i++) {
+                    int   idx = sel_idx[i];
+                    float sg  = s_trackers[idx].tdoa_win.sigma_cm;
+                    if (s_trackers[idx].tdoa_win.n < DL_TDOA_SIGMA_MIN_SAMPLES) continue;
+                    if (!(sg > 0.0f)) continue;
+                    if (quiet < 0 || sg < quiet_sigma) {
+                        quiet = idx;
+                        quiet_sigma = sg;
+                    }
+                }
+                if (quiet >= 0) ref_idx = quiet;
             }
         }
 
@@ -954,13 +1034,16 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (idx == ref_idx) continue;
                 if (!s_trackers[idx].tdoa_valid) continue;
 
-                int64_t tdoa_dtu = s_trackers[idx].tdoa_avg;
+                int64_t tdoa_dtu = s_trackers[idx].tdoa_win.mean;
                 if (tdoa_dtu > tdoa_limit_dtu || tdoa_dtu < -tdoa_limit_dtu) continue;
                 s_n_pair++;
 
                 toa_dtu[n_valid] = (uint64_t)(int64_t)tdoa_dtu;
                 anchors[n_valid] = s_trackers[idx].pos;
                 valid_idx[n_valid] = idx;
+                /* R3: this measurement is worth 1/sigma^2 -- a quiet
+                 * anchor pulls the solution, a noisy one only votes. */
+                prior_w[n_valid] = dl_tdoa_win_weight(s_trackers[idx].tdoa_win.sigma_cm);
                 n_valid++;
             }
         } else {
@@ -1148,25 +1231,42 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
       pos += sprintf(dbg + pos, "TDOA_DBG Z=%u REF=R%d TOA=%llu",
           z->zone_id, s_trackers[ref_idx].rank, (unsigned long long)toa_dtu[0]);
       for (i = 1; i < n_valid; i++) {
-          int idx = valid_idx[i];
-          pos += sprintf(dbg + pos, " R%d=%lld",
+          /* R3: the measured noise of this TDOA (in cm) travels with it --
+           * it is what the weight was built from. */
+          pos += sprintf(dbg + pos, " R%d=%lld s%.0f",
               anchors[i].id,
-              (long long)((int64_t)toa_dtu[i] - (int64_t)toa_dtu[0]));
+              (long long)((int64_t)toa_dtu[i] - (int64_t)toa_dtu[0]),
+              (double)s_trackers[valid_idx[i]].tdoa_win.sigma_cm);
       }
       pos += sprintf(dbg + pos, "\r\n");
       TAG_DIAG_FRAME(dbg); }
 
     /* P0-4 summary: how many pairs were formed and how many beacons had to
      * be dropped because they belonged to a different TDMA cycle.  A rising
-     * mismatch counter means the anchors are not on one common grid. */
-    { char dbg[144]; int pos = 0;
+     * mismatch counter means the anchors are not on one common grid.
+     *
+     * R3: the noise of the zone travels with it — the worst anchor's sigma
+     * (in cm) and the number of samples the 3-sigma gate threw away.  A
+     * rising rejection counter means the link is noisy even though the
+     * solve still looks clean. */
+    { char dbg[176]; int pos = 0;
+      float sig_worst = 0.0f;
+      uint16_t rej_total = 0;
+      for (i = 0; i < n_sel; i++) {
+          int idx = sel_idx[i];
+          if (s_trackers[idx].tdoa_win.sigma_cm > sig_worst) {
+              sig_worst = s_trackers[idx].tdoa_win.sigma_cm;
+          }
+          rej_total += s_trackers[idx].tdoa_win.rej;
+      }
       pos += sprintf(dbg + pos, "TSUM Z=%u n_act=%d n_sel=%d n=%d pair=%u mism=%u cyc=%u ref=R%d",
           z->zone_id, n_set, n_sel, n_valid, (unsigned)s_n_pair,
           (unsigned)s_n_cycle_mismatch,
           (unsigned)s_trackers[ref_idx].cycle_id,
           s_trackers[ref_idx].rank);
       if (n_nocoord) pos += sprintf(dbg + pos, " nocoord=%d", n_nocoord);
-      pos += sprintf(dbg + pos, " avg=%d\r\n", use_avg ? 1 : 0);
+      pos += sprintf(dbg + pos, " avg=%d sig=%.0f rej=%u\r\n",
+                     use_avg ? 1 : 0, (double)sig_worst, (unsigned)rej_total);
       TAG_DIAG_SOLVE(dbg); }
 
     /* Per-anchor cycle id of the selected set — the fastest way to see
@@ -1213,20 +1313,23 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
 
     float x_cm = 0, y_cm = 0, z_cm = 0, rms = 0;
     uint8_t n_inlier = 0;
-    /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed. */
-    int ret = tdoa_solve_seeded(anchors, toa_dtu, (uint8_t)n_valid,
-                                &z->solve_seed,
-                                &x_cm, &y_cm, &z_cm, &rms, &n_inlier);
+    /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed.
+     * R3: the solve is the NOISE-WEIGHTED one -- every measurement
+     * carries the weight of its measured quietness. */
+    int ret = tdoa_solve_seeded_w(anchors, toa_dtu, (uint8_t)n_valid,
+                                  &z->solve_seed, prior_w,
+                                  &x_cm, &y_cm, &z_cm, &rms, &n_inlier);
     if (ret < 0) return false;
 
     /* THE QUALITY SCALE.
      *
-     * The score is a PRODUCT of two factors, both on 0..1000:
+     * The score is a PRODUCT of four factors, all on 0..1000:
      *
      *     q_residual = 1000 * clamp(1 - rms_cm/50, 0, 1)
      *     q_inliers  = 1000 * n_inlier / n_measurements
      *     q_redund   = 500 (2 measurements) / 750 (3) / 1000 (4 or more)
-     *     q          = q_residual * q_inliers * q_redund / 1000000
+     *     q_noise    = the noise of the measurements (R3)
+     *     q          = q_residual * q_inliers * q_redund * q_noise / 1e9
      *
      * so 1000 is the best possible fix and 0 is worthless.  A fix that is
      * geometrically tight but rests on two of six measurements does not
@@ -1241,7 +1344,7 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * n_measurements = n_valid - 1: every anchor but the reference one
      * produces a TDOA measurement. */
     {
-        float q_r, q_n, q_red, q;
+        float q_r, q_n, q_red, q_noise, q;
         int n_meas = (int)n_valid - 1;
 
         q_r = 1000.0f * (1.0f - rms / (float)DL_POS_RMS_ZERO_CM);
@@ -1271,7 +1374,55 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         if (n_meas <= 2)      q_red = 500.0f;
         else if (n_meas == 3) q_red = 750.0f;
 
-        q = q_r * q_n * q_red / 1000000.0f;
+        /* NOISE — the fourth factor (R3).
+         *
+         * The three factors above look at the FIT (how well the
+         * measurements agree) and at the GEOMETRY (how many there are).
+         * Neither of them sees the NOISE of the measurements: a set of
+         * consistent but noisy TDOAs fits perfectly -- the residual stays
+         * near zero -- while the position is off by tens of centimetres.
+         * That is the same failure the redundancy factor was built for,
+         * on the other axis, and it is the one the noise-weighted solve
+         * cannot fix either: weighting a measurement down does not make
+         * it any more correct, it only stops it from dragging the others
+         * down with it.
+         *
+         * The noise of the solve is the 1/sigma^2-weighted RMS of the
+         * anchors' noise, brought down by the averaging: a window of N
+         * rounds takes the random part of the noise down by about
+         * sqrt(N/2) -- half of what independent samples would give, because
+         * the windows overlap.  A measurement whose noise is unknown (the
+         * single-shot fallbacks) does not enter the factor at all: there
+         * is nothing to punish and nothing to boast about. */
+        q_noise = 1000.0f;
+        {
+            float w_sum = 0.0f, w2_sum = 0.0f, n_sum = 0.0f;
+            int   n_noise = 0;
+            int   k;
+            for (k = 1; k < n_valid; k++) {
+                float sg = s_trackers[valid_idx[k]].tdoa_win.sigma_cm;
+                float ns = (float)s_trackers[valid_idx[k]].tdoa_win.n;
+                if (!use_avg) continue;
+                if (!(sg > 0.0f) || ns < (float)DL_TDOA_SIGMA_MIN_SAMPLES) continue;
+                w_sum  += prior_w[k];
+                w2_sum += prior_w[k] * sg * sg;
+                n_sum  += ns;
+                n_noise++;
+            }
+            if (n_noise > 0 && w_sum > 0.0f) {
+                double sigma_eff = sqrt((double)(w2_sum / w_sum));
+                double n_eff    = (double)n_sum / (double)n_noise;  /* rounds */
+                double n_red    = (n_eff > 2.0) ? (n_eff / 2.0) : 1.0;
+                double sigma_avg = sigma_eff / sqrt(n_red);
+                double span = (double)(TAG_SIGMA_BAD_CM - TAG_SIGMA_GOOD_CM);
+                double qn   = (double)TAG_SIGMA_BAD_CM - sigma_avg;
+                if (qn < 0.0)     qn = 0.0;
+                if (qn > span)    qn = span;
+                q_noise = (float)(1000.0 * qn / span);
+            }
+        }
+
+        q = q_r * q_n * q_red * q_noise / 1000000000.0f;
         if (q < 0.0f) q = 0.0f;
         if (q > 1000.0f) q = 1000.0f;
 
@@ -1344,8 +1495,10 @@ static void tag_solve(void)
         uint32_t age_ms = now_ms - s_trackers[i].last_seen_ms;
         if (age_ms <= TAG_ROOT_TIMEOUT_MS) continue;
         s_trackers[i].is_active   = 0;
-        s_trackers[i].tdoa_valid  = 0;
-        s_trackers[i].tdoa_n      = 0;
+        /* R3: the whole window goes with it -- the ring, its running sum
+         * and the noise estimate all describe the anchor that just went
+         * silent. */
+        tag_tdoa_clear(&s_trackers[i]);
         s_trackers[i].sc_valid    = 0;
         s_trackers[i].quality     = 0.0f;
         s_trackers[i].desynced    = 0;
@@ -1679,8 +1832,8 @@ static int alloc_tracker_slot(uint16_t rank)
     s_trackers[worst].tdoa_valid = 0;
     s_trackers[worst].coord_valid = 0;
     s_trackers[worst].zone_id = (uint8_t)DL_ZONE_ID_NONE;
-    s_trackers[worst].tdoa_avg   = 0;
-    s_trackers[worst].tdoa_n     = 0;
+    /* R3: the window (ring, sum, noise) goes with it. */
+    tag_tdoa_clear(&s_trackers[worst]);
     s_trackers[worst].sc_valid   = 0;
     s_trackers[worst].sc_n       = 0;
     s_trackers[worst].desync_count = 0;
@@ -1882,10 +2035,9 @@ static void tag_rx_timesync(uint8_t *rx_buf, uint32_t frame_len, uint64_t rx_hw_
          * OLD zone's reference, so it is meaningless now — drop it rather
          * than feed a TDOA from one clock domain into another zone's
          * solve. */
-        s_trackers[tracker_slot].tdoa_now   = 0;
-        s_trackers[tracker_slot].tdoa_valid = 0;
-        s_trackers[tracker_slot].tdoa_avg   = 0;
-        s_trackers[tracker_slot].tdoa_n     = 0;
+        /* R3: the window (ring, sum, noise) belongs to the OLD zone's
+         * reference and goes with it. */
+        tag_tdoa_clear(&s_trackers[tracker_slot]);
     }
     s_trackers[tracker_slot].zone_id =
         (frame_len >= DL_TS_ZONE_IDX + 1) ? rx_buf[DL_TS_ZONE_IDX]
@@ -2024,6 +2176,7 @@ static void tag_rx_timesync(uint8_t *rx_buf, uint32_t frame_len, uint64_t rx_hw_
         TagZoneBucket *z = (zb >= 0) ? &s_zones[zb] : NULL;
         bool is_ref = (frame_len >= DL_TS_ROLE_IDX + 1
                        && rx_buf[DL_TS_ROLE_IDX] == DL_ZONE_ROLE_REF);
+        uint8_t ti;
         if (z) {
             z->last_rx_ms = HAL_GetTick();
             z->seen = 1;
@@ -2040,6 +2193,24 @@ static void tag_rx_timesync(uint8_t *rx_buf, uint32_t frame_len, uint64_t rx_hw_
                 z->rate_n = 0;
                 z->rate_idx = 0;
                 z->rate_valid = 0;
+
+                /* R3-4: EVERY TDOA of this zone is a difference against the
+                 * OLD reference.  A new reference means a new grid, a new
+                 * round counter and a new clock, so the old differences are
+                 * meaningless: the sliding window of every anchor of this
+                 * zone goes with them.  Without this the zone would solve
+                 * against a mixture of two references -- a TDOA of metres.
+                 *
+                 * The reference's own TOA is invalidated as well: until the
+                 * NEW reference's beacon arrives, the one on record belongs
+                 * to the old anchor and must not serve as the origin of a
+                 * difference. */
+                z->ref_toa_valid = 0;
+                for (ti = 0; ti < DL_MAX_TRACKED_ANCHORS; ti++) {
+                    if (s_trackers[ti].zone_id == z->zone_id) {
+                        tag_tdoa_clear(&s_trackers[ti]);
+                    }
+                }
             }
             z->ref_rank = src_rank;
             z->ref_seen = 1;
@@ -2201,16 +2372,15 @@ static void tag_rx_timesync(uint8_t *rx_buf, uint32_t frame_len, uint64_t rx_hw_
                     z->ref_cycle     = t->cycle_id;
                     z->ref_toa_valid = 1;
                 } else if (z->ref_toa_valid && z->ref_cycle == t->cycle_id) {
-                    t->tdoa_now   = toa_eq - z->ref_toa_eq;
-                    t->tdoa_valid = 1;
-                    if (t->tdoa_n == 0) {
-                        t->tdoa_avg = t->tdoa_now;
-                        t->tdoa_n   = 1;
-                    } else {
-                        uint32_t w = (t->tdoa_n < TAG_TOA_AVG_N) ? t->tdoa_n
-                                                                 : TAG_TOA_AVG_N;
-                        t->tdoa_avg += (t->tdoa_now - t->tdoa_avg) / (int64_t)w;
-                        t->tdoa_n++;
+                    int64_t tdoa_dtu = toa_eq - z->ref_toa_eq;
+                    /* R3: the sample enters the SLIDING WINDOW only if it
+                     * passes the 3-sigma gate.  A rejected sample is not
+                     * lost: the window keeps its previous (consistent)
+                     * average, and the rejection counter tells the operator
+                     * that the link is noisy. */
+                    if (dl_tdoa_win_push(&t->tdoa_win, tdoa_dtu)) {
+                        t->tdoa_now   = tdoa_dtu;
+                        t->tdoa_valid = 1;
                     }
                 }
             }
