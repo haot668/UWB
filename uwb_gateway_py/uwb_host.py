@@ -382,12 +382,12 @@ def parse_line(line: str):
         if reason == "TOOCLOSE":
             # P5-1: the gateway refused a coordinate that lands on top of
             # another anchor of the same zone.
-            set_status(f"坐标写入被拒绝 → {label}: 与其它基站位置重合", "error")
+            set_status(f"坐标写入被拒绝 → {label}: 与同一层其它基站的水平距离过近", "error")
             messagebox.showerror("坐标写入失败",
                 f"基站 {label} ({uid})\n\n"
-                f"该坐标与同一区域内另一个基站相距不足 {COORD_MIN_SEP_M:.2f} m，"
+                f"该坐标与同一层另一个基站的水平距离不足 {COORD_MIN_SEP_M:.2f} m，"
                 "未下发到基站。\n\n"
-                "两个基站站在同一个位置时，它们之间的时差恒为 0，"
+                "同一层的两个基站站在同一个位置时，它们之间的时差恒为 0，"
                 "定位结果会静默地算错。请重新核对坐标。",
                 parent=root)
             return
@@ -398,6 +398,9 @@ def parse_line(line: str):
             "  • 主基站是否上电\n"
             "  • 主基站是否在网关通信范围内",
             parent=root)
+    elif head == "+COORDLEARN" and len(parts) >= 5:
+        # G4: the gateway learned a coordinate from an anchor's beacon
+        handle_coord_learn(parts)
     elif head == "+OTA_BCAST_READY" and len(parts) >= 2:
         handle_bcast_ready(parts)
     elif head == "+OTA_BCAST_DONE":
@@ -914,17 +917,37 @@ def zone_sys_status():
 #  fixed in completely different places.
 # ══════════════════════════════════════════════════════════════════════
 def param_sync_status():
-    """(text, colour) of the parameter-synchronisation indicator."""
-    anchors = [d for d in S.devices.values() if d.get("type") == "ANCHOR"]
+    """(text, colour) of the parameter-synchronisation indicator.
+
+    Two per-anchor flags are used, and they answer different questions:
+
+      coord_ok    — the ANCHOR says it has a coordinate (its own "do I have
+                    one" bit, reported by +COORDSTAT / +COORDAck).  False
+                    means the anchor lost it on reboot and will not be in
+                    the TDOA solve.
+      coord_known — the HOST holds a usable coordinate for it (the config
+                    file, a read-back, or a coordinate learned from the
+                    anchor's beacon).
+
+    An anchor that confirmed "no coordinate" is counted as missing even
+    when the host still has a value: the anchor's own statement wins,
+    because the SOLVE uses the anchor's copy.
+
+    The anchor set is chosen with is_anchor_device() and not with
+    "type == ANCHOR": the gateway reports the type of the frame it saw
+    LAST, so the type can flip to TAG and a configured anchor would drop
+    out of the count (and its coordinates would stop being drawn).
+    """
+    anchors = [d for d in S.devices.values() if is_anchor_device(d)]
     if not anchors:
         return "", C["muted"]
     ok = 0
     missing = 0
     for d in anchors:
-        if d.get("coord_ok") is True:
-            ok += 1
-        elif d.get("coord_ok") is False:
+        if d.get("coord_ok") is False:
             missing += 1
+        elif d.get("coord_ok") is True or d.get("coord_known"):
+            ok += 1
     total = len(anchors)
     if missing:
         return (f"参数同步 {ok}/{total} — {missing} 个基站没有坐标",
@@ -1274,7 +1297,7 @@ def handle_online(parts):
         state = 2
     is_new = uid not in S.devices
     if is_new:
-        S.devices[uid] = {"trail": []}
+        S.devices[uid] = {"trail": [], "coord_known": False}
     d = S.devices[uid]
     was_offline = not d.get("online")
     old_type = d.get("type")
@@ -1331,6 +1354,8 @@ def handle_online(parts):
         # so after a restart of the host every anchor showed "未设坐标" and
         # the network formation refused to start.
         d["coord_ok"] = True
+        # The host holds a usable coordinate for this anchor (H1).
+        d["coord_known"] = True
     if dtype == "ANCHOR" and uid not in S.anchor_label:
         S.anchor_counter += 1
         S.anchor_label[uid] = f"A{S.anchor_counter:02d}"
@@ -1672,7 +1697,7 @@ def handle_pos(parts):
     except (ValueError, IndexError):
         return
     if uid not in S.devices:
-        S.devices[uid] = {"trail": [], "type": "TAG"}
+        S.devices[uid] = {"trail": [], "type": "TAG", "coord_known": False}
     d = S.devices[uid]
     if seq is not None:
         d["seq"] = seq
@@ -1975,6 +2000,17 @@ def _coord_range_ok(x, y, z):
 #  between them says nothing about where the tag is.
 COORD_MIN_SEP_M = 0.50
 
+# Two anchors are treated as standing on the SAME floor when their
+# heights differ by less than this.  The coincidence test below is a
+# HORIZONTAL one, and it needs the floor first: an anchor 2 m above
+# another one can be 0.1 m away horizontally without being anywhere near
+# it — the old 3-D test refused that layout, and the operator had no way
+# to get past the refusal.
+#
+# The value matches the gateway's GW_COORD_SAME_FLOOR_CM (50 cm), so the
+# host and the gateway agree on what "the same floor" means.
+COORD_SAME_FLOOR_M = 0.50
+
 # The soft limits: the nearest-neighbour distance of the anchor being
 # written, compared with the MEDIAN nearest-neighbour distance of the
 # anchors around it.  A factor of five up or down is not a layout, it is
@@ -1999,15 +2035,21 @@ def _coord_reason_text(reason):
     return {
         "RANGE":    "坐标超出量程",
         "FORMAT":   "坐标格式错误",
-        "TOOCLOSE": "与同一区域内的其它基站位置重合",
+        "TOOCLOSE": "与同一层其它基站的水平距离过近（小于 0.50 m）",
     }.get(reason, reason or "未知原因")
 
 
 def _coord_others(exclude_uid=None):
-    """{uid: (x, y, z)} — the coordinates of every anchor but one."""
+    """{uid: (x, y, z)} — the coordinates of every anchor but one.
+
+    is_anchor_device() and not "type == ANCHOR": the type the gateway
+    reports is the type of the frame it saw last, so a flipped type would
+    silently remove an anchor from the geometry check that is supposed to
+    catch exactly that kind of mistake.
+    """
     out = {}
     for uid, d in S.devices.items():
-        if d.get("type") != "ANCHOR":
+        if not is_anchor_device(d):
             continue
         if exclude_uid is not None and uid == exclude_uid:
             continue
@@ -2046,16 +2088,35 @@ def _coord_sanity(xyz, others):
         return None, None, warnings
 
     # ── 1. the coincidence ────────────────────────────────────────────
-    best_d = None
+    # Two anchors on the SAME floor that are less than COORD_MIN_SEP_M
+    # apart HORIZONTALLY stand on top of each other: the time difference
+    # between them is 0 and the solve goes silently wrong.
+    #
+    # The distance is horizontal on purpose.  Anchors on different floors
+    # are always allowed — a vertical stack is a legal deployment, and the
+    # old 3-D test refused it whenever the floor-to-floor gap happened to
+    # be below 0.5 m.
+    #
+    # The 3-D distance is kept separately: it is what the SPACING check
+    # below compares against the median, and that statistic describes how
+    # the whole neighbourhood is spread out.
+    best_d = None          # nearest 3-D distance  (spacing statistics)
     best_uid = None
+    best_h = None          # nearest horizontal distance on the same floor
+    best_h_uid = None
     for uid, (ox, oy, oz) in others.items():
         d = math.sqrt((x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2)
         if best_d is None or d < best_d:
             best_d = d
             best_uid = uid
-    if best_d is not None and best_d < COORD_MIN_SEP_M:
+        if abs(z - oz) < COORD_SAME_FLOOR_M:
+            h = math.hypot(x - ox, y - oy)
+            if best_h is None or h < best_h:
+                best_h = h
+                best_h_uid = uid
+    if best_h is not None and best_h < COORD_MIN_SEP_M:
         return ("TOOCLOSE",
-                f"与基站 {get_label(best_uid)} 只相距 {best_d:.2f} m"
+                f"与基站 {get_label(best_h_uid)} 在同一层的水平距离只有 {best_h:.2f} m"
                 f"（小于 {COORD_MIN_SEP_M:.2f} m）——两个基站不能站在同一个位置",
                 warnings)
 
@@ -2080,11 +2141,11 @@ def _coord_sanity(xyz, others):
         if med and med > 0.0 and best_d is not None:
             if best_d > COORD_SPACING_HI * med:
                 warnings.append(
-                    f"孤立：最近邻 {best_d:.2f} m，是周围基站间距中位数 "
+                    f"孤立：最近邻 {best_d:.2f} m（三维），是周围基站间距中位数 "
                     f"{med:.2f} m 的 {best_d / med:.1f} 倍")
             elif best_d < COORD_SPACING_LO * med:
                 warnings.append(
-                    f"过近：最近邻 {best_d:.2f} m，只有周围基站间距中位数 "
+                    f"过近：最近邻 {best_d:.2f} m（三维），只有周围基站间距中位数 "
                     f"{med:.2f} m 的 {best_d / med:.2f} 倍")
     return None, None, warnings
 
@@ -2205,6 +2266,85 @@ def handle_coordstat(parts):
         set_status(f"基站 {get_label(uid)} 没有坐标 — 不会被算进 TDOA 解算", "warning")
 
 
+def handle_coord_learn(parts):
+    """+COORDLEARN,<uid>,<X.XX>,<Y.YY>,<Z.ZZ> — the gateway learned a
+    coordinate from an anchor's own beacon.
+
+    The TimeSync beacon carries the anchor's coordinate in bytes [44-49].
+    That is the very same three numbers the tag's TDOA solve uses, so it
+    is the strongest available evidence that this anchor really sits
+    there.  The gateway sends this line only when the learned value
+    CHANGES (the beacon goes out once per slot, so reporting every time
+    would flood the serial line).
+
+    Two different "coordinates" are involved and they must not be mixed:
+
+      * the OPERATOR's coordinate — what the host has in anchor_cfg.json,
+        i.e. where the operator believes the anchor is;
+      * the ANCHOR's coordinate — what the anchor reports and what the
+        solve actually uses.
+
+    The learned value is therefore NOT allowed to overwrite the operator's
+    value: the read-back check before network formation compares the two,
+    and overwriting the operator's side would make it compare the anchor
+    against itself and always agree.  When the host has no coordinate at
+    all, the learned value is the only one there is and it is adopted.
+
+    The operator's config file is never written from here either: the file
+    is the operator's statement, and a beacon-learned value that quietly
+    replaces it would hide a mis-placed anchor instead of reporting it.
+    """
+    uid = parts[1].strip()
+    try:
+        x, y, z = float(parts[2]), float(parts[3]), float(parts[4])
+    except (ValueError, IndexError):
+        return
+
+    d = S.devices.get(uid)
+    if d is None:
+        d = S.devices.setdefault(uid, {"trail": []})
+        d["is_anchor"] = True
+    # The beacon is an anchor's beacon — the sticky flag is what keeps a
+    # later "+ONLINE ... TAG" (a flipped type) from turning this record
+    # into a tag again.
+    d["is_anchor"] = True
+
+    # Always remember what the anchor says, whoever the operator thinks
+    # the anchor is at.
+    d["gw_ax"], d["gw_ay"], d["gw_az"] = x, y, z
+    d["coord_src"] = "gateway"
+
+    old = (d.get("ax"), d.get("ay"), d.get("az"))
+    known = old[0] is not None and old[1] is not None
+    if known:
+        try:
+            same = (abs(old[0] - x) < 0.01 and abs(old[1] - y) < 0.01
+                    and abs(float(old[2] or 0.0) - z) < 0.01)
+        except TypeError:
+            same = False
+        if same:
+            # The same number the operator already has — nothing changed,
+            # so nothing is reported and nothing is touched.
+            return
+        d["coord_ok"] = True
+        d["coord_known"] = True
+        S._dirty = True
+        set_status(
+            f"基站 {get_label(uid)} 信标学到的坐标 ({x:.2f}, {y:.2f}, {z:.2f}) m "
+            f"与上位机记录的 ({old[0]:.2f}, {old[1]:.2f}, {float(old[2] or 0.0):.2f}) m 不一致",
+            "warning")
+        return
+
+    # The host has nothing — adopt the learned coordinate.
+    d["ax"], d["ay"], d["az"] = x, y, z
+    d["coord_ok"] = True
+    d["coord_known"] = True
+    S.anchor_coords[uid] = (x, y, z)
+    S._dirty = True
+    set_status(f"基站 {get_label(uid)} 坐标已从信标学到: "
+               f"({x:.2f}, {y:.2f}, {z:.2f}) m", "info")
+
+
 def handle_nocoord(parts):
     """+NOCOORD,<rank>,<rank>... -- the roster members that are known to
     have no coordinate.  The network still forms, but it runs with fewer
@@ -2288,6 +2428,7 @@ def handle_coord(parts):
     if uid in S.devices:
         S.devices[uid]["ax"] = x; S.devices[uid]["ay"] = y; S.devices[uid]["az"] = z
         S.devices[uid]["coord_ok"] = True
+        S.devices[uid]["coord_known"] = True
     S.anchor_coords[uid] = (x, y, z)
     S._dirty = True
     save_anchor_config()
@@ -4739,7 +4880,7 @@ def build_settings():
             the host knows and that has a coordinate."""
             by_rank = {}
             for uid, d in S.devices.items():
-                if d.get("type") != "ANCHOR":
+                if not is_anchor_device(d):
                     continue
                 r = int(d.get("rank") or 0)
                 if r > 0:
