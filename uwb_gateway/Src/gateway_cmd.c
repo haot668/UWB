@@ -395,6 +395,11 @@ static gw_dev_t gw_devs[GW_MAX_DEVICES];
 static int      gw_dev_count = 0;
 static char     master_uid[9] = "0001";
 
+/* G4: report a coordinate the gateway learned from a beacon.  Defined
+ * down with the other AT helpers (it needs fmt_coord), but called from
+ * the beacon dispatcher far above. */
+static void gw_report_coord_learned(const gw_dev_t *d);
+
 /* Network formation roster (P1-1).
  *
  * The gateway sends the participant list inside NETWORK_START, so every
@@ -2176,13 +2181,19 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_COORD_VALID)) {
             gw_dev_t *d = gw_find_dev(uid);
             if (d) {
-                d->cx = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX] |
-                                  ((uint16_t)frame[DL_TS_COORD_IDX + 1] << 8));
-                d->cy = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 2] |
-                                  ((uint16_t)frame[DL_TS_COORD_IDX + 3] << 8));
-                d->cz = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 4] |
-                                  ((uint16_t)frame[DL_TS_COORD_IDX + 5] << 8));
+                int16_t nx = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX] |
+                              ((uint16_t)frame[DL_TS_COORD_IDX + 1] << 8));
+                int16_t ny = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 2] |
+                              ((uint16_t)frame[DL_TS_COORD_IDX + 3] << 8));
+                int16_t nz = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 4] |
+                              ((uint16_t)frame[DL_TS_COORD_IDX + 5] << 8));
+                int changed = (!d->coord_xyz_valid ||
+                               d->cx != nx || d->cy != ny || d->cz != nz);
+                d->cx = nx; d->cy = ny; d->cz = nz;
                 d->coord_xyz_valid = 1;
+                /* Only on a CHANGE -- a beacon every slot would otherwise
+                 * flood the UART. */
+                if (changed) gw_report_coord_learned(d);
             }
         }
 
@@ -2643,6 +2654,15 @@ static void coord_err_report(uint16_t uid, const char *why)
  * other's near field and the TDOA between them says nothing. */
 #define GW_COORD_MIN_SEP_CM 50
 
+/* The vertical window that defines "the same floor".
+ *
+ * Two anchors whose heights differ by more than this are on different
+ * levels of the site and may legitimately stand at the same (x, y) --
+ * a warehouse with a mezzanine, a silo with a gallery.  Inside the
+ * window they are treated as being on one floor, and the HORIZONTAL
+ * distance then decides whether they stand in the same spot. */
+#define GW_COORD_SAME_FLOOR_CM 50
+
 /* Find a device by its rank (the 16-bit short address). */
 static gw_dev_t *gw_find_dev_by_rank(uint16_t rank)
 {
@@ -2657,11 +2677,20 @@ static gw_dev_t *gw_find_dev_by_rank(uint16_t rank)
 
 /* Is the coordinate (x, y, z) [cm] too close to another anchor's?
  *
- * Only anchors of the SAME zone are compared: two zones may overlap in
- * space (different floors of the same building), and refusing that would
- * be wrong.  When one of the two zones is still unknown, the check is
- * skipped — an unknown zone is not evidence of anything, and the
- * operator must not be blocked from placing the first anchor. */
+ * The rule is:  the two anchors must be on the SAME FLOOR (their
+ * heights differ by less than GW_COORD_SAME_FLOOR_CM) AND their
+ * horizontal distance must be at least GW_COORD_MIN_SEP_CM.
+ *
+ * Why two conditions and not a plain 3-D distance:  a plain distance
+ * refuses two anchors on different floors that happen to share an
+ * (x, y), and the operator has no way to get past the refusal.
+ *
+ * Why the zone is NOT what decides:  a coordinate is written BEFORE
+ * the network is formed, so at that moment every anchor still has an
+ * unknown zone.  A known-and-different zone is proof that the two are
+ * in different parts of the site, so that case is skipped; an unknown
+ * zone is no proof at all, and the floor test above is what keeps the
+ * operator from being blocked. */
 static int gw_coord_too_close(uint16_t dst_rank, int x, int y, int z)
 {
     gw_dev_t *me = gw_find_dev_by_rank(dst_rank);
@@ -2673,22 +2702,28 @@ static int gw_coord_too_close(uint16_t dst_rank, int x, int y, int z)
 
         if (o->type != 'A' || !o->coord_xyz_valid) continue;
         if (o->rank == dst_rank) continue;
+
+        /* Different levels -- they may share the same (x, y). */
+        dz = z - (int)o->cz; if (dz < 0) dz = -dz;
+        if (dz >= GW_COORD_SAME_FLOOR_CM) continue;
+
+        /* Two different KNOWN zones are different parts of the site and
+         * are allowed to overlap in space. */
         if (me && me->zone_id != DL_ZONE_ID_NONE &&
             o->zone_id != DL_ZONE_ID_NONE &&
             o->zone_id != me->zone_id) continue;
 
         dx = x - (int)o->cx; if (dx < 0) dx = -dx;
         dy = y - (int)o->cy; if (dy < 0) dy = -dy;
-        dz = z - (int)o->cz; if (dz < 0) dz = -dz;
 
-        /* One component already at the limit means the distance is at the
-         * limit — skip it, and keep the squared sum inside 32 bits. */
+        /* One component already at the limit means the horizontal
+         * distance is at the limit -- skip it, and keep the squared sum
+         * inside 32 bits. */
         if (dx >= GW_COORD_MIN_SEP_CM ||
-            dy >= GW_COORD_MIN_SEP_CM ||
-            dz >= GW_COORD_MIN_SEP_CM) continue;
+            dy >= GW_COORD_MIN_SEP_CM) continue;
 
-        if (dx*dx + dy*dy + dz*dz <
-            GW_COORD_MIN_SEP_CM * GW_COORD_MIN_SEP_CM) return 1;
+        if (dx*dx + dy*dy < GW_COORD_MIN_SEP_CM * GW_COORD_MIN_SEP_CM)
+            return 1;
     }
     return 0;
 }
@@ -2698,7 +2733,25 @@ static int gw_coord_too_close(uint16_t dst_rank, int x, int y, int z)
 static void gw_store_coord(uint16_t rank, int x, int y, int z)
 {
     gw_dev_t *d = gw_find_dev_by_rank(rank);
-    if (!d) return;
+    if (!d) {
+        /* The write to the anchor SUCCEEDED, but the gateway could not
+         * find the device record to remember it -- so the NEXT write of
+         * a neighbouring anchor is compared against a table that is
+         * missing this one, and the TOOCLOSE check silently loses its
+         * reference.  Say so.
+         *
+         * G3: the prefix is deliberately NOT "+COORDERR" -- the host
+         * reads that one as "the anchor did not answer a coordinate
+         * query", which is a different thing and would mislead. */
+        char e[32]; int p = 0;
+        e[p++]='+'; e[p++]='C'; e[p++]='O'; e[p++]='O'; e[p++]='R';
+        e[p++]='D'; e[p++]='_'; e[p++]='W'; e[p++]='R'; e[p++]='N';
+        e[p++]=',';
+        p += fmt_hex4(&e[p], rank);
+        e[p++]='\r'; e[p++]='\n'; e[p]='\0';
+        test_run_info((unsigned char *)e);
+        return;
+    }
     d->cx = (int16_t)x;
     d->cy = (int16_t)y;
     d->cz = (int16_t)z;
@@ -2734,6 +2787,34 @@ static int fmt_coord(char *buf, int val_cm)
     buf[pos++] = '0' + (char)(frac_part % 10u);
 
     return pos;
+}
+
+/* Report a coordinate the gateway LEARNED from a beacon to the host.
+ *
+ * Format: "+COORDLEARN,<uid>,<X.XX>,<Y.YY>,<Z.ZZ>"  (metres)
+ *
+ * This is the coordinate the anchor itself uses -- the very bytes the
+ * tag solves with -- so it is the strongest evidence available, and it
+ * reaches the host without the host having talked to the anchor at
+ * all.  The host needs it because the "parameters synchronised"
+ * indicator must not claim that the host knows the layout when in
+ * fact only the gateway does. */
+static void gw_report_coord_learned(const gw_dev_t *d)
+{
+    char out[48];
+    int pos = 0, i;
+    out[pos++]='+'; out[pos++]='C'; out[pos++]='O'; out[pos++]='O';
+    out[pos++]='R'; out[pos++]='D'; out[pos++]='L'; out[pos++]='E';
+    out[pos++]='A'; out[pos++]='R'; out[pos++]='N'; out[pos++]=',';
+    for (i = 0; d->uid[i] && i < 6; i++) out[pos++] = d->uid[i];
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cx);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cy);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cz);
+    out[pos++]='\r'; out[pos++]='\n'; out[pos]='\0';
+    test_run_info((unsigned char *)out);
 }
 
 /* Build "+FIND,<UID4>,<0/1>" and send on UART */
@@ -2913,9 +2994,6 @@ static void gateway_coord_write(const char *cmd)
         uint8_t rbuf[32];
         int ack_ok = 0;
         int refused = 0;
-#ifdef FUSION_DOWNLINK_MODE
-        dl_set_anchor_coord((uint8_t)dst, (int16_t)x, (int16_t)y, (int16_t)z);
-#endif
         payload[0] = x & 0xFF;  payload[1] = (x >> 8) & 0xFF;
         payload[2] = y & 0xFF;  payload[3] = (y >> 8) & 0xFF;
         payload[4] = z & 0xFF;  payload[5] = (z >> 8) & 0xFF;
@@ -2963,8 +3041,19 @@ static void gateway_coord_write(const char *cmd)
             coord_err_report(dst, (rbuf[GW_HDR_LEN] == GW_COORD_ERR_REASON_FORMAT)
                                    ? "FORMAT" : "RANGE");
         }
-        else if (ack_ok) { send_coord_ack(dst, x, y, z);
-                            gw_store_coord(dst, x, y, z); }
+        else if (ack_ok) {
+            send_coord_ack(dst, x, y, z);
+            gw_store_coord(dst, x, y, z);
+#ifdef FUSION_DOWNLINK_MODE
+            /* G2: the rank is a 16-bit short address — the cast to
+             * uint8_t that used to sit here truncated every rank above
+             * 255 to the wrong slot, silently.  The call also moves to
+             * AFTER the ACK: the gateway's own table must only learn a
+             * coordinate the anchor has confirmed. */
+            dl_set_anchor_coord((uint16_t)dst,
+                                (int16_t)x, (int16_t)y, (int16_t)z);
+#endif
+        }
         else { char err[24]; int pos = 0;
             err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
             err[pos++]='_'; err[pos++]='E'; err[pos++]='R'; err[pos++]='R'; err[pos++]=',';
