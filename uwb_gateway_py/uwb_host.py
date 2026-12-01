@@ -1136,6 +1136,29 @@ def get_label(uid: str) -> str:
         return S.tag_label.get(uid, uid)
     return uid
 
+def dev_link_state(d):
+    """R4-1: the two-level online semantics of a device record.
+
+    2 = LIVE  — the device was heard within the last second
+    1 = STALE — the device was heard, but not within the last second
+    0 = OFFLINE
+
+    A record without a state comes from an older gateway, which only knew
+    "online" — that used to mean "heard within 15 s", and it is counted as
+    LIVE so that the display does not change for an old system.
+    """
+    if not d.get("online"):
+        return 0
+    st = d.get("state")
+    if st is None:
+        return 2
+    try:
+        st = int(st)
+    except (TypeError, ValueError):
+        return 2
+    return st if st in (0, 1, 2) else 2
+
+
 def handle_online(parts):
     uid = parts[1].strip()
     raw_type = parts[2].strip().upper()
@@ -1152,6 +1175,18 @@ def handle_online(parts):
             rank = int(parts[3].strip(), 10)
         except (ValueError, IndexError):
             rank = 0
+    # R4-1: the state — the second level of the online semantics.
+    # 2 = heard within the last second, 1 = heard but stale, 0 = offline.
+    # An older gateway does not send it: then the device counts as LIVE,
+    # which is what "online" meant before.
+    state = 2
+    if len(parts) >= 5:
+        try:
+            state = int(parts[4].strip(), 10)
+        except (ValueError, IndexError):
+            state = 2
+    if state not in (0, 1, 2):
+        state = 2
     is_new = uid not in S.devices
     if is_new:
         S.devices[uid] = {"trail": []}
@@ -1178,6 +1213,7 @@ def handle_online(parts):
     if dtype == "ANCHOR":
         d["is_anchor"] = True
     d["rank"] = rank  # store rank for display
+    d["state"] = state  # R4-1: the two-level online semantics
     d["pending"] = False   # confirmed online now (it was only "seen" before)
     S.last_update[uid] = time.time()
     # Persist device roster so reconnect doesn't show empty list
@@ -1230,6 +1266,8 @@ def handle_offline(parts):
     uid = parts[1].strip()
     if uid in S.devices:
         S.devices[uid]["online"] = False
+        # R4-1: the state follows the offline line.
+        S.devices[uid]["state"] = 0
     S._dirty = True; refresh_lists()
 
 def handle_devtype(parts):
@@ -2337,9 +2375,13 @@ def handle_linkm(parts):
 DTU_PER_CM_MILLI = 2132
 DTU_TO_NS = 0.015649
 
+# R4-8/R4-2: the TWTT status byte (the firmware's DL_TS_TWTT_STAT_*).
+TWTT_STAT_DELAY_RANGE = 0x01  # the delay is out of range (or never measured)
+TWTT_STAT_COLDSTART   = 0x02  # fewer than three good measurements on the edge
+
 
 def handle_twtt(parts):
-    """+TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>]
+    """+TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>[,<stat>,<age_ms>]]
 
     One measured edge (P1-1), plus the R2 health fields.
 
@@ -2352,7 +2394,7 @@ def handle_twtt(parts):
     delay − the clock phase), because one frame cannot tell a long path
     from a late clock.  One round trip does.
 
-    The gateway forwards one line per anchor per second and the anchor
+    The gateway forwards one line every 200 ms (R4-2) and the anchor
     rotates through its neighbours, so the table fills up over a few
     seconds rather than being complete every round.
 
@@ -2364,6 +2406,18 @@ def handle_twtt(parts):
     R2-1: <ref> is the verdict on the clock MODEL of that edge —
     0 = not judged yet, 1 = the model agrees with the measurement,
     2 = the model has drifted (the edge must not be used as a reference).
+
+    R4-8: <stat> is the status byte — bit 0 the delay is outside the
+    publishable range (or was never measured), bit 1 the edge is still in
+    its cold start (fewer than three good measurements, so the model on
+    that edge has not been judged yet).
+
+    R4-2: <age_ms> is the age of the MEASUREMENT — how long ago it was
+    taken at the anchor.  The host's own age (the arrival time of the
+    serial line) says nothing about that: the anchor publishes the edge it
+    measured LAST, and a peer that stopped answering keeps that edge
+    published for ever.  Without the measurement age a frozen edge looks
+    alive.
     """
     try:
         uid = parts[1].strip()
@@ -2373,11 +2427,14 @@ def handle_twtt(parts):
         n_rsp = int(parts[5].strip()) if len(parts) >= 6 else 0
         n_req = int(parts[6].strip()) if len(parts) >= 7 else 0
         ref = int(parts[7].strip()) if len(parts) >= 8 else 0
+        stat = int(parts[8].strip()) if len(parts) >= 9 else 0
+        age_ms = int(parts[9].strip()) if len(parts) >= 10 else 0
     except (ValueError, IndexError):
         return
     if not uid:
         return
-    S.twtt_edges[(uid, peer)] = (off, dly, time.time(), n_rsp, n_req, ref)
+    S.twtt_edges[(uid, peer)] = (off, dly, time.time(), n_rsp, n_req, ref,
+                                  stat, age_ms)
 
 
 def link_rate(a, b):
@@ -2535,6 +2592,69 @@ def show_link_matrix():
               command=dlg.destroy).pack(anchor="e", pady=(14, 0))
 
 
+def _twtt_geometry(uid, peer, dly, xyz):
+    """The geometry of one TWTT edge.
+
+    Returns (measured_m, expected_m, residual_m) — or None when the edge
+    has no usable delay (R4-8: the anchor publishes the saturated value
+    when the last exchange measured a delay outside the publishable range)
+    or when one of the two anchors has no configured coordinate.
+
+    The anchors do NOT know each other's coordinates, so this can only be
+    computed here, on the host, which has the zone layout.
+    """
+    if dly is None or dly >= 0xFFFF:
+        return None
+    meas_rank = int((S.devices.get(uid) or {}).get("rank") or 0)
+    a = xyz.get(meas_rank)
+    b = xyz.get(int(peer))
+    if a is None or b is None:
+        return None
+    dly_m = dly * 1000.0 / DTU_PER_CM_MILLI / 100.0
+    exp_m = math.sqrt((a[0] - b[0]) ** 2
+                      + (a[1] - b[1]) ** 2
+                      + (a[2] - b[2]) ** 2)
+    return dly_m, exp_m, dly_m - exp_m
+
+
+def _twtt_antenna_bias(rows, xyz):
+    """R4-9: the antenna-delay bias of the zone (in metres), or None.
+
+    The one-way delay the TWTT measures is not the propagation time: it
+    also contains the TX antenna delay of the sender and the RX antenna
+    delay of the receiver (TX_ANT_DLY = RX_ANT_DLY = 16385 DTU, i.e.
+    ~7.7 cm each and ~15.4 cm together).  Every measured distance
+    therefore carries a constant offset that has nothing to do with the
+    geometry.
+
+    That offset is COMMON to all the edges of a zone, while the error
+    that actually matters (an anchor not standing where it is configured)
+    is PER EDGE.  So the bias is estimated as the MEDIAN of the residuals
+    over all the edges — a robust estimator that ignores the few edges
+    that are really wrong — and each edge's residual is reported with that
+    bias removed.  What is left is the placement error of that edge, which
+    is the number the operator can act on.
+
+    The estimate is published only when at least THREE edges contribute:
+    with one or two, the "median" is a single edge's error, and
+    subtracting it would hide exactly what we want to see.
+    """
+    res = []
+    for (uid, peer), rec in rows:
+        stat = rec[6] if len(rec) >= 7 else 0
+        if stat & TWTT_STAT_DELAY_RANGE:
+            continue          # the delay of that edge is not usable
+        g = _twtt_geometry(uid, peer, rec[1], xyz)
+        if g is None:
+            continue
+        res.append(g[2])
+    if len(res) < 3:
+        return None
+    res.sort()
+    n = len(res)
+    return res[n // 2] if n % 2 else 0.5 * (res[n // 2 - 1] + res[n // 2])
+
+
 def show_twtt():
     """The per-edge TWTT table (P1-1).
 
@@ -2577,7 +2697,7 @@ def show_twtt():
 
     cols = ("测量方", "对端", "时钟相位 Ω", "单程时延 p",
             "实测距离", "期望距离", "测距残差", "请求/应答",
-            "时钟模型", "数据年龄")
+            "时钟模型", "测量年龄", "数据年龄")
     tbl = tk.Frame(body, bg=C["bg"])
     tbl.pack(anchor="nw")
     for j, c in enumerate(cols):
@@ -2589,16 +2709,20 @@ def show_twtt():
     xyz = _anchor_xyz_map()
     rows = sorted(S.twtt_edges.items(),
                   key=lambda kv: (kv[0][0], kv[0][1]))
+    # R4-9: the common antenna-delay bias of the zone — see
+    # _twtt_antenna_bias().
+    bias_m = _twtt_antenna_bias(rows, xyz)
     for i, ((uid, peer), rec) in enumerate(rows):
         off, dly, ts = rec[0], rec[1], rec[2]
         n_rsp = rec[3] if len(rec) >= 4 else 0
         n_req = rec[4] if len(rec) >= 5 else 0
         ref = rec[5] if len(rec) >= 6 else 0
+        stat = rec[6] if len(rec) >= 7 else 0
+        meas_age_ms = rec[7] if len(rec) >= 8 else 0
         age = now - ts
         # The offset is the peer's clock − the measurer's: positive means
         # the peer's counter runs AHEAD of the measurer's.
         off_ns = off * DTU_TO_NS
-        dly_m = dly * 1000.0 / DTU_PER_CM_MILLI / 100.0
 
         # P1-3 — the per-link ranging residual.
         # p_expected comes from the CONFIGURED coordinates of the two
@@ -2607,22 +2731,22 @@ def show_twtt():
         # is taken out: the antenna delays, the clock error that survived
         # the offset resolution and the calibration error.
         #
-        # The anchors do NOT know each other's coordinates, so this can only
-        # be computed here, on the host, which has the zone layout.
-        meas_rank = int((S.devices.get(uid) or {}).get("rank") or 0)
-        a = xyz.get(meas_rank)
-        b = xyz.get(int(peer))
-        if a is not None and b is not None:
-            exp_m = math.sqrt((a[0] - b[0]) ** 2
-                              + (a[1] - b[1]) ** 2
-                              + (a[2] - b[2]) ** 2)
-            res_m = dly_m - exp_m
-            geo = (f"{dly_m:.3f} m", f"{exp_m:.3f} m", f"{res_m:+.3f} m")
-        else:
-            # No coordinate for one of the two — say so instead of
-            # printing a made-up zero.
+        # R4-8: an edge whose delay came out outside the publishable range
+        # has NO usable distance — the anchor publishes the saturated value
+        # and the status byte says so.  It must not be turned into 30 m.
+        geo_res = _twtt_geometry(uid, peer, dly, xyz)
+        if geo_res is None:
             res_m = None
-            geo = (f"{dly_m:.3f} m", "无坐标", "—")
+            if dly is not None and dly >= 0xFFFF:
+                geo = ("越界", "—", "—")
+            else:
+                geo = ("—", "无坐标", "—")
+        else:
+            dly_m, exp_m, res_raw = geo_res
+            # R4-9: the common antenna-delay bias is removed, so what is
+            # left is the placement error of this edge.
+            res_m = res_raw - bias_m if bias_m is not None else res_raw
+            geo = (f"{dly_m:.3f} m", f"{exp_m:.3f} m", f"{res_m:+.3f} m")
 
         # R2-2: the request/answer counters — the evidence that the link is
         # really two-way.  R2-1: the verdict on the clock model of the edge.
@@ -2631,13 +2755,32 @@ def show_twtt():
         else:
             bi = "—"
         ref_txt = {0: "未确认", 1: "正常", 2: "已漂移"}.get(ref, "未确认")
+        if stat & TWTT_STAT_COLDSTART:
+            # Fewer than three good measurements: the model on this edge
+            # has NOT been judged, so "未确认" is the honest word — and it
+            # must not be read as a verdict.
+            ref_txt = "冷启动"
+
+        # R4-2: the age of the MEASUREMENT (the anchor's own clock) next to
+        # the age of the serial line.  The second says how long ago the
+        # numbers arrived here; the first says how long ago they were
+        # MEASURED — which is what says whether they are still true.
+        if meas_age_ms:
+            m_age = f"{meas_age_ms} ms"
+        else:
+            m_age = "—"
 
         vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns") + geo + (bi, ref_txt,
+                                                              m_age,
                                                               f"{age:.0f} s")
         for j, v in enumerate(vals):
             fg = C["text"]
-            if j == 9 and age > 5.0:
+            if j == 10 and age > 5.0:
                 fg = C["muted"]
+            elif j == 9 and meas_age_ms > 2000:
+                # The measurement itself is stale: the edge was measured
+                # long ago and is still being published.
+                fg = C["yellow"]
             elif j == 8 and ref == 2:
                 # The clock model on this edge has drifted: the edge can no
                 # longer carry the zone's time axis.
@@ -2664,17 +2807,34 @@ def show_twtt():
              anchor="w").pack(fill="x", pady=(6, 0))
     tk.Label(body,
              text="测距残差 = 实测距离 − 期望距离（期望距离由两个基站的配置坐标算出）。"
-                  "残差里含收发天线延时这一段固定偏置，"
-                  "所以一条健康的链路残差也不一定是 0；"
-                  "看的是同一条边随时间的稳定性，以及各边之间是否一致。",
+                  "残差里含收发天线延时这一段固定偏置（收发各约 7.7 cm），"
+                  "这一段是全网共有的，已经用各边残差的中位数估出来并扣除；"
+                  "剩下的就是这条边自己的摆放误差。",
              bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
              anchor="w").pack(fill="x", pady=(2, 0))
+    if bias_m is not None:
+        tk.Label(body,
+                 text=f"天线延时偏置估计 = {bias_m:+.3f} m（各边残差的中位数，"
+                      f"共 {len(rows)} 条边）——残差列已扣除该偏置。",
+                 bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+                 anchor="w").pack(fill="x", pady=(2, 0))
+    else:
+        tk.Label(body,
+                 text="天线延时偏置估计：可用的边不足 3 条，暂不扣除偏置"
+                      "（少于 3 条时「中位数」就是某一条边的误差，扣掉它反而会掩盖问题）。",
+                 bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+                 anchor="w").pack(fill="x", pady=(2, 0))
     tk.Label(body,
              text="请求/应答 = 这条边上发过的 ping 与收到的应答（基站侧累计）。"
                   "应答 ≥ 3 且应答率 ≥ 80% 才算真正双向可达——"
                   "在场位图只说明「我听到了它」，那是单向的。\n"
                   "时钟模型 = 该边的时钟模型与实测是否一致："
-                  "「已漂移」表示这条边不能再当参考边用。",
+                  "「已漂移」表示这条边不能再当参考边用，"
+                  "「冷启动」表示这条边还没攒够 3 次好测量、尚未判决。\n"
+                  "测量年龄 = 基站侧这次测量距今多久（锚点自己的时钟）；"
+                  "数据年龄 = 这一行数据从串口进来多久。"
+                  "两者不是一回事：锚点轮流测各邻居，"
+                  "发出来的那条边未必是刚测的，对端不回也照样一直发着。",
              bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
              anchor="w").pack(fill="x", pady=(2, 0))
 
@@ -4685,7 +4845,11 @@ def refresh_lists(force_rebuild=False):
 
     online_cnt = sum(1 for _, d in items if d.get("online"))
     offline_cnt = len(items) - online_cnt
-    S._count_label.config(text=f"● {online_cnt} 在线  ○ {offline_cnt} 离线")
+    # R4-1: the stale devices are counted separately — they are still
+    # "online" in the 15 s sense, but their beacons have stopped.
+    stale_cnt = sum(1 for _, d in items if dev_link_state(d) == 1)
+    S._count_label.config(
+        text=f"● {online_cnt} 在线  ◐ {stale_cnt} 陈旧  ○ {offline_cnt} 离线")
 
     visible_uids = tuple(uid for uid, _ in items)
     prev_uids = getattr(S, "_prev_visible_uids", ())
@@ -4720,6 +4884,12 @@ def refresh_lists(force_rebuild=False):
         top.pack(fill=tk.X, padx=8, pady=(6, 2))
 
         dot_color = C["green"] if online else C["red"]
+        # R4-1: three states, not two.  A link that died a moment ago must
+        # not look the same as one that died a quarter of a minute ago —
+        # that difference is the whole point of the second level.
+        lstate = dev_link_state(d)
+        if lstate == 1:
+            dot_color = C["yellow"]
         dot = tk.Canvas(top, width=8, height=8, bg=card_bg, highlightthickness=0)
         dot.create_oval(0, 0, 8, 8, fill=dot_color, outline="")
         dot.pack(side=tk.LEFT, padx=(0, 6))
@@ -4748,6 +4918,8 @@ def refresh_lists(force_rebuild=False):
         info = ""
         if is_gw:
             info = "● 在线" if online else "○ 离线"
+            if lstate == 1:
+                info = "◐ 陈旧"
         elif dtype == "ANCHOR":
             rank = d.get("rank", 0)
             info = f"R={rank:02d}  "
@@ -4776,6 +4948,11 @@ def refresh_lists(force_rebuild=False):
                 elif st == "lost":
                     # P1-5: it was on the grid and fell off it
                     info += "  ⚠ 掉线"
+            # R4-1: the LINK state, which is a different question from the
+            # network state: the anchor can still be on the grid while its
+            # beacons have already stopped arriving.
+            if lstate == 1:
+                info += "  ◐ 陈旧"
             if d.get("rank_collision"):
                 info += "  ⚠ rank冲突"
             # M5: the zone and the slot the anchor is on.  The zone is what

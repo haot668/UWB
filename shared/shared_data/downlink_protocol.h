@@ -534,7 +534,7 @@ typedef char dl_zone_role_polarity_check[
  *      has a flag bit, and a receiver that does not see the flag must ignore
  *      the block — not interpret it.
  *==========================================================================*/
-#define DL_TIMESYNC_LEN            75u
+#define DL_TIMESYNC_LEN            86u
 /* The length of the PREVIOUS revision of the beacon (67 bytes: the one
  * that carries tx_err and the full slot table).  Parsers that need the
  * tx_err field must test against THIS, not against DL_TIMESYNC_LEN —
@@ -549,10 +549,12 @@ typedef char dl_zone_role_polarity_check[
  * of going dark.  All frame_len checks are LOWER bounds and use this,
  * never DL_TIMESYNC_LEN. */
 #define DL_TIMESYNC_MIN_LEN        63u
-#define DL_TS_TAIL_PAD_IDX         73u    /* 2 pad bytes 0xCC 0xDD — the DW3210
+#define DL_TS_TAIL_PAD_IDX         84u    /* 2 pad bytes 0xCC 0xDD — the DW3210
                                            * corrupts the LAST two bytes of an
                                            * SPI read, so the absorber has to
-                                           * be the last thing in the frame. */
+                                           * be the last thing in the frame.  It
+                                           * MOVES with the frame: see the
+                                           * frame-layout hard constraint above. */
 #define DL_TS_TX_TS_IDX           10u    /* 5-byte TX timestamp (lower 40 bits)    */
 #define DL_TS_FLAGS_IDX           15u    /* bit0 = TX_TS_PRECISE
                                            * bit1 = TX_ERR_VALID
@@ -651,6 +653,91 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TS_ZONE_ROLE_IDX       67u    /* uint8 DL_ZONE_ROLE_*                     */
 #define DL_TS_ZONE_REF_TS_IDX     68u    /* 5-byte reference instant on the zone axis */
 #define DL_TS_ZONE_REF_TS_LEN      5u
+
+/*============================================================================
+ * R4-4: the per-member RECEPTION COUNTERS — the link rates from timestamps
+ *       instead of from the presence bitmap.
+ *
+ * WHY THE BITMAP CANNOT CARRY A RATE
+ * ----------------------------------
+ * The presence bitmap at [54-55] says "the sender has heard roster member N
+ * at least once in the last DL_PRESENCE_TIMEOUT_MS (500 ms = ten rounds)".
+ * A BIT, not a COUNT.  Two consequences:
+ *
+ *   • a link that is heard once every two seconds still shows "heard" for
+ *     500 ms after each reception ⇒ the rate computed from the bitmap
+ *     (hits / the reporter's beacons) reads 25% instead of 0.5%;
+ *   • a link that has just died keeps its bit for another 500 ms ⇒ the
+ *     "one-way link" verdict is late by half a second.
+ *
+ * The bitmap is the RIGHT thing for the presence union (the gateway needs
+ * "is anybody hearing this member", and the 500 ms dwell is what makes that
+ * robust against a single lost frame).  It is the WRONG thing for a rate.
+ *
+ * WHAT IS PUBLISHED INSTEAD
+ * --------------------------
+ * One byte per roster member: the number of beacons of that member the
+ * sender has received, counted since the network was formed (modulo 256).
+ * The gateway keeps the previous value of every counter and adds the
+ * DIFFERENCE to the window ⇒ the number of receptions in the window is
+ * exact, and the rate is receptions / expected.
+ *
+ * The counter wraps at 256; the gateway reads every beacon of every anchor
+ * (20 per second), so at most a handful of receptions happen between two
+ * consecutive readings of the same counter and the wrap is unambiguous.
+ *
+ * The counters are indexed by ROSTER index — bit N of the presence bitmap
+ * and byte N of this table mean the SAME anchor, because every member of
+ * the zone receives the same ordered roster (NETWORK_START).
+ *==========================================================================*/
+#define DL_TS_RXCNT_IDX           73u    /* 8 × uint8: receptions per roster member */
+#define DL_TS_RXCNT_LEN            8u
+
+/*============================================================================
+ * R4-8: the TWTT STATUS byte — why a published TWTT edge is what it is.
+ *
+ * The status byte does NOT carry a measurement; it says how much the
+ * measurement next to it can be trusted.  Without it a receiver cannot tell
+ * "the delay is 65535 because the path is longer than the project can
+ * publish" from "the delay is 65535 because the field was never filled in".
+ *==========================================================================*/
+#define DL_TS_TWTT_STAT_IDX       81u    /* uint8, see the bits below               */
+#define DL_TS_TWTT_STAT_DELAY_RANGE 0x01u /* the last exchange measured a one-way
+                                           * delay OUTSIDE the publishable range
+                                           * (> TWTT_MAX_DELAY_DTU = 305 m).  The
+                                           * round trip completed — the link IS
+                                           * two-way — but the path is longer than
+                                           * this project publishes, and the
+                                           * published delay is saturated at
+                                           * 0xFFFF.  This is a fact about the
+                                           * DEPLOYMENT, and it used to be thrown
+                                           * away (see §3.23).                     */
+#define DL_TS_TWTT_STAT_COLDSTART 0x02u   /* the edge has fewer than three good
+                                           * measurements: its clock model has not
+                                           * converged yet, so the offset was
+                                           * accepted with the 10× COLD-START
+                                           * tolerance and the residual is NOT a
+                                           * verdict yet.                          */
+
+/*============================================================================
+ * R4-2: the AGE of the published TWTT measurement.
+ *
+ * The anchor publishes the edge it measured MOST RECENTLY, and it rotates
+ * through its neighbours — one ping per TDMA round.  The published edge is
+ * therefore not necessarily fresh: with four neighbours the same edge is
+ * refreshed only every fourth round, and a peer that stopped answering keeps
+ * its LAST measurement published for ever.
+ *
+ * Without an age the receiver cannot tell the two apart: the host showed the
+ * "data age" of the SERIAL LINE, which says how long ago the gateway sent it
+ * — not how long ago the measurement was made.  A frozen edge looked alive.
+ *
+ * The field is the age in milliseconds (uint16 LE), saturated at 65535.  It
+ * counts from the moment the measurement was taken, so it says exactly how
+ * stale the numbers next to it are.
+ *==========================================================================*/
+#define DL_TS_TWTT_AGE_IDX       82u    /* uint16 LE: the age of the measurement
+                                        * in ms, saturated at 65535            */
 
 /* P1-6: how recently a roster member has to have been heard to still count
  * as "present" in the Root's presence bitmap.  A round is 50 ms, so 500 ms

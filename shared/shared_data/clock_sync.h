@@ -199,6 +199,16 @@ typedef struct {
     uint32_t rx_ok;             /* successful RX frames */
     uint32_t freeze_count;      /* GTX freeze events */
     uint32_t dly_fail_count;   /* delayed TX failures */
+    /* R4-4: how many beacons of this neighbour we have RECEIVED.
+     *
+     * Not the same as update_count (which counts the samples the CLOCK
+     * MODEL accepted — a frame the model rejects is still a frame we
+     * heard) and not the same as rx_ok (which counts the radio's own
+     * bookkeeping).  This is the counter the beacon publishes so that the
+     * gateway can compute a LINK RATE from receptions instead of from the
+     * presence bitmap (which is a bit, not a count — see
+     * downlink_protocol.h, DL_TS_RXCNT_IDX). */
+    uint32_t rx_beacons;        /* beacons received from this neighbour */
 } AnchorClockSync;
 
 /* Initialize with initial factor (= 1.0 nominally) and offset (= 0).

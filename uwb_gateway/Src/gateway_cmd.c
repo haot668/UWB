@@ -266,6 +266,35 @@ static int hex_byte(char hi, char lo, uint8_t *out)
 #define GW_MAX_DEVICES        48
 #define GW_TIMEOUT_MS         15000  /* 15 s → offline */
 #define GW_HEARTBEAT_MS        8000  /*  8 s heartbeat */
+/* R4-1: the SECOND level of the online semantics.
+ *
+ * "Online" used to be one bit, and the 15 s timeout that produced it was
+ * the only thing the operator could see.  That is far too coarse: an anchor
+ * whose beacons stopped a second ago and one whose beacons stopped a minute
+ * ago both looked "online" for 15 s, and a beacon that stopped for 900 ms
+ * looked exactly as healthy as one that never stopped.  The failure the
+ * whole stability plan is about — a link that quietly dies while the host
+ * still believes the network is complete — was therefore invisible in the
+ * most interesting time window.
+ *
+ * So there are now TWO levels:
+ *   · GW_PRESENCE_MS (1 s) — the device has been heard RECENTLY;
+ *   · GW_TIMEOUT_MS (15 s) — the device has been heard at all.
+ *
+ * The anchors beacon once per 50 ms round, so 1 s is 20 missed rounds: long
+ * enough to survive a burst of losses, short enough that a dying anchor is
+ * reported within a second instead of within fifteen.
+ *
+ * The state that goes on the wire (the 5th field of +ONLINE):
+ *   0 = 离线   — nothing heard for 15 s (the +OFFLINE line says the same)
+ *   1 = 陈旧   — heard, but not within the last second
+ *   2 = 在线   — heard within the last second
+ *
+ * comm_ok is the internal form of "state == 2". */
+#define GW_PRESENCE_MS         1000
+#define GW_STATE_OFFLINE          0
+#define GW_STATE_STALE            1
+#define GW_STATE_LIVE             2
 /* R1-3: how long the zone's reference anchor may stay silent before its
  * presence view is declared stale ("+NETAXIS,...,LOST").
  *
@@ -338,6 +367,17 @@ typedef struct
     int32_t  twtt_off;
     uint16_t twtt_delay;
     uint32_t twtt_ms;
+    /* R4-2: the status byte and the age of the published TWTT measurement.
+     * The age is what tells the host that the numbers it is looking at are
+     * stale — the host's own "data age" only says how long ago the SERIAL
+     * LINE arrived, not how long ago the measurement was taken. */
+    uint8_t  twtt_stat;
+    uint16_t twtt_age_ms;
+    /* R4-1: the two-level online semantics.
+     *   comm_ok — the device was heard within GW_PRESENCE_MS (1 s)
+     *   state   — the last state reported to the host (0/1/2) */
+    uint8_t  comm_ok;
+    uint8_t  state;
 } gw_dev_t;
 
 static gw_dev_t gw_devs[GW_MAX_DEVICES];
@@ -659,6 +699,29 @@ static uint16_t gw_link_seen[NET_MAX_PARTICIPANTS];
 static uint16_t gw_link_hit[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
 static uint32_t gw_link_last[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
 
+/* R4-4: the RECEPTION COUNTERS — the rate the bitmap cannot express.
+ *
+ * The presence bitmap is a BIT: it says "I have heard this member within
+ * the last 500 ms".  A rate derived from it can therefore only ever be 0%
+ * or 100% — it cannot say "I hear this member nine times out of ten",
+ * which is exactly the number that tells the operator that a link is
+ * DEGRADING instead of already dead.  The bitmap-based rate was therefore
+ * useless for the one thing it was supposed to warn about.
+ *
+ * The anchors publish, per roster member, the NUMBER of beacons they have
+ * received from it (mod 256).  The gateway keeps the last value it saw for
+ * each (reporter, member) pair, turns the difference between two successive
+ * values into a count (the counter is modulo 256, so the difference is
+ * modulo 256 as well — with one beacon per 50 ms round the difference is a
+ * handful, never a wrap), and divides it by the number of beacons the
+ * reporter sent in the same window: a real rate.
+ *
+ * The counters are indexed by the ROSTER INDEX, exactly like the bitmap —
+ * the same numbering on every anchor and in the gateway's own roster. */
+static uint8_t  gw_link_cnt[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
+static uint8_t  gw_link_cnt_ok[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
+static uint16_t gw_link_rx[NET_MAX_PARTICIPANTS][NET_MAX_PARTICIPANTS];
+
 static void gw_link_reset(void)
 {
     int i, j;
@@ -667,6 +730,9 @@ static void gw_link_reset(void)
         for (j = 0; j < NET_MAX_PARTICIPANTS; j++) {
             gw_link_hit[i][j] = 0;
             gw_link_last[i][j] = 0;
+            gw_link_cnt[i][j] = 0;
+            gw_link_cnt_ok[i][j] = 0;
+            gw_link_rx[i][j] = 0;
         }
     }
 }
@@ -683,6 +749,28 @@ static void gw_link_record(int ridx, uint16_t mask)
             gw_link_hit[ridx][m]++;
             gw_link_last[ridx][m] = now_ms;
         }
+    }
+}
+
+/* R4-4: the counters of one reporter — the reception side of the matrix,
+ * measured in COUNT rather than in bits.
+ *
+ * The counters are sampled from every beacon of the reporter, so the
+ * difference between two successive samples is the number of beacons the
+ * reporter has received from that member in between. */
+static void gw_link_counters(int ridx, const uint8_t *frame, uint16_t len)
+{
+    int m;
+    if (ridx < 0 || ridx >= NET_MAX_PARTICIPANTS) return;
+    if (len < (uint16_t)(DL_TS_RXCNT_IDX + DL_TS_RXCNT_LEN)) return;
+    for (m = 0; m < (int)DL_TS_RXCNT_LEN && m < gw_net_roster_n; m++) {
+        uint8_t v = frame[DL_TS_RXCNT_IDX + m];
+        if (gw_link_cnt_ok[ridx][m]) {
+            uint8_t d = (uint8_t)(v - gw_link_cnt[ridx][m]);
+            gw_link_rx[ridx][m] = (uint16_t)(gw_link_rx[ridx][m] + d);
+        }
+        gw_link_cnt[ridx][m]    = v;
+        gw_link_cnt_ok[ridx][m] = 1;
     }
 }
 
@@ -716,10 +804,24 @@ static void gw_link_report(void)
             char out[72];
             int pos = 0;
             if (gw_link_seen[a] == 0 && gw_link_seen[b] == 0) continue;
-            if (gw_link_seen[a] > 0)
+            /* R4-4: the rate comes from the RECEPTION COUNTERS when the
+             * reporter has published them (new firmware) and from the
+             * presence bitmap otherwise (old firmware).
+             *
+             * The counter path needs two frames of the reporter to have a
+             * difference at all — with fewer, the bitmap is used, because a
+             * rate of 0% would be a lie: the link has not been MEASURED,
+             * not measured as dead. */
+            if (gw_link_seen[a] >= 2 && gw_link_cnt_ok[a][b]) {
+                ab = (int)((uint32_t)gw_link_rx[a][b] * 100u / gw_link_seen[a]);
+            } else if (gw_link_seen[a] > 0) {
                 ab = (int)((uint32_t)gw_link_hit[a][b] * 100u / gw_link_seen[a]);
-            if (gw_link_seen[b] > 0)
+            }
+            if (gw_link_seen[b] >= 2 && gw_link_cnt_ok[b][a]) {
+                ba = (int)((uint32_t)gw_link_rx[b][a] * 100u / gw_link_seen[b]);
+            } else if (gw_link_seen[b] > 0) {
                 ba = (int)((uint32_t)gw_link_hit[b][a] * 100u / gw_link_seen[b]);
+            }
             la = gw_link_last[a][b];
             lb = gw_link_last[b][a];
             last = (la > lb) ? la : lb;
@@ -746,7 +848,15 @@ static void gw_link_report(void)
     /* the window is over — start a new one */
     for (a = 0; a < NET_MAX_PARTICIPANTS; a++) {
         gw_link_seen[a] = 0;
-        for (b = 0; b < NET_MAX_PARTICIPANTS; b++) gw_link_hit[a][b] = 0;
+        for (b = 0; b < NET_MAX_PARTICIPANTS; b++) {
+            gw_link_hit[a][b] = 0;
+            /* R4-4: the accumulated reception counts belong to the window;
+             * the LAST VALUE of the counters does not — it is a running
+             * value and must survive the reset, otherwise every window
+             * would start from zero and no difference could ever be
+             * measured. */
+            gw_link_rx[a][b] = 0;
+        }
     }
 }
 
@@ -1048,6 +1158,46 @@ void gateway_set_master_uid(const char *uid)
     master_uid[i] = '\0';
 }
 
+/* R4-1: the ONE place where the +ONLINE line is formatted.
+ *
+ * The line used to be formatted in two places — the first sighting and the
+ * 8 s heartbeat — and the two copies had already drifted apart (one of them
+ * printed the rank of the CALLER, the other the rank stored in the table).
+ * With a fifth field added the copies would have drifted further, so the
+ * formatting lives here now.
+ *
+ *   +ONLINE,<uid>,<TYPE>,<rank>,<state>
+ *
+ * The state is the two-level online semantics (see GW_STATE_*): 2 = heard
+ * within the last second, 1 = heard but stale, 0 = offline.  The field is
+ * OPTIONAL on the wire — an older host ignores the extra field, and an
+ * older gateway simply never sends it. */
+static void gw_emit_online(const gw_dev_t *d, uint8_t state)
+{
+    char out[64];
+    int  pos = 0;
+    int  dev_rank = (int)d->rank;
+    char dev_type = d->type;
+
+    out[pos++]='+'; out[pos++]='O'; out[pos++]='N'; out[pos++]='L';
+    out[pos++]='I'; out[pos++]='N'; out[pos++]='E'; out[pos++]=',';
+    pos += fmt_str(&out[pos], d->uid);
+    out[pos++] = ',';
+    if (dev_type == 'T')
+    { out[pos++] = 'T'; out[pos++] = 'A'; out[pos++] = 'G'; }
+    else if (dev_type == 'G')
+    { out[pos++] = 'G'; out[pos++] = 'A'; out[pos++] = 'T'; out[pos++] = 'E'; out[pos++] = 'W'; out[pos++] = 'A'; out[pos++] = 'Y'; }
+    else
+    { out[pos++] = 'A'; out[pos++] = 'N'; out[pos++] = 'C'; out[pos++] = 'H'; out[pos++] = 'O'; out[pos++] = 'R'; }
+    out[pos++] = ',';
+    if (dev_rank < 10) { out[pos++] = '0' + dev_rank; }
+    else { pos += fmt_dec(&out[pos], dev_rank); }
+    out[pos++] = ',';
+    pos += fmt_dec(&out[pos], (int)state);
+    out[pos] = '\0';
+    test_run_info((unsigned char *)out);
+}
+
 void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
 {
     uint32_t now = HAL_GetTick();
@@ -1098,6 +1248,23 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
             if (gw_devs[i].seen_count < 2)
                 return;
             gw_devs[i].online = 1;
+            /* R4-1: we have just heard the device, so it is LIVE.  The
+             * state is reported when it CHANGES — that is the news the
+             * operator needs — and the 8 s heartbeat keeps the line alive
+             * otherwise. */
+            {
+                uint8_t prev_state = gw_devs[i].state;
+                gw_devs[i].comm_ok = 1;
+                gw_devs[i].state   = GW_STATE_LIVE;
+                if (prev_state != GW_STATE_LIVE) {
+                    /* The state changed (offline → live, or stale → live):
+                     * that is worth a line even when the heartbeat is not
+                     * due. */
+                    gw_devs[i].last_heartbeat_ms = now;
+                    gw_emit_online(&gw_devs[i], GW_STATE_LIVE);
+                    return;
+                }
+            }
             /* Only send +ONLINE if was offline or heartbeat due (every 5s),
              * not on every frame (avoids host UI flicker). */
             if (!was_offline && (now - gw_devs[i].last_heartbeat_ms) < GW_HEARTBEAT_MS)
@@ -1126,6 +1293,8 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
         d->slot = 255u;
         d->beacon_cnt = 0;
         d->beacon_rate = 0;
+        d->comm_ok   = 0;
+        d->state     = GW_STATE_OFFLINE;
         /* Do NOT send +ONLINE yet — wait for 2nd sighting */
         return;
     }
@@ -1171,6 +1340,8 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
             d->slot = 255u;
             d->beacon_cnt = 0;
             d->beacon_rate = 0;
+            d->comm_ok   = 0;
+            d->state     = GW_STATE_OFFLINE;
         }
         /* Like a fresh registration: no +ONLINE until the 2nd sighting. */
         return;
@@ -1178,30 +1349,8 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
 
 send_online:
     {
-        char out[48];
-        int pos;
-        /* Use STORED type for existing devices, not the passed-in parameter */
-        char dev_type = 'A';
-        int  dev_rank = rank;
-        if (i < gw_dev_count) {  /* existing device */
-            dev_type = gw_devs[i].type;
-            dev_rank = gw_devs[i].rank;
-        }
-        out[0] = '+'; out[1] = 'O'; out[2] = 'N'; out[3] = 'L'; out[4] = 'I'; out[5] = 'N'; out[6] = 'E'; out[7] = ',';
-        pos = 8;
-        pos += fmt_str(&out[pos], uid);
-        out[pos++] = ',';
-        if (dev_type == 'T')
-        { out[pos++] = 'T'; out[pos++] = 'A'; out[pos++] = 'G'; }
-        else if (dev_type == 'G')
-        { out[pos++] = 'G'; out[pos++] = 'A'; out[pos++] = 'T'; out[pos++] = 'E'; out[pos++] = 'W'; out[pos++] = 'A'; out[pos++] = 'Y'; }
-        else
-        { out[pos++] = 'A'; out[pos++] = 'N'; out[pos++] = 'C'; out[pos++] = 'H'; out[pos++] = 'O'; out[pos++] = 'R'; }
-        out[pos++] = ',';
-        if (dev_rank < 10) { out[pos++] = '0' + dev_rank; }
-        else { pos += fmt_dec(&out[pos], dev_rank); }
-        out[pos] = '\0';
-        test_run_info((unsigned char *)out);
+        /* R4-1: the state is LIVE — the device has just been heard. */
+        gw_emit_online(&gw_devs[i], GW_STATE_LIVE);
     }
 }
 
@@ -1298,7 +1447,7 @@ void gateway_check_timeout(void)
         static uint32_t last_gw_hb = 0;
         if ((uint32_t)(now - last_gw_hb) >= 5000u) {
             last_gw_hb = now;
-            test_run_info((unsigned char *)"+ONLINE,GW01,GATEWAY,0");
+            test_run_info((unsigned char *)"+ONLINE,GW01,GATEWAY,0,2");
         }
     }
 
@@ -1330,53 +1479,56 @@ void gateway_check_timeout(void)
     for (i = 0; i < gw_dev_count; i++)
     {
         uint32_t age_seen, age_hb;
-        if (!gw_devs[i].online) continue;
+        gw_dev_t *d = &gw_devs[i];
+        if (!d->online) continue;
 
-        age_seen = (uint32_t)(now - gw_devs[i].last_seen_ms);
-        age_hb   = (uint32_t)(now - gw_devs[i].last_heartbeat_ms);
+        age_seen = (uint32_t)(now - d->last_seen_ms);
+        age_hb   = (uint32_t)(now - d->last_heartbeat_ms);
 
         if (age_seen > GW_TIMEOUT_MS)
         {
-            gw_devs[i].online = 0;
-            gw_devs[i].last_heartbeat_ms = now;  /* prevent immediate re-online */
+            d->online = 0;
+            d->comm_ok = 0;
+            d->state   = GW_STATE_OFFLINE;
+            d->last_heartbeat_ms = now;  /* prevent immediate re-online */
             {
                 char out[32];
                 int pos;
                 out[0] = '+'; out[1] = 'O'; out[2] = 'F'; out[3] = 'F'; out[4] = 'L';
                 out[5] = 'I'; out[6] = 'N'; out[7] = 'E'; out[8] = ',';
                 pos = 9;
-                pos += fmt_str(&out[pos], gw_devs[i].uid);
+                pos += fmt_str(&out[pos], d->uid);
                 out[pos] = '\0';
                 test_run_info((unsigned char *)out);
             }
+            continue;
         }
-        else if (!gw_devs[i].online)
+
+        /* R4-1: the second level of the online semantics.
+         *
+         * The device has been heard within the last 15 s (it is still
+         * "online"), but has it been heard within the last second?  That is
+         * the question the operator actually asks: "is the link alive right
+         * now?", not "was the link alive a quarter of a minute ago?".
+         *
+         * The transition is reported as it happens, because a link that
+         * dies is the thing that has to be visible — the state that was
+         * reported 8 s ago and never updated is exactly the failure the
+         * whole stability plan is about. */
         {
-            ; /* was marked offline above — skip heartbeat this round */
-        }
-        else if (age_hb > GW_HEARTBEAT_MS)
-        {
-            gw_devs[i].last_heartbeat_ms = now;
-            {
-                char out[48];
-                int pos;
-                out[0] = '+'; out[1] = 'O'; out[2] = 'N'; out[3] = 'L';
-                out[4] = 'I'; out[5] = 'N'; out[6] = 'E'; out[7] = ',';
-                pos = 8;
-                pos += fmt_str(&out[pos], gw_devs[i].uid);
-                out[pos++] = ',';
-                if (gw_devs[i].type == 'T')
-                { out[pos++] = 'T'; out[pos++] = 'A'; out[pos++] = 'G'; }
-                else if (gw_devs[i].type == 'G')
-                { out[pos++] = 'G'; out[pos++] = 'A'; out[pos++] = 'T'; out[pos++] = 'E'; out[pos++] = 'W'; out[pos++] = 'A'; out[pos++] = 'Y'; }
-                else
-                { out[pos++] = 'A'; out[pos++] = 'N'; out[pos++] = 'C'; out[pos++] = 'H'; out[pos++] = 'O'; out[pos++] = 'R'; }
-                out[pos++] = ',';
-                if (gw_devs[i].rank < 10) { out[pos++] = '0' + gw_devs[i].rank; }
-                else { pos += fmt_dec(&out[pos], gw_devs[i].rank); }
-                out[pos] = '\0';
-                test_run_info((unsigned char *)out);
+            uint8_t st = (age_seen < (uint32_t)GW_PRESENCE_MS)
+                       ? (uint8_t)GW_STATE_LIVE : (uint8_t)GW_STATE_STALE;
+            d->comm_ok = (st == GW_STATE_LIVE) ? 1u : 0u;
+            if (st != d->state) {
+                d->state = st;
+                gw_emit_online(d, st);
             }
+        }
+
+        if (age_hb > GW_HEARTBEAT_MS)
+        {
+            d->last_heartbeat_ms = now;
+            gw_emit_online(d, d->state);
         }
     }
 }
@@ -2092,15 +2244,20 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * be 20 per anchor per second, so the gateway reports one line per
          * anchor per second and the HOST assembles the per-edge table.
          *
-         * The line is +TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>]:
+         * The line is
+         *   +TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>[,<stat>,<age_ms>]]:
          *   offset = the peer's clock − this anchor's clock (DTU)
          *   delay = the measured one-way propagation delay (DTU)
          *   n_rsp / n_req = the answer and request counters of that edge
          *     (R2-2) — the evidence that the link is really two-way
          *   ref = 0 not judged yet, 1 the clock model on that edge agrees
          *     with the measurement, 2 the model has DRIFTED (R2-1)
-         * The three extra fields are optional: an older anchor does not
-         * publish them, and the host reads them only when they are there. */
+         *   stat = the status byte (R4-8): bit 0 the delay is out of range
+         *     (or was never measured), bit 1 the edge is still in its cold
+         *     start
+         *   age_ms = how long ago the measurement was TAKEN (R4-2)
+         * The extra fields are optional: an older anchor does not publish
+         * them, and the host reads them only when they are there. */
         if (len >= (uint16_t)(DL_TS_TWTT_DELAY_IDX + 2)
             && len >= (uint16_t)(DL_TS_FLAGS_IDX + 1)
             && (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_TWTT_VALID)) {
@@ -2120,12 +2277,41 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                            ? (uint16_t)frame[DL_TS_TWTT_NREQ_IDX] : 0u;
             uint8_t  ref  = (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_TWTT_REF_BAD)
                            ? 2u : ((n_rsp >= 3u) ? 1u : 0u);
-            if (d && (HAL_GetTick() - d->twtt_ms) >= 1000u) {
-                char sout[72]; int sp = 0;
+            /* R4-2: the status byte and the age of the measurement.
+             *
+             * The status says whether the delay in the frame is USABLE (the
+             * last exchange measured a delay outside the publishable range,
+             * or no delay has been measured at all) and whether the edge is
+             * still in its cold start (fewer than three good measurements,
+             * so the model on that edge has not been judged yet).
+             *
+             * The age says how long ago the measurement was TAKEN.  Without
+             * it the host cannot tell a fresh measurement from one that is
+             * ten seconds old and still being published — the anchor rotates
+             * through its neighbours, so the published edge is not
+             * necessarily the fresh one. */
+            uint8_t  stat = (len >= (uint16_t)(DL_TS_TWTT_STAT_IDX + 1))
+                           ? frame[DL_TS_TWTT_STAT_IDX] : 0u;
+            uint16_t age_ms = (len >= (uint16_t)(DL_TS_TWTT_AGE_IDX + 2))
+                           ? (uint16_t)(frame[DL_TS_TWTT_AGE_IDX]
+                             | (uint16_t)((uint16_t)frame[DL_TS_TWTT_AGE_IDX + 1] << 8))
+                           : 0u;
+            /* R4-2: the report rate goes from 1 s to 200 ms.
+             *
+             * The anchor publishes ONE edge per beacon and rotates through
+             * its neighbours, one ping per round — so at 1 Hz the host saw a
+             * given edge only every few seconds, and the age of the
+             * measurement was therefore usually large by the time it
+             * arrived.  200 ms is five times more often; the cost is about
+             * 2.4 kB/s on a 921600-baud link (2.6%), which is affordable. */
+            if (d && (HAL_GetTick() - d->twtt_ms) >= 200u) {
+                char sout[96]; int sp = 0;
                 d->twtt_ms    = HAL_GetTick();
                 d->twtt_peer  = peer;
                 d->twtt_off   = off;
                 d->twtt_delay = dly;
+                d->twtt_stat  = stat;
+                d->twtt_age_ms = age_ms;
                 sout[sp++]='+'; sout[sp++]='T'; sout[sp++]='W';
                 sout[sp++]='T'; sout[sp++]=',';
                 sp += fmt_str(&sout[sp], uid);
@@ -2141,6 +2327,11 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                 sp += fmt_dec(&sout[sp], (int)n_req);
                 sout[sp++]=',';
                 sp += fmt_dec(&sout[sp], (int)ref);
+                /* R4-2: the status and the age (optional on the wire). */
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)stat);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)age_ms);
                 sout[sp]='\0';
                 test_run_info((unsigned char *)sout);
             }
@@ -2258,6 +2449,14 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                 }
             }
         }
+
+        /* R4-4: the reception counters of this beacon.
+         *
+         * The bitmap above is a BIT — "I have heard this member within the
+         * last 500 ms" — and a rate cannot be computed from a bit.  The
+         * counters that follow it are the same fact in COUNT form, and they
+         * are what the link matrix is built from now. */
+        gw_link_counters(gw_net_roster_index(src_addr), frame, len);
     }
 }
 

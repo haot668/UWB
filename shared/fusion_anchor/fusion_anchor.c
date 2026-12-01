@@ -1507,10 +1507,15 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
     /* The tail pad — the LAST two bytes of a frame read back over SPI are
      * corrupted by the DW3210 (see downlink_protocol.h), so the absorber
      * has to be exactly there.  That is why rx_ref_cycle stays at [61-62]
-     * and the pad sits at [73-74]: the frame is 75 bytes long, and every
-     * live field (the zone fields included) is in front of the absorber.
+     * and the pad sits at the very end of the frame: the frame is
+     * DL_TIMESYNC_LEN bytes long, and every live field (the reception
+     * counters and the TWTT status included) is in front of the absorber.
      * With the old 63-byte frame the cycle id itself was the corrupted
-     * pair and the Root's DS-TWR could never close. */
+     * pair and the Root's DS-TWR could never close.
+     *
+     * R4: when the frame grew (the counters at [73-80] and the TWTT
+     * status at [81]), the pad MOVED with it — the rule is
+     * DL_TS_TAIL_PAD_IDX + 2 == DL_TIMESYNC_LEN, not a fixed index. */
     pkt[DL_TS_TAIL_PAD_IDX]     = 0xCC;
     pkt[DL_TS_TAIL_PAD_IDX + 1] = 0xDD;
 
@@ -1558,6 +1563,42 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
         }
         pkt[DL_TS_PRESENT_IDX]     = (uint8_t)(mask & 0xFF);
         pkt[DL_TS_PRESENT_IDX + 1] = (uint8_t)(mask >> 8);
+
+        /* R4-4: the RECEPTION COUNTERS, indexed by roster index exactly
+         * like the bitmap above.
+         *
+         * The bitmap says "heard at least once within the last 500 ms" —
+         * a bit, not a count.  A rate read off it is systematically wrong:
+         * a link heard once every 2 s reads "present" for the whole dwell
+         * and therefore looks like a 100 % link, while a link heard every
+         * 100 ms looks exactly the same.  The gateway needs a rate to
+         * tell a healthy link from a marginal one, and the only honest
+         * source is a count of receptions.
+         *
+         * The counter is the cumulative number of beacons received from
+         * that member, published MODULO 256.  The gateway keeps the
+         * previous value and takes the difference (modulo 256) over its
+         * own sampling period, so the resolution is 1 reception per
+         * window — at the 20 Hz beacon rate and a 1 s poll that is 20
+         * counts out of 256, comfortably unambiguous.
+         *
+         * Members outside the roster (or beyond the 8 counter slots) get
+         * 0, which is the same "nothing to report" as an unknown member. */
+        for (i = 0; i < (int)DL_TS_RXCNT_LEN; i++) {
+            pkt[DL_TS_RXCNT_IDX + i] = 0;
+        }
+        for (i = 0; i < s_roster_n && i < (int)DL_TS_RXCNT_LEN; i++) {
+            uint16_t r = s_roster[i];
+            int j;
+            for (j = 0; j < ANCHOR_MAX_NEIGHBORS; j++) {
+                if (g_anchor.neighbors[j].initialized
+                    && g_anchor.neighbors[j].neighbor_rank == r) {
+                    pkt[DL_TS_RXCNT_IDX + i] =
+                        (uint8_t)(g_anchor.neighbors[j].rx_beacons & 0xFFu);
+                    break;
+                }
+            }
+        }
     }
 
     /* P1-1: publish the most recent TWTT edge (the peer, the clock phase
@@ -2437,6 +2478,19 @@ static void anchor_rx_timesync(uint8_t *rx_buf, uint32_t frame_len)
     /* Update / allocate Kalman slot */
     int prev_slot = find_neighbor_slot_by_rank(src_rank);
     int slot = (prev_slot >= 0) ? prev_slot : find_or_alloc_neighbor_slot(src_rank);
+
+    /* R4-4: count the RECEPTION.
+     *
+     * This is not the clock model's update_count: a frame the model later
+     * rejects (a bad timestamp pair, a frozen factor) is still a frame we
+     * HEARD, and the link rate is about receptions.  The counter is what
+     * the beacon publishes (DL_TS_RXCNT_IDX) so that the gateway can
+     * compute a rate from counts instead of from the presence bitmap —
+     * the bitmap is a bit with a 500 ms dwell, not a count, and a rate
+     * read off it is systematically too high. */
+    if (slot >= 0 && slot < ANCHOR_MAX_NEIGHBORS) {
+        g_anchor.neighbors[slot].rx_beacons++;
+    }
     /* M3: the slot table is NOT rebuilt on every RX.  It comes from the
      * gateway and it does not change while the zone runs — rebuilding it
      * from the neighbours is exactly what made two anchors disagree about
@@ -3317,6 +3371,22 @@ static uint32_t s_find_blink_next_ms;   /* next toggle time during blink */
 #define TWTT_REF_OK                 1u
 #define TWTT_REF_BAD                2u
 
+/* R4-8: the COLD START of an edge.
+ *
+ * The residual r = p_model − p_twtt compares the TWTT with the clock model,
+ * but the model itself needs three good receptions before it means anything
+ * at all (its own convergence criterion).  Judging the residual during that
+ * window condemns an edge for the very reason it is still warming up.
+ *
+ * So for the first TWTT_COLD_OK good measurements:
+ *   · the acceptance tolerance for ω is 10x the normal one, and
+ *   · the residual is NOT counted as bad (it is still computed and
+ *     published, so the operator can watch it converge).
+ * After that the normal, tight tolerance applies and the residual starts
+ * to decide the edge's health. */
+#define TWTT_COLD_OK                  3u
+#define TWTT_COLD_TOL_MULT            10
+
 typedef struct {
     uint8_t  used;         /* the slot belongs to a peer */
     uint16_t peer_rank;
@@ -3325,6 +3395,15 @@ typedef struct {
     uint64_t req_tx_ts;    /* the stamp we advertised in the request */
     uint32_t req_sent_ms;
     uint32_t last_ms;      /* the last time this edge was touched */
+    /* R4-2: the moment of the last SUCCESSFUL MEASUREMENT.
+     *
+     * last_ms is bumped by every outgoing ping too, so it says "this edge
+     * was touched", not "this edge was measured".  The published age has to
+     * count from the measurement — otherwise a peer that stopped answering
+     * would keep publishing a growing age that resets on every ping, which
+     * is exactly the "frozen edge looked alive" lie the field exists to
+     * prevent. */
+    uint32_t meas_ms;     /* the last time a measurement was taken */
     uint8_t  have;         /* a usable result is available */
     int32_t  offset_dtu;   /* the peer's clock − mine (the PURE phase) */
     uint16_t delay_dtu;    /* the measured one-way delay */
@@ -3341,6 +3420,20 @@ typedef struct {
     uint32_t resid_bad;    /* the residuals that were out of bounds */
     uint8_t  ref_ok;       /* TWTT_REF_* — the model's health        */
     uint8_t  bidir_ok;     /* the link answered often enough         */
+    /* ── R4-8: the LOW-CONFIDENCE measurements ─────────────────────────────
+     * An exchange whose one-way delay comes out outside the publishable
+     * range is not an ERROR: the phase (ω) is still perfectly usable, only
+     * the delay is not.  The old code dropped the whole measurement, which
+     * threw away a good phase and — worse — never let the edge accumulate
+     * the three good answers the bidirectional criterion needs, so a link
+     * that works but is far away was reported as one-way.
+     *
+     * Such a measurement is counted separately (n_lowconf) and the edge
+     * keeps the last CONFIDENT delay; the flag below tells the gateway
+     * that the published delay is stale or missing. */
+    uint32_t n_lowconf;     /* the measurements with an unusable delay */
+    uint8_t  low_conf;      /* the last measurement was low-confidence */
+    uint8_t  delay_valid;   /* a usable one-way delay has been measured  */
 } TwttEdge;
 
 static TwttEdge s_twtt[ANCHOR_MAX_NEIGHBORS];
@@ -3444,6 +3537,7 @@ static int twtt_alloc(uint16_t peer)
     s_twtt[i].used      = 1;
     s_twtt[i].peer_rank = peer;
     s_twtt[i].last_ms   = now_ms;
+    s_twtt[i].meas_ms   = now_ms;
     s_twtt[i].ref_ok    = TWTT_REF_UNKNOWN;
     return i;
 }
@@ -3506,6 +3600,25 @@ static bool twtt_tx_delayed(const uint8_t *pkt, uint32_t len, uint64_t target)
       dwt_write32bitreg(SYS_STATUS_ID,
                         SYS_STATUS_TXFRS_BIT_MASK | SYS_STATUS_HPDWARN_BIT_MASK); }
     port_EnableEXT_IRQ();
+
+    /* R4-5: put the RECEIVER back.
+     *
+     * The function above forces the RX off, because a frame must not be
+     * received while it is being transmitted.  But it never turned it back
+     * on, so after a TWTT transmission the radio stayed DEAF until the
+     * main loop happened to re-enable it — and the main loop's next
+     * rxenable() comes only after the rest of the loop body, which can
+     * take milliseconds (the periodic diagnostic prints).
+     *
+     * That window matters: the peer's ANSWER to our ping arrives about
+     * 0.7 ms after the ping reaches it, i.e. ~2 ms after our own beacon.
+     * A deaf radio at that moment simply loses the answer — and the
+     * bidirectional verdict then depends on luck.
+     *
+     * The RX is therefore re-enabled HERE, right after the transmission is
+     * over: the deaf window is exactly the transmission itself, which is
+     * what the hardware requires and nothing more. */
+    dwt_rxenable(DWT_START_RX_IMMEDIATE);
     return true;
 }
 
@@ -3540,17 +3653,42 @@ static void twtt_ping_round(uint64_t beacon_target)
      * R2-4: the `used` test comes FIRST.  The old order looked the
      * neighbour slot up before it knew whether the edge existed, so an
      * empty slot asked for the peer rank 0 — the gateway — and got a
-     * neighbour slot that had nothing to do with it. */
+     * neighbour slot that had nothing to do with it.
+     *
+     * R4-3: a first pass over the edges that have NEVER been measured
+     * (n_ok == 0).  The round-robin alone is not fair enough: a new edge
+     * that joins the table in the middle of the rotation has to wait for
+     * its turn — up to seven rounds — before it gets its FIRST sample,
+     * and the bidirectional verdict needs three samples.  With the plain
+     * rotation the whole set of verdicts therefore arrives late and in a
+     * burst, and the very edges that were just added are measured last.
+     * The unmeasured edges are served first, so every edge reaches its
+     * first measurement within one round of joining. */
     for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
         int k  = (int)((s_twtt_rr + i) % ANCHOR_MAX_NEIGHBORS);
         int ns;
         if (!s_twtt[k].used) continue;
+        if (s_twtt[k].n_ok != 0u) continue;      /* R4-3: only the fresh ones */
         ns = find_neighbor_slot_by_rank(s_twtt[k].peer_rank);
         if (ns < 0) continue;
         if ((int32_t)(now_ms - g_anchor.last_heard_ms[ns])
                 > (int32_t)DL_PRESENCE_TIMEOUT_MS) continue;
         idx = k;
         break;
+    }
+    /* The plain round-robin, for the edges that already have a sample. */
+    if (idx < 0) {
+        for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+            int k  = (int)((s_twtt_rr + i) % ANCHOR_MAX_NEIGHBORS);
+            int ns;
+            if (!s_twtt[k].used) continue;
+            ns = find_neighbor_slot_by_rank(s_twtt[k].peer_rank);
+            if (ns < 0) continue;
+            if ((int32_t)(now_ms - g_anchor.last_heard_ms[ns])
+                    > (int32_t)DL_PRESENCE_TIMEOUT_MS) continue;
+            idx = k;
+            break;
+        }
     }
     if (idx < 0) {
         /* No edge yet: seed the first one from the neighbour table. */
@@ -3701,9 +3839,10 @@ static void twtt_handle_req(const uint8_t *rx, uint32_t len, uint64_t rx_local)
 static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
 {
     uint64_t t1, t2, t3, t4;
-    int64_t  nsum, msum, omega_raw, p_raw, p, omega, est, k;
+    int64_t  nsum, msum, omega_raw, p_raw, p, omega, est, k, tol;
     uint16_t dst, src, seq;
     int idx, ns;
+    uint8_t  low_conf;
 
     if (len < FUNC_ZONE_SYNC_RSP_LEN) return;
     dst = (uint16_t)rx[5] | ((uint16_t)rx[6] << 8);
@@ -3737,13 +3876,23 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
     p_raw     = msum / 2;
 
     /* The delay is a length: the representative inside the deployment
-     * range is the right one. */
+     * range is the right one.
+     *
+     * R4-8: a delay OUTSIDE that range is not a reason to throw the whole
+     * exchange away.  The exchange produced two numbers — the phase ω and
+     * the delay p — and only the delay is unusable: the phase is a pure
+     * clock difference and is still good.  The old code dropped the
+     * measurement, which (a) threw away a good phase and (b) — worse —
+     * never let the edge accumulate the answers the bidirectional verdict
+     * needs, so a link that works but is far away was reported as one-way.
+     *
+     * So the measurement is kept as LOW-CONFIDENCE: the phase is accepted
+     * (resolved by continuity with the PREVIOUS phase of this edge, since
+     * the model estimate needs a usable delay), the delay keeps its old
+     * value and the status byte says "the last delay was out of range". */
     p = p_raw % TWTT_MOD;
     if (p < 0) p += TWTT_MOD;
-    if (p > (int64_t)TWTT_MAX_DELAY_DTU) {
-        s_twtt[idx].n_err++;
-        return;
-    }
+    low_conf = (p > (int64_t)TWTT_MAX_DELAY_DTU);
 
     /* The offset is resolved by continuity with the clock model: the
      * model's offset absorbs the propagation delay, so Ω_est = p − model. */
@@ -3752,7 +3901,20 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
         s_twtt[idx].n_err++;
         return;
     }
-    est = p - (int64_t)g_anchor.neighbors[ns].offset_dtu;
+    if (low_conf) {
+        /* No usable delay ⇒ no usable model estimate either.  The phase of
+         * this edge changes by picoseconds between two measurements, so the
+         * PREVIOUS measured phase is the continuity anchor.  Without one
+         * there is nothing to anchor to and the measurement is dropped. */
+        if (!s_twtt[idx].have) {
+            s_twtt[idx].n_err++;
+            s_twtt[idx].n_lowconf++;
+            return;
+        }
+        est = (int64_t)s_twtt[idx].offset_dtu;
+    } else {
+        est = p - (int64_t)g_anchor.neighbors[ns].offset_dtu;
+    }
 
     /* The representative of Ω modulo 2^39 that is closest to the estimate. */
     omega = omega_raw;
@@ -3760,8 +3922,18 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
     omega += k * TWTT_MOD;
     while (omega - est >  (TWTT_MOD / 2)) omega -= TWTT_MOD;
     while (est - omega >  (TWTT_MOD / 2)) omega += TWTT_MOD;
-    if (omega - est >  (int64_t)TWTT_OFFSET_TOL_DTU
-        || est - omega >  (int64_t)TWTT_OFFSET_TOL_DTU
+
+    /* R4-8: during the COLD START the model is still converging, so the
+     * tolerance is ten times the normal one — otherwise the very first
+     * measurements of an edge are rejected for the very reason the edge
+     * needs them.  After three good measurements the tight tolerance
+     * applies again. */
+    tol = (s_twtt[idx].n_ok < TWTT_COLD_OK)
+              ? ((int64_t)TWTT_OFFSET_TOL_DTU * TWTT_COLD_TOL_MULT)
+              : (int64_t)TWTT_OFFSET_TOL_DTU;
+
+    if (omega - est >  tol
+        || est - omega >  tol
         || omega >  2147483647LL || omega < -2147483648LL) {
         /* The model and the measurement disagree too much — the model is
          * not good enough yet (or the frame is not what it claims to
@@ -3771,13 +3943,19 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
          * it counts as a bad residual.  Without that, a model that drifts
          * apart would go unnoticed: it would simply stop producing
          * measurements at all, and the edge would stay "not judged yet"
-         * forever. */
+         * forever.
+         *
+         * R4-8: during the cold start this judgment is NOT made — the
+         * model is not converged, so its disagreement says nothing about
+         * the edge's health. */
         s_twtt[idx].n_resid++;
-        s_twtt[idx].resid_bad++;
-        s_twtt[idx].resid_dtu = (est > omega) ? (int32_t)TWTT_OFFSET_TOL_DTU
-                                              : -(int32_t)TWTT_OFFSET_TOL_DTU;
-        if (s_twtt[idx].resid_bad >= 3u && s_twtt[idx].n_ok >= 3u) {
-            s_twtt[idx].ref_ok = TWTT_REF_BAD;
+        if (s_twtt[idx].n_ok >= TWTT_COLD_OK) {
+            s_twtt[idx].resid_bad++;
+            s_twtt[idx].resid_dtu = (est > omega) ? (int32_t)TWTT_OFFSET_TOL_DTU
+                                                  : -(int32_t)TWTT_OFFSET_TOL_DTU;
+            if (s_twtt[idx].resid_bad >= 3u && s_twtt[idx].n_ok >= 3u) {
+                s_twtt[idx].ref_ok = TWTT_REF_BAD;
+            }
         }
         s_twtt[idx].n_err++;
         return;
@@ -3785,9 +3963,19 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
 
     s_twtt[idx].have       = 1;
     s_twtt[idx].offset_dtu = (int32_t)omega;
-    s_twtt[idx].delay_dtu  = (uint16_t)p;
+    /* R4-8: a low-confidence measurement keeps the PREVIOUS delay — it does
+     * not overwrite it with an unusable one. */
+    if (!low_conf) {
+        s_twtt[idx].delay_dtu = (uint16_t)p;
+        s_twtt[idx].delay_valid = 1u;
+    }
+    s_twtt[idx].low_conf   = low_conf ? 1u : 0u;
+    if (low_conf) s_twtt[idx].n_lowconf++;
     s_twtt[idx].n_ok++;
     s_twtt[idx].last_ms    = HAL_GetTick();
+    /* R4-2: the age of the published measurement counts from HERE, not from
+     * the last ping. */
+    s_twtt[idx].meas_ms    = s_twtt[idx].last_ms;
     /* R2-2: the answer counter. */
     s_twtt[idx].n_rsp++;
     s_twtt[idx].bidir_ok   = twtt_bidir_ok(&s_twtt[idx]);
@@ -3820,16 +4008,22 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
      * The verdict needs three samples before it is allowed to condemn an
      * edge, and it never condemns one that has not been measured at all
      * (n_ok < 3). */
-    {
+    if (!low_conf) {
         int64_t p_model = (int64_t)g_anchor.neighbors[ns].offset_dtu + omega;
         int64_t r       = p_model - p;
         if (r >  2147483647LL) r =  2147483647LL;
         if (r < -2147483648LL) r = -2147483648LL;
         s_twtt[idx].resid_dtu = (int32_t)r;
         s_twtt[idx].n_resid++;
+        /* R4-8: during the cold start the residual is computed and
+         * published (so the operator can watch it converge) but it is NOT
+         * counted as bad — the model is not converged yet, so its
+         * disagreement is not evidence of anything. */
         if (r >  (int64_t)TWTT_RESID_TOL_DTU
          || r < -(int64_t)TWTT_RESID_TOL_DTU) {
-            s_twtt[idx].resid_bad++;
+            if (s_twtt[idx].n_ok >= TWTT_COLD_OK) {
+                s_twtt[idx].resid_bad++;
+            }
         }
         if (s_twtt[idx].resid_bad >= 3u && s_twtt[idx].n_ok >= 3u) {
             s_twtt[idx].ref_ok = TWTT_REF_BAD;
@@ -3850,13 +4044,17 @@ static void twtt_publish_into(uint8_t *pkt)
     uint32_t off;
     uint16_t dly;
     uint32_t n_rsp, n_req;
+    uint8_t  stat;
 
     if (s_twtt_pub < 0 || s_twtt_pub >= ANCHOR_MAX_NEIGHBORS) return;
     e = &s_twtt[s_twtt_pub];
     if (!e->used || !e->have) return;
 
     off = (uint32_t)e->offset_dtu;
-    dly = e->delay_dtu;
+    /* R4-8: a delay that was never measured (or is out of range) is
+     * published as the saturated value, and the status byte says so — the
+     * host must not read 0xFFFF as 65535 DTU of path. */
+    dly = e->delay_valid ? e->delay_dtu : 0xFFFFu;
 
     pkt[DL_TS_TWTT_PEER_IDX]     = (uint8_t)(e->peer_rank & 0xFF);
     pkt[DL_TS_TWTT_PEER_IDX + 1] = (uint8_t)((e->peer_rank >> 8) & 0xFF);
@@ -3875,6 +4073,42 @@ static void twtt_publish_into(uint8_t *pkt)
     n_req = (e->n_req > 255u) ? 255u : e->n_req;
     pkt[DL_TS_TWTT_NRSP_IDX] = (uint8_t)n_rsp;
     pkt[DL_TS_TWTT_NREQ_IDX] = (uint8_t)n_req;
+
+    /* R4-8: the status byte.  Two things the flags cannot express:
+     *   · the last exchange measured a delay OUTSIDE the publishable
+     *     range — the phase is still good, the delay is not;
+     *   · the edge is still in its COLD START — fewer than three good
+     *     measurements, so the model on this edge has not been judged and
+     *     the residual must not be read as a verdict.
+     * Both are facts about the measurement, not about the model, which is
+     * why they get their own byte instead of another flag. */
+    stat = 0u;
+    if (e->low_conf || !e->delay_valid) {
+        stat |= (uint8_t)DL_TS_TWTT_STAT_DELAY_RANGE;
+    }
+    if (e->n_ok < TWTT_COLD_OK) {
+        stat |= (uint8_t)DL_TS_TWTT_STAT_COLDSTART;
+    }
+    pkt[DL_TS_TWTT_STAT_IDX] = stat;
+
+    /* R4-2: the age of the measurement.
+     *
+     * The published edge is the one measured MOST RECENTLY, and the anchor
+     * rotates through its neighbours — so the published measurement is not
+     * necessarily fresh, and a peer that stopped answering keeps its last
+     * measurement published for ever.  The receiver has to be able to see
+     * that, so the age goes into the frame.
+     *
+     * It is measured from the moment the measurement was taken (e->meas_ms),
+     * not from the moment it was published — otherwise the field would say
+     * "0 ms" for a measurement that is ten seconds old, which is exactly the
+     * lie this field exists to prevent. */
+    {
+        uint32_t age_ms = HAL_GetTick() - e->meas_ms;
+        if (age_ms > 65535u) age_ms = 65535u;
+        pkt[DL_TS_TWTT_AGE_IDX]     = (uint8_t)(age_ms & 0xFF);
+        pkt[DL_TS_TWTT_AGE_IDX + 1] = (uint8_t)((age_ms >> 8) & 0xFF);
+    }
 
     pkt[DL_TS_FLAGS_IDX] |= DL_TS_FLAG_TWTT_VALID;
     /* R2-1: the flag that tells the host the clock model on this edge has
@@ -3937,11 +4171,12 @@ static void twtt_diag_tick(void)
             best_score = s_twtt_cand[i].score;
         }
         { char dbg[160];
-          sprintf(dbg, "TWTT E R%u req=%lu rsp=%lu ok=%lu err=%lu "
+          sprintf(dbg, "TWTT E R%u req=%lu rsp=%lu ok=%lu err=%lu lc=%lu "
                        "resid=%ld bad=%lu ref=%u bidir=%u\r\n",
                   (unsigned)e->peer_rank,
                   (unsigned long)e->n_req, (unsigned long)e->n_rsp,
                   (unsigned long)e->n_ok, (unsigned long)e->n_err,
+                  (unsigned long)e->n_lowconf,
                   (long)e->resid_dtu, (unsigned long)e->resid_bad,
                   (unsigned)e->ref_ok, (unsigned)e->bidir_ok);
           DBG_PRINT(dbg); }
