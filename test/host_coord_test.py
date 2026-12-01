@@ -114,6 +114,83 @@ check("H5 the adopted anchor is marked as an anchor",
 H.handle_coord_learn(["+COORDLEARN", "CCCC", "x", "y", "z"])
 check("H5 a malformed line is ignored", "CCCC" not in H.S.devices)
 
+# ── H4: the low-confidence marker is a TIMER, not a flag ─────────────────
+import time
+
+
+def _tag(**kw):
+    d = {"trail": [], "type": "TAG"}
+    d.update(kw)
+    return d
+
+
+def _pos(uid, x, y, z=0.0, q=800, zone=255, seq=1):
+    return ["+POS", uid, str(x), str(y), str(z), str(q),
+            "1", "10", str(seq), str(zone)]
+
+
+H.S.devices = {"T100": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.S.last_update = {}
+H.S.timed_out = set()
+
+# a zone switch: the marker goes up
+H.handle_pos(_pos("T100", 5.0, 5.0, zone=1))
+d = H.S.devices["T100"]
+check("H4 a zone switch marks the frame low-confidence", d.get("low_conf") == 1,
+      f"got {d.get('low_conf')}")
+
+# the NEXT frame is an ordinary one — the marker must stay up (it used to
+# be cleared by the very next frame, i.e. it blinked for 50 ms)
+H.handle_pos(_pos("T100", 5.1, 5.1, zone=1, seq=2))
+d = H.S.devices["T100"]
+check("H4 the marker survives the frames after the switch",
+      d.get("low_conf") == 1, f"got {d.get('low_conf')}")
+
+# the hold expires
+d["low_conf_until"] = time.time() - 0.01
+H.handle_pos(_pos("T100", 5.2, 5.2, zone=1, seq=3))
+d = H.S.devices["T100"]
+check("H4 the marker expires after the hold", d.get("low_conf") == 0,
+      f"got {d.get('low_conf')}")
+
+# a no-fix frame does not clear the marker either
+H.S.devices = {"T100": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T100", 5.0, 5.0, zone=1))
+H.handle_pos(_pos("T100", 0.0, 0.0, q=65535, zone=1, seq=2))
+d = H.S.devices["T100"]
+check("H4 a no-fix frame does not clear the marker", d.get("low_conf") == 1,
+      f"got {d.get('low_conf')}")
+
+# the zone-switch step is capped: after a long gap the position may not
+# jump all the way to the new zone's coordinates
+H.S.devices = {"T100": _tag(x=0.0, y=0.0, zone=0,
+                            last_acc_t=time.time() - 5.0)}
+H.handle_pos(_pos("T100", 10.0, 0.0, zone=1))
+d = H.S.devices["T100"]
+check("H4 the zone-switch step is capped",
+      0.0 < d["x"] <= 3.5 + 1e-6, f"got x={d['x']}")
+
+# ── H6: the layout is recognised from EVERY anchor with a coordinate ─────
+H.S.devices = {
+    "A001": {"type": "ANCHOR", "is_anchor": True, "rank": 1, "coord_ok": True,
+             "ax": 0.0, "ay": 0.0, "az": 0.0},
+    "A002": {"type": "ANCHOR", "is_anchor": True, "rank": 2, "coord_ok": True,
+             "ax": 10.0, "ay": 0.0, "az": 0.0},
+    "A003": {"type": "ANCHOR", "is_anchor": True, "rank": 3, "coord_ok": True,
+             "ax": 20.0, "ay": 0.0, "az": 0.0},
+    # the fourth anchor is OFF the line and has no measured TWTT edge
+    "A004": {"type": "ANCHOR", "is_anchor": True, "rank": 4, "coord_ok": True,
+             "ax": 10.0, "ay": 8.0, "az": 0.0},
+}
+xyz = H._anchor_xyz_map()
+check("H6 every anchor with a coordinate is in the map",
+      sorted(xyz.keys()) == [1, 2, 3, 4], f"got {sorted(xyz.keys())}")
+pts_all = [xyz[r] for r in sorted(xyz.keys())]
+check("H6 the layout is NOT 1-D once the off-line anchor counts",
+      H._layout_is_1d(pts_all) is False)
+check("H6 the layout WOULD be 1-D on the measured edges alone",
+      H._layout_is_1d([xyz[1], xyz[2], xyz[3]]) is True)
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")

@@ -678,7 +678,7 @@ def _anchor_xyz_map():
     """
     out = {}
     for _uid, d in S.devices.items():
-        if d.get("type") != "ANCHOR":
+        if not is_anchor_device(d):
             continue
         r = int(d.get("rank") or 0)
         if r <= 0:
@@ -1758,6 +1758,21 @@ def handle_pos(parts):
     # is where it really is within a third of a second.
     ZONE_SWITCH_TAU_S = 0.30
 
+    # The largest step the zone-switch smoothing may take in one frame.
+    # alpha = 1 − exp(−dt/τ) grows with the gap: after a second without a
+    # fix it is 0.96, i.e. the position jumps almost all the way to the new
+    # zone's coordinates — which is exactly the jump the smoothing is
+    # there to hide.  Capping it keeps the handover gradual whatever the
+    # gap was.
+    ZONE_SWITCH_ALPHA_MAX = 0.35
+
+    # How long the low-confidence marker is held after a zone switch.
+    # The marker used to be a FLAG: the switch set it, and the very next
+    # frame (50 ms later at 20 Hz) cleared it again — so it blinked for
+    # one frame and the operator saw nothing.  Held for 0.8 s it can be
+    # read.
+    LOW_CONF_HOLD_S = 0.8
+
     # THE QUALITY SCALE.
     #
     # The tag sends a SCORE on 0..1000 (bigger is better) and the special
@@ -1795,28 +1810,38 @@ def handle_pos(parts):
         if zone_switched:
             # P4-2: the zone changed under the tag's feet — smooth it
             # with a 300 ms time constant instead of calling it an
-            # outlier, and mark the frame low-confidence.
+            # outlier, and mark the handover low-confidence.
             alpha = 1.0 - math.exp(-dt / ZONE_SWITCH_TAU_S) if dt > 0 else 1.0
+            if alpha > ZONE_SWITCH_ALPHA_MAX:
+                alpha = ZONE_SWITCH_ALPHA_MAX
             d["x"] = prev_x * (1.0 - alpha) + x * alpha
             d["y"] = prev_y * (1.0 - alpha) + y * alpha
             d["last_acc_t"] = now
-            d["low_conf"] = 1
+            # The marker is a TIMER, not a flag: it survives the frames
+            # that follow the switch (see the single decision point
+            # below).
+            d["low_conf_until"] = now + LOW_CONF_HOLD_S
         elif dist > jump_max and q < Q_OUTLIER:
             # Outlier: position jumped too far for the time that passed
             d["dropped"] = d.get("dropped", 0) + 1
-            d["low_conf"] = 0
         else:
             # Accepted: exponential smoothing
             d["x"] = prev_x * (1.0 - SMOOTH_ALPHA) + x * SMOOTH_ALPHA
             d["y"] = prev_y * (1.0 - SMOOTH_ALPHA) + y * SMOOTH_ALPHA
             d["last_acc_t"] = now
-            d["low_conf"] = 0
     elif not no_fix:
         # First fix: no smoothing
         d["x"] = x
         d["y"] = y
         d["last_acc_t"] = now
-        d["low_conf"] = 0
+
+    # ONE place decides the low-confidence marker (P4-2 / R6-H4).
+    #
+    # It is a TIMER: a zone switch sets "low confidence until T", and the
+    # marker stays up for LOW_CONF_HOLD_S even when the frames that follow
+    # are ordinary ones.  A no-fix frame does not clear it either — it is
+    # a statement about the last handover, not about this frame.
+    d["low_conf"] = 1 if now < d.get("low_conf_until", 0.0) else 0
 
     d["rx"] = x; d["ry"] = y  # raw (unsmoothed) for diagnostics
     d["online"] = True; d["z"] = z; d["q"] = q
@@ -3186,13 +3211,13 @@ def show_twtt():
     # a one-dimensional layout (a corridor), where the spacing is the
     # whole geometry.  The layout is RECOGNISED, not assumed: a corridor
     # of eight anchors and a square of four look the same on the wire.
-    _pts = []
-    _seen_ranks = set()
-    for (_u, _p), _rec in rows:
-        for _r in (int((S.devices.get(_u) or {}).get("rank") or 0), int(_p)):
-            if _r and _r not in _seen_ranks and _r in xyz:
-                _seen_ranks.add(_r)
-                _pts.append(xyz[_r])
+    # R6-H6: the layout is recognised from EVERY anchor that has a
+    # coordinate, not only from the ones that happen to have a measured
+    # TWTT edge.  A brand-new anchor has no edge yet, and if it is the
+    # one off the corridor line, the layout would be judged "1-D" (2%
+    # tolerance) on the strength of the older anchors alone — the wrong
+    # tolerance for the zone.
+    _pts = [xyz[r] for r in sorted(xyz.keys())]
     layout_1d = _layout_is_1d(_pts)
     err_pct = COORD_ERR_PCT_1D if layout_1d else COORD_ERR_PCT
     err_limit = None       # the limit of the current edge
