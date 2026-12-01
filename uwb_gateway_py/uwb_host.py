@@ -190,7 +190,7 @@ class State:
         # host received the line).  The anchor carries ONE edge per beacon
         # and rotates through its neighbours, so the table fills up over
         # time instead of being complete every round.
-        self.twtt_edges: dict[tuple[str, int], tuple[int, int, float]] = {}
+        self.twtt_edges: dict[tuple[str, int], tuple] = {}
         self._net_recheck_id = None       # the 2 s re-check timer
         self._net_settle_at = 0.0         # when the anchors had their chance
         self._net_warned = False          # the "still missing" popup was shown
@@ -2339,7 +2339,9 @@ DTU_TO_NS = 0.015649
 
 
 def handle_twtt(parts):
-    """+TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu> — one measured edge (P1-1).
+    """+TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>]
+
+    One measured edge (P1-1), plus the R2 health fields.
 
     The anchor publishes the edge it measured most recently: the clock
     phase between itself and the peer (the peer's clock − its own) and the
@@ -2353,17 +2355,29 @@ def handle_twtt(parts):
     The gateway forwards one line per anchor per second and the anchor
     rotates through its neighbours, so the table fills up over a few
     seconds rather than being complete every round.
+
+    R2-2: <n_rsp>/<n_req> are the answer and request counters of that edge.
+    They are the only honest evidence that the link is really TWO-WAY: the
+    presence bitmap says "I heard it", which is one direction and survives
+    ten rounds after the anchor is gone.
+
+    R2-1: <ref> is the verdict on the clock MODEL of that edge —
+    0 = not judged yet, 1 = the model agrees with the measurement,
+    2 = the model has drifted (the edge must not be used as a reference).
     """
     try:
         uid = parts[1].strip()
         peer = int(parts[2].strip())
         off = int(parts[3].strip())
         dly = int(parts[4].strip())
+        n_rsp = int(parts[5].strip()) if len(parts) >= 6 else 0
+        n_req = int(parts[6].strip()) if len(parts) >= 7 else 0
+        ref = int(parts[7].strip()) if len(parts) >= 8 else 0
     except (ValueError, IndexError):
         return
     if not uid:
         return
-    S.twtt_edges[(uid, peer)] = (off, dly, time.time())
+    S.twtt_edges[(uid, peer)] = (off, dly, time.time(), n_rsp, n_req, ref)
 
 
 def link_rate(a, b):
@@ -2562,7 +2576,8 @@ def show_twtt():
     body.pack(fill=tk.BOTH, expand=True, padx=14, pady=12)
 
     cols = ("测量方", "对端", "时钟相位 Ω", "单程时延 p",
-            "实测距离", "期望距离", "测距残差", "数据年龄")
+            "实测距离", "期望距离", "测距残差", "请求/应答",
+            "时钟模型", "数据年龄")
     tbl = tk.Frame(body, bg=C["bg"])
     tbl.pack(anchor="nw")
     for j, c in enumerate(cols):
@@ -2574,7 +2589,11 @@ def show_twtt():
     xyz = _anchor_xyz_map()
     rows = sorted(S.twtt_edges.items(),
                   key=lambda kv: (kv[0][0], kv[0][1]))
-    for i, ((uid, peer), (off, dly, ts)) in enumerate(rows):
+    for i, ((uid, peer), rec) in enumerate(rows):
+        off, dly, ts = rec[0], rec[1], rec[2]
+        n_rsp = rec[3] if len(rec) >= 4 else 0
+        n_req = rec[4] if len(rec) >= 5 else 0
+        ref = rec[5] if len(rec) >= 6 else 0
         age = now - ts
         # The offset is the peer's clock − the measurer's: positive means
         # the peer's counter runs AHEAD of the measurer's.
@@ -2605,10 +2624,25 @@ def show_twtt():
             res_m = None
             geo = (f"{dly_m:.3f} m", "无坐标", "—")
 
-        vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns") + geo + (f"{age:.0f} s",)
+        # R2-2: the request/answer counters — the evidence that the link is
+        # really two-way.  R2-1: the verdict on the clock model of the edge.
+        if n_rsp or n_req:
+            bi = f"{n_req}/{n_rsp}"
+        else:
+            bi = "—"
+        ref_txt = {0: "未确认", 1: "正常", 2: "已漂移"}.get(ref, "未确认")
+
+        vals = (uid, f"R{peer}", f"{off_ns:+.1f} ns") + geo + (bi, ref_txt,
+                                                              f"{age:.0f} s")
         for j, v in enumerate(vals):
             fg = C["text"]
-            if j == 7 and age > 5.0:
+            if j == 9 and age > 5.0:
+                fg = C["muted"]
+            elif j == 8 and ref == 2:
+                # The clock model on this edge has drifted: the edge can no
+                # longer carry the zone's time axis.
+                fg = C["red"]
+            elif j == 8 and ref == 0:
                 fg = C["muted"]
             elif j == 6 and res_m is not None:
                 # A residual of one metre on a zone-wide layout is a real
@@ -2633,6 +2667,14 @@ def show_twtt():
                   "残差里含收发天线延时这一段固定偏置，"
                   "所以一条健康的链路残差也不一定是 0；"
                   "看的是同一条边随时间的稳定性，以及各边之间是否一致。",
+             bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+             anchor="w").pack(fill="x", pady=(2, 0))
+    tk.Label(body,
+             text="请求/应答 = 这条边上发过的 ping 与收到的应答（基站侧累计）。"
+                  "应答 ≥ 3 且应答率 ≥ 80% 才算真正双向可达——"
+                  "在场位图只说明「我听到了它」，那是单向的。\n"
+                  "时钟模型 = 该边的时钟模型与实测是否一致："
+                  "「已漂移」表示这条边不能再当参考边用。",
              bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
              anchor="w").pack(fill="x", pady=(2, 0))
 

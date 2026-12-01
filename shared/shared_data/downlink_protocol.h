@@ -532,7 +532,19 @@ typedef char dl_zone_role_polarity_check[
  *   [25-26] delay      (uint16 LE, DTU) — the measured one-way delay
  * Only valid while DL_TS_FLAG_TWTT_VALID is set.  The anchor publishes the
  * edge it measured most recently; the host collects the results of all the
- * beacons into a per-edge table. */
+ * beacons into a per-edge table.
+ *
+ * R2: the two bytes [16-17] — which no field had claimed since the
+ * hierarchy died — carry the request/answer counters of that edge.  They
+ * are the only honest evidence that the link is really TWO-WAY: the
+ * presence bitmap only says "I heard it" (one direction, and it survives
+ * ten rounds after the anchor is gone).
+ *   [16]    n_rsp      (uint8, saturating) — the answers we got back
+ *   [17]    n_req      (uint8, saturating) — the pings we sent
+ * A verdict needs three answers, so a reader that sees n_rsp = 0 knows the
+ * counters are not filled in yet (an old firmware leaves them at 0). */
+#define DL_TS_TWTT_NRSP_IDX      16u
+#define DL_TS_TWTT_NREQ_IDX      17u
 #define DL_TS_TWTT_PEER_IDX      19u
 #define DL_TS_TWTT_OFFSET_IDX    21u
 #define DL_TS_TWTT_DELAY_IDX     25u
@@ -578,6 +590,17 @@ typedef char dl_zone_role_polarity_check[
                                            * that edge.  When this bit is clear
                                            * the block is meaningless and the
                                            * receiver must ignore it.            */
+#define DL_TS_FLAG_TWTT_REF_BAD   0x80u  /* R2-1: the clock MODEL on the published
+                                           * edge has DRIFTED: the residual between
+                                           * the model's implied one-way delay and
+                                           * the delay the TWTT measured stayed out
+                                           * of bounds three times in a row, so the
+                                           * edge must not be used as the zone's
+                                           * clock reference any more.
+                                           * Only the BAD verdict is published —
+                                           * "not judged yet" and "judged good"
+                                           * look the same on the wire, and the
+                                           * counters ([16-17]) tell them apart. */
 #define DL_TS_FLAG_ROLE_V2        0x20u  /* M7/P0-1: the role byte at [27] uses
                                            * the DL_ZONE_ROLE_* encoding (0 =
                                            * member, 1 = reference).  Firmware

@@ -2092,9 +2092,15 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * be 20 per anchor per second, so the gateway reports one line per
          * anchor per second and the HOST assembles the per-edge table.
          *
-         * The line is +TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>:
+         * The line is +TWTT,<uid>,<peer>,<offset_dtu>,<delay_dtu>[,<n_rsp>,<n_req>,<ref>]:
          *   offset = the peer's clock − this anchor's clock (DTU)
-         *   delay = the measured one-way propagation delay (DTU) */
+         *   delay = the measured one-way propagation delay (DTU)
+         *   n_rsp / n_req = the answer and request counters of that edge
+         *     (R2-2) — the evidence that the link is really two-way
+         *   ref = 0 not judged yet, 1 the clock model on that edge agrees
+         *     with the measurement, 2 the model has DRIFTED (R2-1)
+         * The three extra fields are optional: an older anchor does not
+         * publish them, and the host reads them only when they are there. */
         if (len >= (uint16_t)(DL_TS_TWTT_DELAY_IDX + 2)
             && len >= (uint16_t)(DL_TS_FLAGS_IDX + 1)
             && (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_TWTT_VALID)) {
@@ -2107,8 +2113,15 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                           | ((uint32_t)frame[DL_TS_TWTT_OFFSET_IDX + 3] << 24));
             uint16_t dly  = (uint16_t)frame[DL_TS_TWTT_DELAY_IDX]
                           | (uint16_t)((uint16_t)frame[DL_TS_TWTT_DELAY_IDX + 1] << 8);
+            /* R2: the counters and the model verdict of that edge. */
+            uint16_t n_rsp = (len >= (uint16_t)(DL_TS_TWTT_NRSP_IDX + 1))
+                           ? (uint16_t)frame[DL_TS_TWTT_NRSP_IDX] : 0u;
+            uint16_t n_req = (len >= (uint16_t)(DL_TS_TWTT_NREQ_IDX + 1))
+                           ? (uint16_t)frame[DL_TS_TWTT_NREQ_IDX] : 0u;
+            uint8_t  ref  = (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_TWTT_REF_BAD)
+                           ? 2u : ((n_rsp >= 3u) ? 1u : 0u);
             if (d && (HAL_GetTick() - d->twtt_ms) >= 1000u) {
-                char sout[48]; int sp = 0;
+                char sout[72]; int sp = 0;
                 d->twtt_ms    = HAL_GetTick();
                 d->twtt_peer  = peer;
                 d->twtt_off   = off;
@@ -2122,6 +2135,12 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                 sp += fmt_dec(&sout[sp], (int)off);
                 sout[sp++]=',';
                 sp += fmt_dec(&sout[sp], (int)dly);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)n_rsp);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)n_req);
+                sout[sp++]=',';
+                sp += fmt_dec(&sout[sp], (int)ref);
                 sout[sp]='\0';
                 test_run_info((unsigned char *)sout);
             }

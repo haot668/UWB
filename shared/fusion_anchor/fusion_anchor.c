@@ -51,6 +51,9 @@ static void twtt_publish_into(uint8_t *pkt);
 static void twtt_ping_round(uint64_t beacon_target);
 static void twtt_handle_req(const uint8_t *rx, uint32_t len, uint64_t rx_local);
 static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local);
+/* R2-4: the edge table's initial state.  It is also called from the
+ * network force reset, which sits in front of the definition. */
+static void twtt_init(void);
 
 #if ENABLE_GATEWAY
 #include "gateway_cmd.h"
@@ -1163,6 +1166,95 @@ static bool tdma_may_tx(uint64_t *target_out, uint16_t *cycle_out)
 }
 
 /*============================================================================
+ * OUR OWN TDMA SLOT — the window in which our own beacon goes out.
+ *
+ * The TWTT exchange puts TWO extra frames on the air: the ping (which we
+ * send ourselves, one millisecond behind our own beacon) and the answer
+ * (which a peer asks us for, and which we send 0.7 ms after the request
+ * arrived — at an arbitrary instant of our timeline).  Both of them have to
+ * stay clear of OUR OWN beacon: the beacon and the extra frame share one
+ * TX buffer and one delayed-TX register, so a frame programmed into the
+ * beacon's slot OVERWRITES the beacon and the anchor misses its slot for
+ * the whole round.
+ *
+ * This helper is the ONE place that knows where our own slot is, so the
+ * three users (the TDMA gate, the answer, the ping) cannot disagree:
+ *
+ *   tdma_may_tx()    — the slot instant this returns IS the beacon's
+ *   twtt_handle_req() — refuse to answer inside our own slot
+ *   twtt_ping_round() — the ping must FIT inside our own slot
+ *
+ * Everything is on OUR clock (the same axis the delayed TX is programmed
+ * on).
+ *==========================================================================*/
+typedef struct {
+    uint64_t start;   /* the instant our own beacon goes out          */
+    uint64_t len;     /* the length of our slot                       */
+    uint64_t period;  /* the distance between two of our own slots    */
+} TdmaSlot;
+
+static bool tdma_slot_get(TdmaSlot *sl)
+{
+    uint64_t period    = (uint64_t)DL_TIMESYNC_PERIOD_UUS * UUS_TO_DWT_TIME;
+    uint64_t slot_len  = (uint64_t)ANCHOR_SLOT_DTU_US * UUS_TO_DWT_TIME;
+    uint64_t now;
+
+    if (am_zone_ref()) {
+        /* The reference owns the grid: its slot is the grid instant. */
+        if (s_zone_grid_base == 0) return false;
+        now = now_sys_ext();
+        if (now < s_zone_grid_base) return false;
+        uint64_t k = (now - s_zone_grid_base) / period;
+        sl->start  = s_zone_grid_base + k * period;
+        sl->len    = slot_len;
+        sl->period = period;
+    } else {
+        /* A member: the slot offset comes from the zone's slot table, and
+         * the cycle is measured in OUR clock (the model's factor).  The
+         * formula is the one of tdma_grid_target(), so the slot this
+         * returns is the slot the beacon really goes out in. */
+        double f = 1.0;
+        const AnchorClockSync *s = ref_sync();
+        if (!g_tdma_ref.have_ref) return false;
+        if (g_anchor.my_slot_idx == 255) return false;
+        if (s && s->update_count >= 3) f = s->factor;
+        if (!(f > 0.5 && f < 2.0)) f = 1.0;
+        uint64_t period_local = (uint64_t)((double)period * f);
+        if (period_local == 0) period_local = period;
+        uint64_t slot_off = (uint64_t)((double)((uint64_t)g_anchor.my_slot_idx
+                                                 * ANCHOR_SLOT_DTU_US
+                                                 * UUS_TO_DWT_TIME) * f);
+        now = now_sys_ext();
+        if (now < g_tdma_ref.base_local_time) return false;
+        uint64_t k = (now - g_tdma_ref.base_local_time) / period_local;
+        sl->start  = g_tdma_ref.base_origin + k * period_local + slot_off;
+        sl->len    = (uint64_t)((double)slot_len * f);
+        sl->period = period_local;
+    }
+    /* If the slot we are in is already over, the next one is the one that
+     * matters (the beacon of this round has gone out). */
+    if (now >= sl->start + sl->len) sl->start += sl->period;
+    return true;
+}
+
+/* Does the instant `t` fall inside OUR OWN slot (the slot itself plus the
+ * `margin`)?  The margin is what has to stay free too: the frame that
+ * goes out at `t` is still on the air for a while. */
+static bool tdma_in_own_slot(uint64_t t, uint64_t margin)
+{
+    TdmaSlot sl;
+    int64_t d, p;
+
+    if (!tdma_slot_get(&sl)) return false;
+    if (sl.period == 0) return false;
+    d = (int64_t)(t - sl.start);
+    p = (int64_t)sl.period;
+    d = d % p;
+    if (d < 0) d += p;
+    return (d < (int64_t)(sl.len + margin));
+}
+
+/*============================================================================
  * TimeSync TX — one beacon per TDMA cycle, at our slot instant
  *
  * scheduled_tx : the exact instant (our DW3000 clock) to transmit at.
@@ -2015,6 +2107,9 @@ static void anchor_handle_network_start(const uint8_t *rx_buf, uint32_t frame_le
         for (ni = 0; ni < ANCHOR_MAX_SLOTS; ni++) {
             g_anchor.slot_owners[ni] = 0;
         }
+        /* R2: the TWTT edges belonged to the network that just went away —
+         * their counters and verdicts must not survive it. */
+        twtt_init();
     }
 
     /* P1-1: participant roster.  Every anchor receives the SAME ordered list,
@@ -3125,6 +3220,19 @@ static uint32_t s_find_blink_next_ms;   /* next toggle time during blink */
  *      Ω_AB = [(t2 + t3) − (t1 + t4)] / 2   the peer's clock − mine
  *      p_AB = [(t2 + t4) − (t1 + t3)] / 2   the one-way propagation delay
  *
+ * ⚠️ P0-3 (corrected): the TWTT is READ-ONLY with respect to the clock
+ * model.  Its phase (≈0.7 ns in a single shot) is NOT better than the
+ * 16-point-filtered model (≈0.25 ns), and the two have opposite signs
+ * (the TWTT gives peer − me, the model gives me − peer), so writing it
+ * back would not improve the model — it would only blur it.  What the
+ * TWTT is good for:
+ *   • CROSS-CHECKING the model (R2-1: the residual between the model's
+ *     implied delay and the measured one),
+ *   • proving that a link is really BIDIRECTIONAL (R2-2: the request and
+ *     answer counters — the presence bitmap only proves one direction),
+ *   • the one-way delay, i.e. the ranging residual (P1-3).
+ * Nothing in this file writes a TWTT result into the clock model.
+ *
  * ⚠️ The stability plan wrote the offset as
  *      Δ_AB = [(t4 − t1) − (t3 − t2)] / 2
  * which is p_AB — the PROPAGATION DELAY: in that expression the two clock
@@ -3171,6 +3279,43 @@ static uint32_t s_find_blink_next_ms;   /* next toggle time during blink */
 /* The 40-bit device counter wraps every 2^40 DTU (17.2 s); the halving
  * in the formulas makes both results known only modulo 2^39. */
 #define TWTT_MOD              (1LL << 39)
+/* The peer rank of an UNUSED edge slot.  Rank 0 is the gateway, so it can
+ * never be a TWTT peer — but an empty slot must not look like a peer at
+ * all: the round-robin used to look the neighbour slot up BEFORE it
+ * checked `used`, so an empty slot asked for rank 0 and got whatever the
+ * gateway's slot happened to be. */
+#define TWTT_PEER_NONE         0xFFFFu
+/* R2-1: the tolerance of the model-vs-measurement residual.
+ *
+ * The clock model of an edge measures (propagation delay − clock phase);
+ * the TWTT measures the two separately.  The delay the model IMPLIES is
+ *
+ *      p_model = offset_dtu + ω          (ω = the peer's clock − mine)
+ *
+ * so the residual r = p_model − p_twtt is zero as long as the two agree.
+ * A persistent non-zero residual means the model on that edge has DRIFTED
+ * and the edge must not be used as the zone's clock reference any more.
+ *
+ * The tolerance is 4260 DTU = 66.6 ns = 20 m of path (1 DTU = 15.649 ps,
+ * 1 cm = 2132 DTU).  It is deliberately LOOSE: the residual has to catch a
+ * model that is grossly broken (a wrong edge, a stale reference, a clock
+ * that jumped), not the ordinary jitter of the filter — a tight threshold
+ * would flag the edge over and over and kill a healthy reference. */
+#define TWTT_RESID_TOL_DTU       4260
+/* R2-2: the criterion of a TRULY BIDIRECTIONAL link.  The presence bitmap
+ * says "I heard it in the last 500 ms" — that is one direction only and it
+ * survives 10 rounds.  The TWTT counters say the opposite: this link really
+ * completed a request/answer exchange, often enough. */
+#define TWTT_BIDI_MIN_RSP           3u
+#define TWTT_BIDI_MIN_PCT          80u
+/* R2-5: how long a TWTT frame is on the air (the answer is 29 bytes, the
+ * request 20) plus a little margin — the length of the window that must
+ * stay free of our own beacon. */
+#define TWTT_TX_DUR_US            600u
+/* R2-1: the health of the clock model on an edge. */
+#define TWTT_REF_UNKNOWN            0u
+#define TWTT_REF_OK                 1u
+#define TWTT_REF_BAD                2u
 
 typedef struct {
     uint8_t  used;         /* the slot belongs to a peer */
@@ -3181,16 +3326,63 @@ typedef struct {
     uint32_t req_sent_ms;
     uint32_t last_ms;      /* the last time this edge was touched */
     uint8_t  have;         /* a usable result is available */
-    int32_t  offset_dtu;   /* the peer's clock − mine */
+    int32_t  offset_dtu;   /* the peer's clock − mine (the PURE phase) */
     uint16_t delay_dtu;    /* the measured one-way delay */
     uint32_t n_ok;
     uint32_t n_err;
+    /* ── R2: the health of this edge ─────────────────────────────────────
+     * These are what turn the TWTT from a curiosity into a verdict: they
+     * say whether the clock MODEL on this edge still agrees with the
+     * measurement, and whether the link is really two-way. */
+    uint32_t n_req;        /* the pings we sent on this edge        */
+    uint32_t n_rsp;        /* the answers we got back on this edge   */
+    int32_t  resid_dtu;    /* the last model-vs-measurement residual */
+    uint32_t n_resid;      /* the residuals computed so far          */
+    uint32_t resid_bad;    /* the residuals that were out of bounds */
+    uint8_t  ref_ok;       /* TWTT_REF_* — the model's health        */
+    uint8_t  bidir_ok;     /* the link answered often enough         */
 } TwttEdge;
 
 static TwttEdge s_twtt[ANCHOR_MAX_NEIGHBORS];
 static uint16_t s_twtt_seq = 0;    /* the request's number */
 static uint8_t  s_twtt_rr  = 0;    /* the round-robin cursor */
 static int8_t   s_twtt_pub = -1;   /* the edge published in the beacon */
+
+/*============================================================================
+ * R2-3: the reference-edge CANDIDATE table — SHADOW MODE.
+ *
+ * The plan's R2-3 asks for a table of the anchors that could serve as the
+ * clock reference of this zone, and for a switch when the current one goes
+ * bad.  A unilateral switch would put this anchor on a DIFFERENT time axis
+ * than the rest of the zone, so the switch is NOT taken here: the table is
+ * built, scored and PRINTED, and the operator compares "建议" against
+ * "实际" for a day before anything is allowed to move.  (The phase a switch
+ * would need is printed too — see phase_corr_dtu below.)
+ *
+ * The score is deliberately coarse: a drifted model scores ZERO, so a
+ * broken edge can never be suggested, and a healthy one beats an unknown
+ * one by a wide margin.
+ *==========================================================================*/
+typedef struct {
+    uint16_t peer_rank;
+    uint8_t  have;         /* the edge exists and has a measurement    */
+    uint8_t  ref_ok;       /* the clock model on this edge is healthy  */
+    uint8_t  bidir_ok;     /* the link really answers                  */
+    uint8_t  is_current;   /* this is the edge the clock comes from    */
+    uint32_t score;
+    int32_t  phase_corr_dtu; /* the phase a switch to this edge needs  */
+} TwttCand;
+
+static TwttCand s_twtt_cand[ANCHOR_MAX_NEIGHBORS];
+
+/* The phase a switch would have to apply: the difference between the
+ * candidate edge's clock phase and the current reference edge's, both
+ * measured by the TWTT.  It is a PURE PHASE — the propagation delay is
+ * already separated out — and it is kept in its OWN field on purpose: the
+ * clock model's offset_dtu means "the delay and the phase mixed", and
+ * writing a pure phase into it would destroy that meaning. */
+static int32_t s_twtt_phase_corr = 0;
+static uint8_t s_twtt_phase_corr_valid = 0;
 
 /* The instant the current listen window ends.  The TWTT answer has to go
  * out BEFORE it: the next beacon's TX would overwrite a frame that is
@@ -3204,6 +3396,26 @@ static int twtt_find(uint16_t peer)
         if (s_twtt[i].used && s_twtt[i].peer_rank == peer) return i;
     }
     return -1;
+}
+
+/* R2-4: put the edge table in its initial state.  The unused slots carry
+ * the INVALID peer rank (0xFFFF), never 0: rank 0 is the gateway and an
+ * empty slot that looks like a peer is exactly what the round-robin used
+ * to pick up. */
+static void twtt_init(void)
+{
+    int i;
+    memset(s_twtt, 0, sizeof(s_twtt));
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        s_twtt[i].peer_rank = TWTT_PEER_NONE;
+        s_twtt[i].ref_ok    = TWTT_REF_UNKNOWN;
+    }
+    memset(s_twtt_cand, 0, sizeof(s_twtt_cand));
+    s_twtt_seq  = 0;
+    s_twtt_rr   = 0;
+    s_twtt_pub  = -1;
+    s_twtt_phase_corr = 0;
+    s_twtt_phase_corr_valid = 0;
 }
 
 /* Find the edge of a peer, or make room for one.  When every slot is
@@ -3232,7 +3444,28 @@ static int twtt_alloc(uint16_t peer)
     s_twtt[i].used      = 1;
     s_twtt[i].peer_rank = peer;
     s_twtt[i].last_ms   = now_ms;
+    s_twtt[i].ref_ok    = TWTT_REF_UNKNOWN;
     return i;
+}
+
+/* R2-2: is this link TRULY bidirectional?
+ *
+ * The presence bitmap answers a different question: "did I hear it in the
+ * last 500 ms" — one direction, and it survives ten rounds after the
+ * anchor is gone.  The TWTT counters answer the question the stability
+ * plan actually asks: did this edge COMPLETE a request/answer exchange,
+ * and how often?
+ *
+ * The criterion: at least TWTT_BIDI_MIN_RSP answers AND at least
+ * TWTT_BIDI_MIN_PCT of the requests answered.  The counters are
+ * cumulative, so a link that used to be good and then dies falls out of
+ * the ratio on its own — slowly, but on its own. */
+static bool twtt_bidir_ok(const TwttEdge *e)
+{
+    if (e->n_rsp < TWTT_BIDI_MIN_RSP) return false;
+    if (e->n_req == 0) return false;
+    return ((uint64_t)e->n_rsp * 100u)
+         >= ((uint64_t)e->n_req * (uint64_t)TWTT_BIDI_MIN_PCT);
 }
 
 /* The TX stamp a frame carries: the instant the preamble reaches the
@@ -3303,11 +3536,17 @@ static void twtt_ping_round(uint64_t beacon_target)
         }
     }
 
-    /* The next peer in the round-robin — one whose beacon we still hear. */
+    /* The next peer in the round-robin — one whose beacon we still hear.
+     * R2-4: the `used` test comes FIRST.  The old order looked the
+     * neighbour slot up before it knew whether the edge existed, so an
+     * empty slot asked for the peer rank 0 — the gateway — and got a
+     * neighbour slot that had nothing to do with it. */
     for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
         int k  = (int)((s_twtt_rr + i) % ANCHOR_MAX_NEIGHBORS);
-        int ns = find_neighbor_slot_by_rank(s_twtt[k].peer_rank);
-        if (!s_twtt[k].used || ns < 0) continue;
+        int ns;
+        if (!s_twtt[k].used) continue;
+        ns = find_neighbor_slot_by_rank(s_twtt[k].peer_rank);
+        if (ns < 0) continue;
         if ((int32_t)(now_ms - g_anchor.last_heard_ms[ns])
                 > (int32_t)DL_PRESENCE_TIMEOUT_MS) continue;
         idx = k;
@@ -3332,6 +3571,27 @@ static void twtt_ping_round(uint64_t beacon_target)
     /* The ping leaves 1 ms after our own beacon. */
     target = beacon_target + (uint64_t)TWTT_PING_OFFSET_US * UUS_TO_DWT_TIME;
     if (now_sys_ext() + ANCHOR_TX_PROGRAM_DTU > target) return;   /* too late to arm */
+
+    /* R2-5: the ping has to FIT inside our own slot.
+     *
+     * Our beacon goes out at the slot instant and the ping one
+     * millisecond later — the slot is 6.25 ms long, so the ping is well
+     * inside it and no other anchor transmits in that window (the slots
+     * are 6.25 ms apart).  What must be checked is that the frame does not
+     * spill past the end of our slot into the next anchor's, and that the
+     * ping is not programmed BEFORE our own beacon (which would overwrite
+     * it in the TX buffer).
+     *
+     * If the slot cannot be determined, the ping is skipped: a lost TWTT
+     * sample costs one round, a overwritten beacon costs the whole zone a
+     * round. */
+    {
+        TdmaSlot sl;
+        uint64_t dur = (uint64_t)TWTT_TX_DUR_US * UUS_TO_DWT_TIME;
+        if (!tdma_slot_get(&sl)) return;
+        if (target < sl.start) return;                      /* before our beacon */
+        if (target + dur > sl.start + sl.len) return;      /* spills over */
+    }
 
     peer = s_twtt[idx].peer_rank;
     seq  = s_twtt_seq;
@@ -3359,6 +3619,10 @@ static void twtt_ping_round(uint64_t beacon_target)
     s_twtt[idx].req_tx_ts   = stamp & 0xFFFFFFFFFFULL;
     s_twtt[idx].req_sent_ms = now_ms;
     s_twtt[idx].last_ms     = now_ms;
+    /* R2-2: the request counter.  Together with n_rsp it is the only
+     * honest answer to "is this link really two-way?". */
+    s_twtt[idx].n_req++;
+    s_twtt[idx].bidir_ok   = twtt_bidir_ok(&s_twtt[idx]);
     s_twtt_seq++;
     g_anchor.seq++;
 }
@@ -3392,6 +3656,21 @@ static void twtt_handle_req(const uint8_t *rx, uint32_t len, uint64_t rx_local)
      * has to be enough time left to program it. */
     if (s_wake_at_ext != 0 && target + ANCHOR_TX_PROGRAM_DTU > s_wake_at_ext) return;
     if (now_sys_ext() + ANCHOR_TX_PROGRAM_DTU > target) return;
+
+    /* R2-5: the answer must NOT go out inside our own TDMA slot.
+     *
+     * The answer is scheduled 0.7 ms after the request arrived — at an
+     * arbitrary instant of our timeline.  If that instant falls into our
+     * own slot, the answer and our own beacon want the same TX buffer and
+     * the same delayed-TX register, and the one programmed last wins:
+     * the beacon would be overwritten and the anchor would miss its slot
+     * for the whole round.
+     *
+     * The window before our own slot is normally protected by the listen
+     * window (it ends ANCHOR_TX_LEAD_DTU before the slot), but that
+     * protection is gone in the rounds where no beacon is armed — so the
+     * check is made explicitly here. */
+    if (tdma_in_own_slot(target, (uint64_t)TWTT_TX_DUR_US * UUS_TO_DWT_TIME)) return;
 
     stamp = twtt_stamp(target);
 
@@ -3486,7 +3765,20 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
         || omega >  2147483647LL || omega < -2147483648LL) {
         /* The model and the measurement disagree too much — the model is
          * not good enough yet (or the frame is not what it claims to
-         * be).  Publish nothing rather than a wrong offset. */
+         * be).  Publish nothing rather than a wrong offset.
+         *
+         * R2-1: such a measurement is ALSO a model failure in itself, so
+         * it counts as a bad residual.  Without that, a model that drifts
+         * apart would go unnoticed: it would simply stop producing
+         * measurements at all, and the edge would stay "not judged yet"
+         * forever. */
+        s_twtt[idx].n_resid++;
+        s_twtt[idx].resid_bad++;
+        s_twtt[idx].resid_dtu = (est > omega) ? (int32_t)TWTT_OFFSET_TOL_DTU
+                                              : -(int32_t)TWTT_OFFSET_TOL_DTU;
+        if (s_twtt[idx].resid_bad >= 3u && s_twtt[idx].n_ok >= 3u) {
+            s_twtt[idx].ref_ok = TWTT_REF_BAD;
+        }
         s_twtt[idx].n_err++;
         return;
     }
@@ -3496,7 +3788,56 @@ static void twtt_handle_rsp(const uint8_t *rx, uint32_t len, uint64_t rx_local)
     s_twtt[idx].delay_dtu  = (uint16_t)p;
     s_twtt[idx].n_ok++;
     s_twtt[idx].last_ms    = HAL_GetTick();
+    /* R2-2: the answer counter. */
+    s_twtt[idx].n_rsp++;
+    s_twtt[idx].bidir_ok   = twtt_bidir_ok(&s_twtt[idx]);
     s_twtt_pub = (int8_t)idx;
+
+    /* ── R2-1: the residual between the model and the measurement ────────
+     *
+     * The clock model of an edge fits  offset_dtu = rx_local − factor·tx,
+     * and the propagation delay is not known to it — so the offset it ends
+     * up with is  p − δ  (the one-way delay MINUS the clock phase).  The
+     * TWTT knows both separately, so the delay the model IMPLIES is
+     *
+     *      p_model = offset_dtu + ω          (ω = the peer's clock − mine)
+     *
+     * and the residual  r = p_model − p_twtt  is zero as long as the two
+     * agree.  A residual that stays out of bounds means the model on this
+     * edge has DRIFTED: the edge can no longer carry the zone's clock.
+     *
+     * WHAT THE RESIDUAL REALLY MEASURES: Ω is only known modulo 2^39
+     * (17.2 s), so the representative is picked with the model as the
+     * tie-breaker — ω is the representative closest to (p − offset).  The
+     * residual is therefore the SIZE of that correction: zero means the
+     * model already predicted the measurement exactly, and a large one
+     * means the model was that far off.  The acceptance tolerance
+     * (TWTT_OFFSET_TOL_DTU = 200000 DTU = 3.1 ms) is the outer bound of
+     * the correction; the residual tolerance (TWTT_RESID_TOL_DTU = 4260
+     * DTU = 20 m of path) is the inner one — a model that needs more than
+     * 20 m of correction is broken, and one that needs less is fine.
+     *
+     * The verdict needs three samples before it is allowed to condemn an
+     * edge, and it never condemns one that has not been measured at all
+     * (n_ok < 3). */
+    {
+        int64_t p_model = (int64_t)g_anchor.neighbors[ns].offset_dtu + omega;
+        int64_t r       = p_model - p;
+        if (r >  2147483647LL) r =  2147483647LL;
+        if (r < -2147483648LL) r = -2147483648LL;
+        s_twtt[idx].resid_dtu = (int32_t)r;
+        s_twtt[idx].n_resid++;
+        if (r >  (int64_t)TWTT_RESID_TOL_DTU
+         || r < -(int64_t)TWTT_RESID_TOL_DTU) {
+            s_twtt[idx].resid_bad++;
+        }
+        if (s_twtt[idx].resid_bad >= 3u && s_twtt[idx].n_ok >= 3u) {
+            s_twtt[idx].ref_ok = TWTT_REF_BAD;
+        } else if (s_twtt[idx].n_resid >= 3u
+                && s_twtt[idx].resid_bad == 0u) {
+            s_twtt[idx].ref_ok = TWTT_REF_OK;
+        }
+    }
 }
 
 /*============================================================================
@@ -3508,6 +3849,7 @@ static void twtt_publish_into(uint8_t *pkt)
     const TwttEdge *e;
     uint32_t off;
     uint16_t dly;
+    uint32_t n_rsp, n_req;
 
     if (s_twtt_pub < 0 || s_twtt_pub >= ANCHOR_MAX_NEIGHBORS) return;
     e = &s_twtt[s_twtt_pub];
@@ -3524,7 +3866,108 @@ static void twtt_publish_into(uint8_t *pkt)
     pkt[DL_TS_TWTT_OFFSET_IDX + 3] = (uint8_t)((off >> 24) & 0xFF);
     pkt[DL_TS_TWTT_DELAY_IDX]     = (uint8_t)(dly & 0xFF);
     pkt[DL_TS_TWTT_DELAY_IDX + 1] = (uint8_t)((dly >> 8) & 0xFF);
+
+    /* R2-2: the request/answer counters of this edge.  They are the
+     * evidence that the link is really two-way — the presence bitmap only
+     * says "I heard it".  The counters saturate at 255: the host only needs
+     * to know whether the link answered a few times and how often. */
+    n_rsp = (e->n_rsp > 255u) ? 255u : e->n_rsp;
+    n_req = (e->n_req > 255u) ? 255u : e->n_req;
+    pkt[DL_TS_TWTT_NRSP_IDX] = (uint8_t)n_rsp;
+    pkt[DL_TS_TWTT_NREQ_IDX] = (uint8_t)n_req;
+
     pkt[DL_TS_FLAGS_IDX] |= DL_TS_FLAG_TWTT_VALID;
+    /* R2-1: the flag that tells the host the clock model on this edge has
+     * drifted.  Only the BAD verdict is published: "not yet judged" and
+     * "judged good" look the same on the wire, and the host tells them
+     * apart by the counters (a verdict needs three answers). */
+    if (e->ref_ok == TWTT_REF_BAD) pkt[DL_TS_FLAGS_IDX] |= DL_TS_FLAG_TWTT_REF_BAD;
+}
+
+/*============================================================================
+ * R2-2 / R2-3: the TWTT diagnostic and the reference CANDIDATE table.
+ *
+ * Called once a second from the main loop.  It prints one line per edge
+ * (the counters and the verdict) and one line with the candidate the
+ * anchor WOULD switch to — in SHADOW MODE: nothing is switched, because a
+ * unilateral switch would put this anchor on a different time axis than
+ * the rest of the zone.  The operator compares "建议" with "实际" for a
+ * day before the switch is allowed to move.
+ *==========================================================================*/
+static uint32_t twtt_edge_score(const TwttEdge *e)
+{
+    uint32_t s = 0;
+    if (!e->have) return 0;
+    /* A drifted model is worthless — it must never be suggested. */
+    if (e->ref_ok == TWTT_REF_BAD) return 0;
+    s += 1000u;                                 /* a usable measurement      */
+    if (e->ref_ok == TWTT_REF_OK) s += 1000u;   /* the model agrees with it  */
+    if (e->bidir_ok) s += 500u;                 /* the link really answers   */
+    s += (e->n_rsp > 255u) ? 255u : e->n_rsp;   /* the tie-breaker           */
+    return s;
+}
+
+static void twtt_diag_tick(void)
+{
+    int i;
+    int best = -1;
+    uint32_t best_score = 0;
+    int cur_idx = -1;
+    uint32_t cur_score = 0;
+    int32_t cur_phase = 0;
+    uint16_t cur_rank = g_anchor.zone_ref_rank;
+
+    for (i = 0; i < ANCHOR_MAX_NEIGHBORS; i++) {
+        TwttEdge *e = &s_twtt[i];
+        if (!e->used) continue;
+        s_twtt_cand[i].peer_rank = e->peer_rank;
+        s_twtt_cand[i].have      = e->have;
+        s_twtt_cand[i].ref_ok    = e->ref_ok;
+        s_twtt_cand[i].bidir_ok  = e->bidir_ok;
+        s_twtt_cand[i].score     = twtt_edge_score(e);
+        s_twtt_cand[i].is_current =
+            ((cur_rank != 0xFFFFu && e->peer_rank == cur_rank) ? 1 : 0);
+        if (s_twtt_cand[i].is_current) {
+            cur_idx   = i;
+            cur_score = s_twtt_cand[i].score;
+            cur_phase = e->offset_dtu;
+        }
+        if (best < 0 || s_twtt_cand[i].score > best_score) {
+            best      = i;
+            best_score = s_twtt_cand[i].score;
+        }
+        { char dbg[160];
+          sprintf(dbg, "TWTT E R%u req=%lu rsp=%lu ok=%lu err=%lu "
+                       "resid=%ld bad=%lu ref=%u bidir=%u\r\n",
+                  (unsigned)e->peer_rank,
+                  (unsigned long)e->n_req, (unsigned long)e->n_rsp,
+                  (unsigned long)e->n_ok, (unsigned long)e->n_err,
+                  (long)e->resid_dtu, (unsigned long)e->resid_bad,
+                  (unsigned)e->ref_ok, (unsigned)e->bidir_ok);
+          DBG_PRINT(dbg); }
+    }
+
+    /* The phase a switch would have to apply: the difference between the
+     * candidate's clock phase and the current reference's, both measured
+     * by the TWTT — a PURE phase, kept in its own field. */
+    if (best >= 0 && cur_idx >= 0 && best != cur_idx) {
+        s_twtt_phase_corr       = s_twtt[best].offset_dtu - cur_phase;
+        s_twtt_phase_corr_valid = 1;
+        s_twtt_cand[best].phase_corr_dtu = s_twtt_phase_corr;
+    } else {
+        s_twtt_phase_corr       = 0;
+        s_twtt_phase_corr_valid = 0;
+        if (best >= 0) s_twtt_cand[best].phase_corr_dtu = 0;
+    }
+
+    { char dbg[160];
+      sprintf(dbg, "TWTT_CAND(shadow) cur=R%u sug=R%u cur_sc=%lu sug_sc=%lu "
+                   "phase_corr=%ld\r\n",
+              (cur_idx >= 0) ? (unsigned)s_twtt[cur_idx].peer_rank : 0u,
+              (best  >= 0) ? (unsigned)s_twtt[best].peer_rank  : 0u,
+              (unsigned long)cur_score, (unsigned long)best_score,
+              (long)(s_twtt_phase_corr_valid ? s_twtt_phase_corr : 0));
+      DBG_PRINT(dbg); }
 }
 
 static void anchor_process_rx(uint8_t *rx_buf, uint32_t frame_len)
@@ -3926,6 +4369,10 @@ static void anchor_loop(void)
               DBG_PRINT(dbg);
             }
 
+            /* R2-2 / R2-3: the TWTT edge table and the reference candidate
+             * (shadow mode — nothing is switched). */
+            twtt_diag_tick();
+
             int i;
             static uint32_t s_prev_upd[ANCHOR_MAX_NEIGHBORS];
             static uint32_t s_prev_heard[ANCHOR_MAX_NEIGHBORS];
@@ -4090,6 +4537,10 @@ static int anchor_init(void)
     s_last_tx_target = 0;
     s_grid_period = 0;
     s_zone_grid_base = 0;
+
+    /* R2-4: the TWTT edge table starts empty, with the invalid peer rank
+     * in every unused slot. */
+    twtt_init();
 
     /* Manual network state: start in NET_IDLE (silent, waiting for Gateway command) */
     s_net_state = NET_IDLE;
