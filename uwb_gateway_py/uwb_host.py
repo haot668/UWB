@@ -356,7 +356,8 @@ def parse_line(line: str):
         if bat and uid in bat["want"]:
             bat["rejected"][uid] = reason or "ERROR"
             bat["want"].pop(uid, None)
-            set_status(f"坐标写入被拒绝 → {label}: {reason or 'ERROR'}", "error")
+            set_status(f"坐标写入被拒绝 → {label}: "
+                       f"{_coord_reason_text(reason)}", "error")
             if not bat["want"]:
                 root.after(0, coord_batch_finish)
             else:
@@ -376,6 +377,18 @@ def parse_line(line: str):
                 f"基站 {label} ({uid})\n\n"
                 "坐标格式无法解析，未下发到基站。\n"
                 "请检查输入的坐标数值。",
+                parent=root)
+            return
+        if reason == "TOOCLOSE":
+            # P5-1: the gateway refused a coordinate that lands on top of
+            # another anchor of the same zone.
+            set_status(f"坐标写入被拒绝 → {label}: 与其它基站位置重合", "error")
+            messagebox.showerror("坐标写入失败",
+                f"基站 {label} ({uid})\n\n"
+                f"该坐标与同一区域内另一个基站相距不足 {COORD_MIN_SEP_M:.2f} m，"
+                "未下发到基站。\n\n"
+                "两个基站站在同一个位置时，它们之间的时差恒为 0，"
+                "定位结果会静默地算错。请重新核对坐标。",
                 parent=root)
             return
         set_status(f"坐标写入失败 → {label}: 主基站未确认", "error")
@@ -837,6 +850,8 @@ def set_net_phase(phase, dropped=None):
         txt = "⚠ 轴锚离线 — 区时钟轴待接管"
         fg = C["red"]
     S._net_label.config(text=txt, fg=fg)
+    # P5-3: the parameter / clock indicators follow the zone status.
+    update_sync_labels()
 
 
 def zone_sys_status():
@@ -879,6 +894,76 @@ def zone_sys_status():
     if missing:
         return ZONE_STATUS_DEGRADED
     return ZONE_STATUS_OK
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  P5-3: PARAMETER synchronisation and CLOCK synchronisation are TWO
+#  different questions, and they are reported separately.
+#
+#  PARAMETER sync — has every anchor been given its coordinates, and has
+#  it confirmed them?  An anchor without a coordinate cannot take part
+#  in the solve (it would drag the solution towards the origin), and the
+#  fix is to write the coordinates again.
+#
+#  CLOCK sync — does the zone still have a time axis, and are the links
+#  good enough to carry it?  The fix is completely different: wait for
+#  the axis anchor, or repair the link.
+#
+#  Both used to be answered by ONE indicator, so "the network is not
+#  working" never said WHICH half was broken — and the two halves are
+#  fixed in completely different places.
+# ══════════════════════════════════════════════════════════════════════
+def param_sync_status():
+    """(text, colour) of the parameter-synchronisation indicator."""
+    anchors = [d for d in S.devices.values() if d.get("type") == "ANCHOR"]
+    if not anchors:
+        return "", C["muted"]
+    ok = 0
+    missing = 0
+    for d in anchors:
+        if d.get("coord_ok") is True:
+            ok += 1
+        elif d.get("coord_ok") is False:
+            missing += 1
+    total = len(anchors)
+    if missing:
+        return (f"参数同步 {ok}/{total} — {missing} 个基站没有坐标",
+                C["red"] if ok == 0 else C["yellow"])
+    if ok == total:
+        return (f"参数同步 {ok}/{total} ✓", C["green"])
+    return (f"参数同步 {ok}/{total}", C["yellow"])
+
+
+def clock_sync_status():
+    """(text, colour) of the clock-synchronisation indicator."""
+    zst = zone_sys_status()
+    if zst is None:
+        return "", C["muted"]
+    edges = list(S.link_matrix.values())
+    if edges:
+        synced = sum(1 for e in edges if len(e) >= 5 and e[4] == 0)
+        edge_txt = f" · 已同步边 {synced}/{len(edges)}"
+    else:
+        edge_txt = ""
+    label = {"OK": ("时钟同步 正常", C["green"]),
+             "DEGRADED": ("时钟同步 降级", C["yellow"]),
+             "DOWN": ("时钟同步 停发", C["red"])}.get(
+                 zst, ("时钟同步 ?", C["muted"]))
+    return label[0] + edge_txt, label[1]
+
+
+def update_sync_labels():
+    """Refresh the two synchronisation indicators in the footer."""
+    for attr, fn in (("_param_label", param_sync_status),
+                     ("_clock_label", clock_sync_status)):
+        lab = getattr(S, attr, None)
+        if lab is None:
+            continue
+        try:
+            txt, fg = fn()
+            lab.config(text=txt, fg=fg)
+        except Exception:
+            pass
 
 
 def net_success_missing():
@@ -1591,6 +1676,24 @@ def handle_pos(parts):
     d = S.devices[uid]
     if seq is not None:
         d["seq"] = seq
+    # P4-2: a ZONE SWITCH is not a jump.
+    #
+    # The same (x, y) means different things in different zones — the tag
+    # is solved against a different set of anchors — so a tag that walks
+    # from one zone into another produces a position jump that is NOT an
+    # error.  Treating it as an outlier would freeze the displayed
+    # position at the old zone's coordinates, and treating it as a normal
+    # fix would draw a straight line across the boundary that the tag
+    # never walked.
+    #
+    # So the switch is SMOOTHED (tau = 300 ms) and the frame is marked
+    # low-confidence.  This is a display-level treatment: the tag's own
+    # solve is per zone anyway, and the multi-zone handover (one beacon
+    # carrying several zones) would need a frame format change, which is
+    # out of scope here.
+    prev_zone = d.get("zone")
+    zone_switched = (prev_zone is not None and zone != 255 and prev_zone != 255
+                      and int(prev_zone) != int(zone))
     d["zone"] = zone
 
     # --- The ID space is shared by anchors and tags -------------------------
@@ -1624,6 +1727,11 @@ def handle_pos(parts):
     # OUTLIER_MIN_M for the fast case (20 Hz → 50 ms → 0.15 m).
     OUTLIER_MIN_M    = 0.5    # never accept a jump shorter than this
     OUTLIER_SPEED_MPS = 3.0   # ... but always accept this fast
+
+    # P4-2: the time constant of the smoothing across a zone boundary.
+    # Long enough that the trail does not jump, short enough that the tag
+    # is where it really is within a third of a second.
+    ZONE_SWITCH_TAU_S = 0.30
 
     # THE QUALITY SCALE.
     #
@@ -1659,19 +1767,31 @@ def handle_pos(parts):
             dt = 0.0
         jump_max = max(OUTLIER_MIN_M, OUTLIER_SPEED_MPS * dt)
         dist = math.hypot(x - prev_x, y - prev_y)
-        if dist > jump_max and q < Q_OUTLIER:
+        if zone_switched:
+            # P4-2: the zone changed under the tag's feet — smooth it
+            # with a 300 ms time constant instead of calling it an
+            # outlier, and mark the frame low-confidence.
+            alpha = 1.0 - math.exp(-dt / ZONE_SWITCH_TAU_S) if dt > 0 else 1.0
+            d["x"] = prev_x * (1.0 - alpha) + x * alpha
+            d["y"] = prev_y * (1.0 - alpha) + y * alpha
+            d["last_acc_t"] = now
+            d["low_conf"] = 1
+        elif dist > jump_max and q < Q_OUTLIER:
             # Outlier: position jumped too far for the time that passed
             d["dropped"] = d.get("dropped", 0) + 1
+            d["low_conf"] = 0
         else:
             # Accepted: exponential smoothing
             d["x"] = prev_x * (1.0 - SMOOTH_ALPHA) + x * SMOOTH_ALPHA
             d["y"] = prev_y * (1.0 - SMOOTH_ALPHA) + y * SMOOTH_ALPHA
             d["last_acc_t"] = now
+            d["low_conf"] = 0
     elif not no_fix:
         # First fix: no smoothing
         d["x"] = x
         d["y"] = y
         d["last_acc_t"] = now
+        d["low_conf"] = 0
 
     d["rx"] = x; d["ry"] = y  # raw (unsmoothed) for diagnostics
     d["online"] = True; d["z"] = z; d["q"] = q
@@ -1784,13 +1904,31 @@ def coord_batch_write(pairs, timeout_ms=20000):
     pairs : {uid: (x_m, y_m, z_m)}
     The result is delivered to S._coord_batch_cb as (acked, rejected):
       acked    : the uids that acknowledged
-      rejected : {uid: reason} — refused by the host (out of range) or by
-                 the gateway / the anchor (COORD_ERR).  D6: before, a
+      rejected : {uid: reason} — refused by the host (out of range, or
+                 P5-1: standing on top of another anchor) or by the
+                 gateway / the anchor (COORD_ERR).  D6: before, a
                  refused anchor simply vanished from the result, so the
                  caller could not tell "refused" from "timed out".
     """
-    S._coord_batch = {"want": dict(pairs), "ok": {}, "rejected": {},
-                      "timer": None}
+    pairs = dict(pairs)
+    # P5-1: check every coordinate against the anchors around it BEFORE
+    # anything goes out.  A coincidence is refused (the anchor keeps the
+    # coordinate it had); a strange spacing is only reported, because a
+    # deliberately spread-out anchor is legal.
+    rejected = {}
+    warn_lines = []
+    for uid in list(pairs.keys()):
+        others = _coord_others(exclude_uid=uid)
+        reason, detail, warns = _coord_sanity(pairs[uid], others)
+        if reason:
+            pairs.pop(uid, None)
+            rejected[uid] = reason
+            set_status(f"坐标不合理，未下发 → {get_label(uid)}：{detail}",
+                       "error")
+        for w in warns:
+            warn_lines.append(f"{get_label(uid)}：{w}")
+    S._coord_batch = {"want": pairs, "ok": {}, "rejected": rejected,
+                      "timer": None, "warnings": warn_lines}
     S._coord_batch["timer"] = root.after(timeout_ms, coord_batch_finish)
     _coord_batch_next()
 
@@ -1814,6 +1952,178 @@ def _coord_range_ok(x, y, z):
     except (TypeError, ValueError):
         return False
     return all(abs(v) <= COORD_ABS_MAX_M for v in vals)
+
+
+# ══════════════════════════════════════════════════════════════════════
+#  P5-1: is this coordinate PLAUSIBLE?
+#
+#  Two mistakes actually happen when a site is deployed, and both of them
+#  destroy the TDOA solution of the whole zone SILENTLY:
+#
+#    1. two anchors are given (nearly) the same position — their TDOA
+#       pair is degenerate, they sit in each other's near field, and the
+#       tag hears one of them much louder than the other;
+#    2. one anchor is given a position that does not fit the pattern of
+#       the others — a typo (10.0 written as 100.0), or an anchor of
+#       another site that was left in the roster.
+#
+#  The first is REFUSED (it is never what anybody wants); the second is
+#  only a WARNING (a deliberately spread-out anchor is legal).
+#
+#  The hard limit: two anchors closer than this are not two anchors.  At
+#  0.5 m their antennas are in each other's near field, and the TDOA
+#  between them says nothing about where the tag is.
+COORD_MIN_SEP_M = 0.50
+
+# The soft limits: the nearest-neighbour distance of the anchor being
+# written, compared with the MEDIAN nearest-neighbour distance of the
+# anchors around it.  A factor of five up or down is not a layout, it is
+# a typo — but it is the operator's call, not ours.
+COORD_SPACING_HI = 5.0
+COORD_SPACING_LO = 0.2
+
+# The accuracy requirement of the deployment profile: the coordinate
+# error must stay below 5% of the spacing (10 m spacing -> 0.5 m).  In a
+# ONE-DIMENSIONAL layout (a corridor) the requirement is 2%, because
+# there the spacing IS the whole geometry.
+COORD_ERR_PCT    = 0.05
+COORD_ERR_PCT_1D = 0.02
+
+
+def _coord_reason_text(reason):
+    """Human-readable text for a coordinate-write refusal.
+
+    The reason travels as a short code (the wire format allows 8
+    characters), so it has to be translated before it reaches the
+    operator — a raw "TOOCLOSE" in a dialog tells nobody anything. """
+    return {
+        "RANGE":    "坐标超出量程",
+        "FORMAT":   "坐标格式错误",
+        "TOOCLOSE": "与同一区域内的其它基站位置重合",
+    }.get(reason, reason or "未知原因")
+
+
+def _coord_others(exclude_uid=None):
+    """{uid: (x, y, z)} — the coordinates of every anchor but one."""
+    out = {}
+    for uid, d in S.devices.items():
+        if d.get("type") != "ANCHOR":
+            continue
+        if exclude_uid is not None and uid == exclude_uid:
+            continue
+        if d.get("ax") is None:
+            continue
+        out[uid] = (float(d["ax"]), float(d["ay"]), float(d.get("az") or 0.0))
+    return out
+
+
+def _median(vals):
+    """The median of a list of numbers (None for an empty list)."""
+    v = sorted(vals)
+    n = len(v)
+    if n == 0:
+        return None
+    return v[n // 2] if n % 2 else 0.5 * (v[n // 2 - 1] + v[n // 2])
+
+
+def _coord_sanity(xyz, others):
+    """Is this position plausible next to the anchors around it?
+
+    xyz     : (x, y, z) in metres — the position that is about to be written
+    others  : {uid: (x, y, z)} — the positions of the OTHER anchors
+
+    Returns (reason, detail, warnings):
+      reason  : None, or a machine-readable refusal ("TOOCLOSE")
+      detail  : the sentence that explains the refusal
+      warnings: a list of sentences about a suspicious (but legal) layout
+    """
+    warnings = []
+    try:
+        x, y, z = (float(v) for v in xyz)
+    except (TypeError, ValueError):
+        return ("FORMAT", "坐标不是数字", warnings)
+    if not others:
+        return None, None, warnings
+
+    # ── 1. the coincidence ────────────────────────────────────────────
+    best_d = None
+    best_uid = None
+    for uid, (ox, oy, oz) in others.items():
+        d = math.sqrt((x - ox) ** 2 + (y - oy) ** 2 + (z - oz) ** 2)
+        if best_d is None or d < best_d:
+            best_d = d
+            best_uid = uid
+    if best_d is not None and best_d < COORD_MIN_SEP_M:
+        return ("TOOCLOSE",
+                f"与基站 {get_label(best_uid)} 只相距 {best_d:.2f} m"
+                f"（小于 {COORD_MIN_SEP_M:.2f} m）——两个基站不能站在同一个位置",
+                warnings)
+
+    # ── 2. the spacing against the spacing of the others ───────────────
+    # The median nearest-neighbour distance of the anchors around it is
+    # the "typical spacing" of this site.  With fewer than three of them
+    # there is no typical spacing to compare against, and inventing one
+    # would produce noise instead of a finding.
+    if len(others) >= 3:
+        nn = []
+        for uid, (ox, oy, oz) in others.items():
+            dmin = None
+            for uid2, (qx, qy, qz) in others.items():
+                if uid2 == uid:
+                    continue
+                d = math.sqrt((ox - qx) ** 2 + (oy - qy) ** 2 + (oz - qz) ** 2)
+                if dmin is None or d < dmin:
+                    dmin = d
+            if dmin is not None:
+                nn.append(dmin)
+        med = _median(nn)
+        if med and med > 0.0 and best_d is not None:
+            if best_d > COORD_SPACING_HI * med:
+                warnings.append(
+                    f"孤立：最近邻 {best_d:.2f} m，是周围基站间距中位数 "
+                    f"{med:.2f} m 的 {best_d / med:.1f} 倍")
+            elif best_d < COORD_SPACING_LO * med:
+                warnings.append(
+                    f"过近：最近邻 {best_d:.2f} m，只有周围基站间距中位数 "
+                    f"{med:.2f} m 的 {best_d / med:.2f} 倍")
+    return None, None, warnings
+
+
+def _layout_is_1d(points):
+    """True when the anchors lie (nearly) on a line.
+
+    The deployment profile asks for 2% of the spacing in a ONE-
+    DIMENSIONAL layout (a corridor) and 5% everywhere else — and the
+    difference matters, because in a corridor the spacing IS the whole
+    geometry.  So the layout has to be RECOGNISED, not assumed: a
+    warehouse aisle of eight anchors and a square of four anchors look
+    the same in the file format.
+
+    The test: the farthest pair defines the axis, and every other anchor
+    has to sit within 5% of that length from the line through them.
+    """
+    pts = [(float(p[0]), float(p[1])) for p in points if p is not None]
+    if len(pts) < 3:
+        return False
+    best = (0.0, 0, 1)
+    for i in range(len(pts)):
+        for j in range(i + 1, len(pts)):
+            d = math.dist(pts[i], pts[j])
+            if d > best[0]:
+                best = (d, i, j)
+    d, i, j = best
+    if d <= 0.0:
+        return False
+    ux = (pts[j][0] - pts[i][0]) / d
+    uy = (pts[j][1] - pts[i][1]) / d
+    max_perp = 0.0
+    for p in pts:
+        vx = p[0] - pts[i][0]
+        vy = p[1] - pts[i][1]
+        perp = abs(vx * uy - vy * ux)     # the component across the axis
+        if perp > max_perp:
+            max_perp = perp
+    return max_perp < 0.05 * d
 
 
 def _coord_batch_next():
@@ -1855,6 +2165,20 @@ def coord_batch_finish():
     # anchor) is handed to the caller as well.  What is neither acked nor
     # rejected is what timed out — the caller can tell the two apart now.
     rejected = dict(bat.get("rejected", {}))
+    # P5-1: the warnings (a legal but suspicious layout) are NOT a
+    # refusal — the coordinate was written.  They are reported here, so
+    # they cannot be lost between the check and the result.
+    warns = list(bat.get("warnings", []))
+    if warns:
+        try:
+            messagebox.showwarning(
+                "坐标布局可疑",
+                "以下坐标已经写入，但布局有点不对：\n\n" +
+                "\n".join("  " + w for w in warns) +
+                "\n\n请核对是不是把某个坐标写错了（常见：10.0 写成 100.0）。",
+                parent=root)
+        except Exception:
+            set_status("坐标布局可疑：" + "；".join(warns), "warning")
     cb = getattr(S, "_coord_batch_cb", None)
     S._coord_batch_cb = None
     if cb:
@@ -2368,6 +2692,10 @@ def handle_linkm(parts):
         synced = 0 if (r_lo >= LINK_BI_RATE_MIN_PCT
                        and r_hi >= LINK_BI_RATE_MIN_PCT) else 1
     S.link_matrix[key] = (r_lo, r_hi, age, time.time(), synced)
+    # P5-3: the matrix arrives once a second, so this is the natural
+    # moment to refresh the clock-synchronisation indicator (it counts
+    # the edges that pass the 85% gate).
+    update_sync_labels()
 
 
 # P1-1: the DTU conversions (the firmware's constants, see
@@ -2712,6 +3040,22 @@ def show_twtt():
     # R4-9: the common antenna-delay bias of the zone — see
     # _twtt_antenna_bias().
     bias_m = _twtt_antenna_bias(rows, xyz)
+    # P5-1: the accuracy requirement of the deployment profile — the
+    # coordinate error must stay below 5% of the SPACING, and below 2% in
+    # a one-dimensional layout (a corridor), where the spacing is the
+    # whole geometry.  The layout is RECOGNISED, not assumed: a corridor
+    # of eight anchors and a square of four look the same on the wire.
+    _pts = []
+    _seen_ranks = set()
+    for (_u, _p), _rec in rows:
+        for _r in (int((S.devices.get(_u) or {}).get("rank") or 0), int(_p)):
+            if _r and _r not in _seen_ranks and _r in xyz:
+                _seen_ranks.add(_r)
+                _pts.append(xyz[_r])
+    layout_1d = _layout_is_1d(_pts)
+    err_pct = COORD_ERR_PCT_1D if layout_1d else COORD_ERR_PCT
+    err_limit = None       # the limit of the current edge
+    offenders = []         # the edges whose coordinate is probably wrong
     for i, ((uid, peer), rec) in enumerate(rows):
         off, dly, ts = rec[0], rec[1], rec[2]
         n_rsp = rec[3] if len(rec) >= 4 else 0
@@ -2735,6 +3079,7 @@ def show_twtt():
         # has NO usable distance — the anchor publishes the saturated value
         # and the status byte says so.  It must not be turned into 30 m.
         geo_res = _twtt_geometry(uid, peer, dly, xyz)
+        err_limit = None
         if geo_res is None:
             res_m = None
             if dly is not None and dly >= 0xFFFF:
@@ -2746,7 +3091,15 @@ def show_twtt():
             # R4-9: the common antenna-delay bias is removed, so what is
             # left is the placement error of this edge.
             res_m = res_raw - bias_m if bias_m is not None else res_raw
+            # P5-1: the profile's own limit for this edge.  A residual
+            # beyond it is not "the radio is noisy" — it says the
+            # CONFIGURED COORDINATE of this edge is wrong (the anchors
+            # are not where the file says they are).
+            err_limit = err_pct * exp_m
             geo = (f"{dly_m:.3f} m", f"{exp_m:.3f} m", f"{res_m:+.3f} m")
+            if abs(res_m) > err_limit:
+                geo = (geo[0], geo[1], f"{res_m:+.3f} m ⚠")
+                offenders.append((uid, peer, res_m, exp_m, err_limit))
 
         # R2-2: the request/answer counters — the evidence that the link is
         # really two-way.  R2-1: the verdict on the clock model of the edge.
@@ -2788,9 +3141,15 @@ def show_twtt():
             elif j == 8 and ref == 0:
                 fg = C["muted"]
             elif j == 6 and res_m is not None:
+                # P5-1: the profile's limit comes first — a residual
+                # beyond 5% of the spacing (2% in a corridor) says the
+                # COORDINATE is wrong, which is a different (and much
+                # more actionable) fault than "the radio is noisy".
+                if err_limit is not None and abs(res_m) > err_limit:
+                    fg = C["red"]
                 # A residual of one metre on a zone-wide layout is a real
                 # problem; a few centimetres is the antenna delay.
-                if abs(res_m) > 1.0:
+                elif abs(res_m) > 1.0:
                     fg = C["red"]
                 elif abs(res_m) > 0.3:
                     fg = C["yellow"]
@@ -2823,6 +3182,25 @@ def show_twtt():
                  text="天线延时偏置估计：可用的边不足 3 条，暂不扣除偏置"
                       "（少于 3 条时「中位数」就是某一条边的误差，扣掉它反而会掩盖问题）。",
                  bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+                 anchor="w").pack(fill="x", pady=(2, 0))
+    # P5-1: the accuracy requirement of the deployment profile, and the
+    # edges that do not meet it.
+    tk.Label(body,
+             text=f"坐标误差门限 = 间距的 {err_pct * 100:.0f}%"
+                  f"（{'一维布局（走廊），按技术档案用 2%' if layout_1d else '二维布局，按技术档案用 5%'}）。"
+                  "残差超过这条线的边，说明这两个基站的配置坐标和它们实际站的位置对不上——"
+                  "先量一下这两个基站的位置，再改坐标。",
+             bg=C["bg"], fg=C["muted"], font=("Segoe UI", 9),
+             anchor="w").pack(fill="x", pady=(2, 0))
+    if offenders:
+        _lines = []
+        for (uid, peer, res_m, exp_m, lim) in offenders:
+            _lines.append(f"  {get_label(uid)} ↔ R{peer}：残差 {res_m:+.3f} m，"
+                          f"间距 {exp_m:.2f} m，门限 {lim:.3f} m")
+        tk.Label(body,
+                 text="以下边的坐标误差超过门限（" + str(len(offenders)) + " 条）：\n" +
+                      "\n".join(_lines),
+                 bg=C["bg"], fg=C["red"], font=("Segoe UI", 9),
                  anchor="w").pack(fill="x", pady=(2, 0))
     tk.Label(body,
              text="请求/应答 = 这条边上发过的 ping 与收到的应答（基站侧累计）。"
@@ -4417,7 +4795,8 @@ def build_settings():
                       if uid not in acked and uid not in rejected]
             lines = []
             for uid, reason in rejected.items():
-                lines.append(f"  {get_label(uid)} ({uid})：被拒绝（{reason}）")
+                lines.append(f"  {get_label(uid)} ({uid})：被拒绝（"
+                             f"{_coord_reason_text(reason)}）")
             for uid in failed:
                 lines.append(f"  {get_label(uid)} ({uid})：没有确认（超时）")
             if lines:
@@ -4638,6 +5017,15 @@ def build_settings():
                     f"基站 {get_label(uid)} ({uid}) 的坐标 "
                     f"({ax}, {ay}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m），未下发。")
                 return
+            # P5-1: the X/Y are NOT changed here, so a coincidence already
+            # exists and is not this write's fault — it is only REPORTED
+            # (blocking here would leave the site without a height at all).
+            _reason, _detail, _warns = _coord_sanity(
+                (ax, ay, z), _coord_others(exclude_uid=uid))
+            if _reason:
+                set_status(f"注意：基站 {get_label(uid)} {_detail}", "warning")
+            for _w in _warns:
+                set_status(f"注意：基站 {get_label(uid)} {_w}", "warning")
             send_cmd(f"AT+COORD={uid},{ax:.2f},{ay:.2f},{z:.2f}")
             S.devices[uid]["az"] = z
             S.anchor_coords[uid] = (ax, ay, z)
@@ -4968,6 +5356,11 @@ def refresh_lists(force_rebuild=False):
                 info += f"  槽{d.get('slot')}"
         elif d.get("x") is not None:
             info = f"{d['x']:.2f}  {d['y']:.2f}  Q:{d.get('q','?')}"
+            # P4-2: the frame right after a zone switch is smoothed and
+            # marked — the position is a blend of two coordinate systems,
+            # so it is not yet a position the tag was ever at.
+            if d.get("low_conf"):
+                info += "  ⚠ 跨区低置信"
         else:
             info = "—"
         tk.Label(card, text=info, bg=card_bg, fg=C["muted"],
@@ -5019,6 +5412,9 @@ def refresh_lists(force_rebuild=False):
     # M5: the zone panel shows the anchors too — its member list has to
     # follow the device list.
     refresh_zone_panel()
+    # P5-3: the parameter indicator counts the anchors with a coordinate,
+    # so it has to follow the device list too.
+    update_sync_labels()
 
 def select_device(uid):
     S.selected_uid = uid
@@ -5136,6 +5532,29 @@ def open_coord_dialog(uid):
                 f"坐标 ({x}, {y}, {z}) 超出有效范围（±{COORD_ABS_MAX_M} m）。",
                 parent=dialog)
             return
+        # P5-1: the plausibility of the position next to the anchors
+        # around it.  A coincidence is refused outright; a strange
+        # spacing is confirmed with the operator (it may be deliberate).
+        _reason, _detail, _warns = _coord_sanity(
+            (x, y, z), _coord_others(exclude_uid=uid))
+        if _reason:
+            messagebox.showerror(
+                "坐标不合理",
+                f"这个位置不能写：{_detail}。\n\n"
+                "两个基站站在同一个位置上，会让它们之间的 TDOA 失去意义，"
+                "整个区的解算都会受影响。",
+                parent=dialog)
+            return
+        if _warns:
+            try:
+                if not messagebox.askyesno(
+                        "坐标布局可疑",
+                        "这个位置和周围的基站不太搭：\n\n" +
+                        "\n".join("  " + w for w in _warns) +
+                        "\n\n仍然写入吗？", parent=dialog):
+                    return
+            except Exception:
+                return
         if not send_cmd(f"AT+COORD={uid},{x:.2f},{y:.2f},{z:.2f}"):
             messagebox.showerror("发送失败", "串口未连接或写入错误。", parent=dialog)
             return
@@ -6512,6 +6931,17 @@ def build_footer(parent):
     S._status_label = tk.Label(ft, text="  就绪", bg=C["surface"], fg=C["muted"],
                                 font=("Segoe UI", 10), anchor="w")
     S._status_label.pack(side=tk.LEFT, padx=(6, 0))
+
+    # P5-3: the PARAMETER synchronisation and the CLOCK synchronisation
+    # are two different questions, so they get two different indicators.
+    # They used to share one, which meant "something is wrong" without
+    # saying whether the coordinates or the time axis was at fault.
+    S._param_label = tk.Label(ft, text="", bg=C["surface"], fg=C["muted"],
+                               font=("Segoe UI", 9), anchor="e")
+    S._param_label.pack(side=tk.RIGHT, padx=(0, 10))
+    S._clock_label = tk.Label(ft, text="", bg=C["surface"], fg=C["muted"],
+                               font=("Segoe UI", 9), anchor="e")
+    S._clock_label.pack(side=tk.RIGHT, padx=(0, 10))
 
     # P1-5: the network phase lives here, not in the status bar — the status
     # bar auto-resets, an alarm must not.

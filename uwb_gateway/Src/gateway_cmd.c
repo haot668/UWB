@@ -378,6 +378,17 @@ typedef struct
      *   state   — the last state reported to the host (0/1/2) */
     uint8_t  comm_ok;
     uint8_t  state;
+    /* P5-1: the CONFIGURED coordinate of this anchor (cm), as the gateway
+     * knows it.  It learns it from the anchor's own beacon (the beacon
+     * carries the owner's coordinates — the very bytes the tag solves
+     * with) and from the write commands it forwards.
+     *
+     * The gateway needs them for the ONE mistake that silently destroys
+     * a zone: two anchors given (nearly) the same position.  Nothing
+     * else in the system reports that — the network forms, the beacons
+     * flow, the tag solves, and the answer is quietly wrong. */
+    int16_t  cx, cy, cz;
+    uint8_t  coord_xyz_valid;
 } gw_dev_t;
 
 static gw_dev_t gw_devs[GW_MAX_DEVICES];
@@ -2152,6 +2163,29 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             gw_set_coord_state(src_addr,
                 (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_COORD_VALID) ? 1 : 0);
 
+        /* P5-1: the beacon carries the OWNER's configured coordinates — the
+         * very bytes the tag solves with.  The gateway hears every beacon
+         * of the grid, so it learns the layout of the zone just by
+         * listening, and it can tell whether two anchors are standing on
+         * the same spot (a degenerate TDOA pair that nothing else in the
+         * system would ever report).
+         *
+         * The coordinates are signed centimetres; the frame carries them
+         * as uint16, so they are read back the same way they were written. */
+        if (len >= (uint16_t)(DL_TS_COORD_IDX + 6) &&
+            (frame[DL_TS_FLAGS_IDX] & DL_TS_FLAG_COORD_VALID)) {
+            gw_dev_t *d = gw_find_dev(uid);
+            if (d) {
+                d->cx = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX] |
+                                  ((uint16_t)frame[DL_TS_COORD_IDX + 1] << 8));
+                d->cy = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 2] |
+                                  ((uint16_t)frame[DL_TS_COORD_IDX + 3] << 8));
+                d->cz = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 4] |
+                                  ((uint16_t)frame[DL_TS_COORD_IDX + 5] << 8));
+                d->coord_xyz_valid = 1;
+            }
+        }
+
         /* M5: THE ZONE AND THE SLOT OF THIS ANCHOR.
          *
          * Both are in the anchor's own beacon, so the gateway learns the
@@ -2593,6 +2627,84 @@ static void coord_err_report(uint16_t uid, const char *why)
     coord_err_report_txt(hex, why);
 }
 
+/* P5-1: two anchors must not stand on the same spot.
+ *
+ * Two anchors with (nearly) the same coordinate are a DEGENERATE TDOA
+ * pair: their distance difference is always zero, they sit in each
+ * other's near field, and the tag hears one of them much louder than the
+ * other.  Nothing in the system reports this — the network forms, the
+ * beacons flow, the tag solves, and the answer is quietly wrong.
+ *
+ * The gateway knows the coordinate of every anchor of the zone (it is in
+ * the anchor's own beacon), so the gateway is the last place where the
+ * mistake can still be caught before it reaches the anchor.
+ *
+ * The limit is 0.5 m: at that distance the two antennas are in each
+ * other's near field and the TDOA between them says nothing. */
+#define GW_COORD_MIN_SEP_CM 50
+
+/* Find a device by its rank (the 16-bit short address). */
+static gw_dev_t *gw_find_dev_by_rank(uint16_t rank)
+{
+    char uid[8];
+    uid[0] = gw_hex[(rank >> 12) & 0xF];
+    uid[1] = gw_hex[(rank >>  8) & 0xF];
+    uid[2] = gw_hex[(rank >>  4) & 0xF];
+    uid[3] = gw_hex[ rank        & 0xF];
+    uid[4] = '\0';
+    return gw_find_dev(uid);
+}
+
+/* Is the coordinate (x, y, z) [cm] too close to another anchor's?
+ *
+ * Only anchors of the SAME zone are compared: two zones may overlap in
+ * space (different floors of the same building), and refusing that would
+ * be wrong.  When one of the two zones is still unknown, the check is
+ * skipped — an unknown zone is not evidence of anything, and the
+ * operator must not be blocked from placing the first anchor. */
+static int gw_coord_too_close(uint16_t dst_rank, int x, int y, int z)
+{
+    gw_dev_t *me = gw_find_dev_by_rank(dst_rank);
+    int i;
+
+    for (i = 0; i < gw_dev_count; i++) {
+        gw_dev_t *o = &gw_devs[i];
+        int dx, dy, dz;
+
+        if (o->type != 'A' || !o->coord_xyz_valid) continue;
+        if (o->rank == dst_rank) continue;
+        if (me && me->zone_id != DL_ZONE_ID_NONE &&
+            o->zone_id != DL_ZONE_ID_NONE &&
+            o->zone_id != me->zone_id) continue;
+
+        dx = x - (int)o->cx; if (dx < 0) dx = -dx;
+        dy = y - (int)o->cy; if (dy < 0) dy = -dy;
+        dz = z - (int)o->cz; if (dz < 0) dz = -dz;
+
+        /* One component already at the limit means the distance is at the
+         * limit — skip it, and keep the squared sum inside 32 bits. */
+        if (dx >= GW_COORD_MIN_SEP_CM ||
+            dy >= GW_COORD_MIN_SEP_CM ||
+            dz >= GW_COORD_MIN_SEP_CM) continue;
+
+        if (dx*dx + dy*dy + dz*dz <
+            GW_COORD_MIN_SEP_CM * GW_COORD_MIN_SEP_CM) return 1;
+    }
+    return 0;
+}
+
+/* Remember the coordinate of an anchor (P5-1) so that the NEXT write can
+ * be compared against it. */
+static void gw_store_coord(uint16_t rank, int x, int y, int z)
+{
+    gw_dev_t *d = gw_find_dev_by_rank(rank);
+    if (!d) return;
+    d->cx = (int16_t)x;
+    d->cy = (int16_t)y;
+    d->cz = (int16_t)z;
+    d->coord_xyz_valid = 1;
+}
+
 /* Format coordinate (cm) as meters string with 2 fractional digits.
  *   250 → "2.50"    100 → "1.00"    -350 → "-3.50"    0 → "0.00"   */
 static int fmt_coord(char *buf, int val_cm)
@@ -2785,6 +2897,17 @@ static void gateway_coord_write(const char *cmd)
         return;
     }
 
+    /* P5-1: refuse a coordinate that lands on top of another anchor.
+     * This is the one mistake that is never visible afterwards — the
+     * network forms, the beacons flow, the tag solves, and the answer is
+     * quietly wrong.  The gateway knows the coordinates of the other
+     * anchors (from their beacons and from the coordinate read-back), so
+     * this is the last place where it can be caught. */
+    if (gw_coord_too_close(dst, x, y, z)) {
+        coord_err_report(dst, "TOOCLOSE");
+        return;
+    }
+
     {
         uint8_t payload[8];
         uint8_t rbuf[32];
@@ -2840,7 +2963,8 @@ static void gateway_coord_write(const char *cmd)
             coord_err_report(dst, (rbuf[GW_HDR_LEN] == GW_COORD_ERR_REASON_FORMAT)
                                    ? "FORMAT" : "RANGE");
         }
-        else if (ack_ok) send_coord_ack(dst, x, y, z);
+        else if (ack_ok) { send_coord_ack(dst, x, y, z);
+                            gw_store_coord(dst, x, y, z); }
         else { char err[24]; int pos = 0;
             err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
             err[pos++]='_'; err[pos++]='E'; err[pos++]='R'; err[pos++]='R'; err[pos++]=',';
@@ -2886,6 +3010,7 @@ static void gateway_coord_read(const char *cmd)
     uint8_t resp[8];
     int ok = 0;
     int cvalid = 1;      /* P0-2: does the anchor have a coordinate? */
+    uint16_t src_rank = 0;   /* the rank that answered (P5-1) */
 
     if (*p != '=') return;
     p++;
@@ -2918,7 +3043,7 @@ static void gateway_coord_read(const char *cmd)
                                 GW_COORD_ACK_RETRIES,
                                 GW_SLOT_PERIOD_MS,
                                 ackbuf, (uint8_t)sizeof(ackbuf))) {
-            uint16_t src_rank = (uint16_t)(ackbuf[7] | ((uint16_t)ackbuf[8] << 8));
+            src_rank = (uint16_t)(ackbuf[7] | ((uint16_t)ackbuf[8] << 8));
             if (src_rank == dst) {
                 resp[0] = ackbuf[10]; resp[1] = ackbuf[11];
                 resp[2] = ackbuf[12]; resp[3] = ackbuf[13];
@@ -2941,6 +3066,11 @@ static void gateway_coord_read(const char *cmd)
         int16_t fx = (int16_t)((uint16_t)resp[0] | ((uint16_t)resp[1] << 8));
         int16_t fy = (int16_t)((uint16_t)resp[2] | ((uint16_t)resp[3] << 8));
         int16_t fz = (int16_t)((uint16_t)resp[4] | ((uint16_t)resp[5] << 8));
+        /* P5-1: remember the layout, so that the NEXT write can be checked
+         * against it.  The read-back is done for every roster member
+         * before the network is formed, so the gateway knows the whole
+         * zone even while the grid is idle. */
+        if (cvalid) gw_store_coord(src_rank, fx, fy, fz);
         char ack[48];
         int pos = 0;
         ack[pos++] = '+'; ack[pos++] = 'C'; ack[pos++] = 'O'; ack[pos++] = 'O';
