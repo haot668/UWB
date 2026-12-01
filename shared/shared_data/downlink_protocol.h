@@ -496,6 +496,44 @@ typedef char dl_zone_role_polarity_check[
  *       (FUNC_TWR_CORR), so the member can place its own beacon exactly on
  *       the zone grid.
  *============================================================================*/
+/*============================================================================
+ * THE FRAME-LAYOUT HARD CONSTRAINT (R4-7)
+ *
+ * Every frame this project puts on the air obeys the same three rules.  They
+ * are not style — each of them exists because breaking it produced a bug that
+ * could not be seen in the code:
+ *
+ *   1. THE LAST TWO BYTES ARE THE ABSORBER.  The DW3210 corrupts the last
+ *      two bytes of a frame read back over SPI.  The absorber (0xCC 0xDD)
+ *      therefore has to be the LAST thing in the frame — a pad in the middle
+ *      of the frame protects nothing, and the field that really needed the
+ *      protection (the beacon's rx_ref_cycle) was corrupted for a long time
+ *      because the pad sat at [50-51] instead of at the end.  The rule:
+ *
+ *          DL_TS_TAIL_PAD_IDX + 2 == DL_TIMESYNC_LEN
+ *
+ *      A frame that grows must move the pad with it, never leave it behind.
+ *
+ *   2. EVERY LIVE FIELD IS IN FRONT OF THE ABSORBER.  A receiver may read
+ *      the pad (it is garbage), but it must never depend on it, and it must
+ *      never put a live field behind it.
+ *
+ *   3. THE LENGTH IS A COMPILE-TIME CONSTANT AND EVERY OFFSET IS A NAMED
+ *      CONSTANT.  No magic number may appear in a frame builder: the frame
+ *      is read by three different receivers (the tag, the anchor, the
+ *      gateway) in three different files, and a hand-typed index in one of
+ *      them is a silent corruption of somebody else's data.
+ *
+ * And the two rules that make a MIXED network survivable:
+ *
+ *   4. ALL LENGTH CHECKS ARE LOWER BOUNDS (DL_TIMESYNC_MIN_LEN), never
+ *      equality.  A frame that grows must not make an older receiver reject
+ *      the frame outright.
+ *   5. A FIELD IS ONLY MEANINGFUL TOGETHER WITH ITS FLAG.  Every optional
+ *      block (the TWTT block, the zone reference stamp, the departure error)
+ *      has a flag bit, and a receiver that does not see the flag must ignore
+ *      the block — not interpret it.
+ *==========================================================================*/
 #define DL_TIMESYNC_LEN            75u
 /* The length of the PREVIOUS revision of the beacon (67 bytes: the one
  * that carries tx_err and the full slot table).  Parsers that need the
@@ -548,6 +586,55 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TS_TWTT_PEER_IDX      19u
 #define DL_TS_TWTT_OFFSET_IDX    21u
 #define DL_TS_TWTT_DELAY_IDX     25u
+
+/*============================================================================
+ * THE TWO OPPOSITE-SIGNED OFFSETS (R4-6)
+ *
+ * Two numbers in this project are both called "the offset of an edge", they
+ * are measured on the same link, and they have the OPPOSITE SIGN.  Mixing
+ * them up is the single most likely mistake somebody makes when reading
+ * this code, so they are spelled out here once and for all:
+ *
+ *   (a) THE CLOCK MODEL'S OFFSET — the one in the anchor's neighbour table
+ *       (clock_sync.h: AnchorClockSync.offset_dtu).
+ *
+ *           offset_dtu = rx_local − factor · tx_peer
+ *
+ *       "MY clock's reading of the peer's clock", i.e. MY clock minus the
+ *       peer's.  It is fitted from a SINGLE frame, and a single frame cannot
+ *       tell a long path from a late clock — so the value it converges to is
+ *
+ *           offset_dtu  ≈  p − δ        (p = the one-way propagation delay)
+ *
+ *       i.e. the DELAY AND THE PHASE ARE MIXED IN IT.  (Sign: if the peer
+ *       transmits LATE by δ, my clock sees its stamp as LATE too, so the
+ *       fitted offset carries −δ.)
+ *
+ *   (b) THE TWTT'S PHASE — the one published at [21-24] and carried in
+ *       +TWTT as <offset_dtu>.
+ *
+ *           ω_AB = [(t2 + t3) − (t1 + t4)] / 2
+ *
+ *       "THE PEER'S clock minus MINE" — the opposite sign of (a) — and it is
+ *       PURE: the round trip separates the phase from the propagation
+ *       delay, so ω_AB is the clock phase ALONE (the delay is published
+ *       separately at [25-26]).
+ *
+ * THE RELATION BETWEEN THEM (the one the residual check uses):
+ *
+ *           p_model = offset_dtu + ω        (the delay the model implies)
+ *           r       = p_model − p_twtt      (the residual; 0 while they agree)
+ *
+ * So: (a) is model-minus-peer with the delay mixed in, (b) is
+ * peer-minus-model and pure.  They are NOT the same quantity with the same
+ * sign — they are two different measurements of the same edge, and the
+ * relation between them is the sum, not the difference.
+ *
+ * WHY IT MATTERS: writing (b) into (a) — or comparing them with the wrong
+ * sign — is what P0-3 originally proposed, and it would have destroyed the
+ * clock model instead of improving it.  Nothing in this project writes a
+ * TWTT result into offset_dtu.
+ *==========================================================================*/
 #define DL_TS_ROLE_IDX            27u    /* zone role: DL_ZONE_ROLE_MEMBER (0) or
                                            * DL_ZONE_ROLE_REF (1) — the MIRROR
                                            * of the zone role at [67].  M7/P0-1
