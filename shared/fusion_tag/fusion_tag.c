@@ -1313,13 +1313,41 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
 
     float x_cm = 0, y_cm = 0, z_cm = 0, rms = 0;
     uint8_t n_inlier = 0;
+    /* R7-M: which branch of the solver produced the answer.  It is the only
+     * way the caller can tell "the height was never observable" from "the
+     * 3D solve was refused" -- two very different things to see in the
+     * field. */
+    uint8_t solve_mode = DL_SOLVE_MODE_3D;
     /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed.
      * R3: the solve is the NOISE-WEIGHTED one -- every measurement
      * carries the weight of its measured quietness. */
     int ret = tdoa_solve_seeded_w(anchors, toa_dtu, (uint8_t)n_valid,
                                   &z->solve_seed, prior_w,
-                                  &x_cm, &y_cm, &z_cm, &rms, &n_inlier);
+                                  &x_cm, &y_cm, &z_cm, &rms, &n_inlier,
+                                  &solve_mode);
     if (ret < 0) return false;
+
+    /* R7-M: the mode goes into the log, ALWAYS and not only when it is
+     * bad.  A 2D fix looks exactly like a 3D one in the report unless the
+     * reader knows what to look at, and "the height is the anchor plane"
+     * is a perfectly normal thing to see in a warehouse where the anchors
+     * hang at the same height.  The one case that has to stand out is the
+     * FALLBACK: the 3D solve was refused, so the network's geometry was
+     * not fit for a 3D fix and no amount of waiting will change that. */
+    {
+        const char *mname;
+        switch (solve_mode) {
+            case DL_SOLVE_MODE_3D:          mname = "3D";          break;
+            case DL_SOLVE_MODE_2D_COPLANAR: mname = "2D-COPLANAR"; break;
+            case DL_SOLVE_MODE_2D_FEW:      mname = "2D-FEW";      break;
+            default:                        mname = "2D-FALLBACK"; break;
+        }
+        { char dbg[128];
+          sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f\r\n",
+                  z->zone_id, mname, n_valid, n_inlier, (double)rms,
+                  (double)x_cm, (double)y_cm, (double)z_cm);
+          TAG_DIAG_SOLVE(dbg); }
+    }
 
     /* THE QUALITY SCALE.
      *
@@ -1438,11 +1466,18 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     /* The flags say what the numbers mean.  Z_VALID is the honest answer
      * to "was the height measured, or is it just the plane of the
      * anchors?" -- with coplanar anchors it is the latter, and the flag
-     * says so instead of the consumer having to guess. */
+     * says so instead of the consumer having to guess.
+     *
+     * R7-M: a 2D fix is not always the same thing.  Coplanar anchors (or
+     * too few of them) mean the height was never observable -- normal, and
+     * the flag says so.  A FALLBACK means the 3D solve was refused: the
+     * geometry was not fit for a 3D fix, which is worth a look. */
     out->flags = DL_POS_FLAG_SOLVE_VALID;
     if (ret == 1) {
         /* A 3D solve that carried real vertical information. */
         out->flags |= DL_POS_FLAG_Z_VALID | DL_POS_FLAG_3D_SOLVED;
+    } else if (solve_mode == DL_SOLVE_MODE_2D_FALLBACK) {
+        out->flags |= DL_POS_FLAG_2D_FALLBACK;
     }
     out->valid = true;
     (void)now_ms;
@@ -1727,10 +1762,18 @@ static void tag_report_publish(void)
          * -- the Z above is then the height of the anchor plane, NOT a
          * measurement, and ZV=0 says the same thing.  With three anchors the
          * solve is always 2D and exactly determined, so the quality is
-         * discounted accordingly. */
+         * discounted accordingly.
+         *
+         * "2F" (R7-M) is the one that deserves a look: the 3D solve was
+         * tried and REFUSED (the normal matrix was singular or badly
+         * conditioned), so the fix fell back to the horizontal plane.  It
+         * is the same height as in the "2D" case, but the reason is the
+         * GEOMETRY and not the deployment. */
         out[pos++] = ','; out[pos++] = 'M'; out[pos++] = '=';
         if (fl & DL_POS_FLAG_3D_SOLVED) {
             out[pos++] = '3'; out[pos++] = 'D';
+        } else if (fl & DL_POS_FLAG_2D_FALLBACK) {
+            out[pos++] = '2'; out[pos++] = 'F';
         } else {
             out[pos++] = '2'; out[pos++] = 'D';
         }

@@ -586,6 +586,10 @@ class SimTag(object):
         info["ref_rank"] = ref_idx.rank
         info["used_2d"] = res.get("used_2d", 0)
         info["n_distinct"] = res.get("n_distinct", 0)
+        # R7-M: which branch of the solver produced the answer, and how
+        # much the anchors differ in height.
+        info["mode"] = res.get("mode", 0)
+        info["dz_spread"] = res.get("dz_spread", 0.0)
         # The quality score the tag would report (R6/H7) — the same four
         # factors as the firmware.
         info["quality"] = compute_quality(res["rms"], n_valid,

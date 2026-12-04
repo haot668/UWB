@@ -1145,7 +1145,17 @@ typedef char dl_zone_role_polarity_check[
                                          * the sequence number are DELIBERATE
                                          * and must not be counted as lost
                                          * frames by the consumer.         */
-#define DL_POS_FLAG_ALL          0x0Fu
+#define DL_POS_FLAG_2D_FALLBACK  0x10u  /* the 3D solve was REFUSED (singular
+                                         * or badly conditioned normal
+                                         * matrix) and the fix fell back to
+                                         * the horizontal plane.  Without this
+                                         * bit a 2D fix is a normal one --
+                                         * coplanar anchors, or too few
+                                         * anchors for a 3D fit; with it, it
+                                         * says the geometry was not fit for
+                                         * a 3D fix at all, and waiting will
+                                         * not change that.                    */
+#define DL_POS_FLAG_ALL          0x1Fu
 
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */
@@ -1200,6 +1210,84 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
 }
 
 /*============================================================================
+ * The gates of the 3D solve (R7-M)
+ *
+ * DL_TDOA_COPLANAR_DZ_CM -- the height spread below which the anchors are
+ *   treated as COPLANAR.  Coplanar anchors cannot observe the height at
+ *   all: every distance from the tag to a coplanar anchor depends on the
+ *   height only through (z - z_plane)^2, so the whole set of TDOAs is the
+ *   same for the tag at z and for the tag at 2*z_plane - z.  The height is
+ *   then CONSTRAINED to the plane of the anchors instead of being solved
+ *   for -- the horizontal solve gives x and y, and the height is the plane.
+ *
+ * DL_TDOA_COND_MAX -- the largest spread between the best and the worst
+ *   direction of the 3D fit that is still worth solving in 3D.  The spread
+ *   is the ratio between the pivots of the Cholesky factorisation of the
+ *   3x3 normal matrix; at 30 the weakest direction multiplies the noise
+ *   thirty times over the strongest one.  Above it the 3D attempt is
+ *   refused and the horizontal one takes over.
+ *
+ * Both are calibration numbers: they are thresholds of the DEPLOYMENT, not
+ * of the algorithm, and they are the ones to touch first if a site reports
+ * heights that do not make sense.
+ *==========================================================================*/
+#define DL_TDOA_COPLANAR_DZ_CM   10.0f
+#define DL_TDOA_COND_MAX       1000.0f
+
+/*============================================================================
+ * The trust region of the 3D step (R7-M)
+ *
+ * DL_TDOA_STEP_MAX_CM -- the largest distance a SINGLE Gauss-Newton step
+ *   may carry the tag.  The vertical direction of a TDOA system is weak
+ *   whenever the anchors hang at similar heights, and a weak direction
+ *   turns the step into a wild excursion: the measured iteration went from
+ *   z = 62 cm (the right answer) to 341 cm, then to -61 cm, then to
+ *   1486 cm, and the residual got WORSE at every step.  Capping the step
+ *   keeps the iteration in the neighbourhood where the linearisation
+ *   holds.
+ *
+ * DL_TDOA_BACKTRACKS -- how many times a step may be halved before the
+ *   iteration is given up.  A step is only taken when it makes the fit
+ *   better; a step that cannot improve the fit even after being halved
+ *   six times means the iteration stands on a local minimum, and it stops
+ *   there.  The fit therefore never gets worse than the seed it started
+ *   from -- which is what makes it safe to publish a HEIGHT.
+ *
+ * DL_TDOA_3D_GAIN_SQ -- the gain test of the 3D solve.  A 3D solution is
+ *   only published when it explains the data clearly better than the
+ *   hypothesis "the height is the plane of the anchors":  rms3^2 has to
+ *   stay below DL_TDOA_3D_GAIN_SQ * rms2^2 + 0.25.  A 3D fit that does
+ *   not beat the horizontal one by that margin has not OBSERVED the
+ *   height -- it has fitted it -- and the fallback publishes the plane
+ *   instead.
+ *
+ *   The value was picked on the host simulation (sim/run.py --shadow): at
+ *   0.5 one scenario came out 5 % worse than the old 2D downgrade, from
+ *   0.56 nothing regresses any more, and between 0.56 and 0.64 the
+ *   measured result does not change at all.  0.6 sits in the middle of
+ *   that plateau.  It is a calibration number: it is the first one to
+ *   touch if a site reports heights that do not make sense.
+ *==========================================================================*/
+#define DL_TDOA_STEP_MAX_CM      30.0f
+#define DL_TDOA_BACKTRACKS       6u
+#define DL_TDOA_3D_GAIN_SQ       0.6f
+
+/* The mode the solver ran in (R7-M).  It says WHICH branch produced the
+ * position, and the caller logs it: a position whose height was never
+ * observed has to be recognisable as such in the field. */
+#define DL_SOLVE_MODE_3D           0u  /* a 3D fix: the height came out of
+                                        * the TDOA differences                */
+#define DL_SOLVE_MODE_2D_COPLANAR  1u  /* the anchors are coplanar: x/y were
+                                        * solved and the height is the plane
+                                        * of the anchors (a constraint, not a
+                                        * failure)                            */
+#define DL_SOLVE_MODE_2D_FEW       2u  /* fewer than four distinct anchors:
+                                        * 2D is all the geometry allows       */
+#define DL_SOLVE_MODE_2D_FALLBACK  3u  /* the 3D solve was refused (singular
+                                        * or badly conditioned) and the fit
+                                        * fell back to the horizontal plane   */
+
+/*============================================================================
  * TDOA solver — improved Gauss-Newton with outlier rejection
  *
  * Returns  1 = solved and the height carries information,
@@ -1207,7 +1295,9 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
  *         <0 = no solution (singular matrix, too few anchors).
  *
  * n_inlier_out receives the number of surviving TDOA measurements and may
- * be NULL.  The height must NOT be read as a measured one when the return
+ * be NULL.  mode_out receives the DL_SOLVE_MODE_* of the branch that
+ * produced the answer and may be NULL as well; it is only written on
+ * success.  The height must NOT be read as a measured one when the return
  * value is 0 — it is then the plane of the anchors, a placeholder.
  *============================================================================*/
 int tdoa_solve(const dl_anchor_entry_t *anchors,
@@ -1215,7 +1305,8 @@ int tdoa_solve(const dl_anchor_entry_t *anchors,
                uint8_t num_anchors,
                float *x_cm_out, float *y_cm_out, float *z_cm_out,
                float *rms_out,
-               uint8_t *n_inlier_out);
+               uint8_t *n_inlier_out,
+               uint8_t *mode_out);
 
 /*============================================================================
  * tdoa_solve_seeded -- the same solver with an EXPLICIT seed.
@@ -1250,7 +1341,8 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
                       dl_tdoa_seed_t *seed,
                       float *x_cm_out, float *y_cm_out, float *z_cm_out,
                       float *rms_out,
-                      uint8_t *n_inlier_out);
+                      uint8_t *n_inlier_out,
+                      uint8_t *mode_out);
 
 /*============================================================================
  * tdoa_solve_seeded_w -- the NOISE-WEIGHTED solve (R3).
@@ -1272,6 +1364,9 @@ int tdoa_solve_seeded(const dl_anchor_entry_t *anchors,
  *
  *   prior_weight may be NULL, which means "no noise information" and is
  *   exactly what tdoa_solve_seeded() does.
+ *
+ *   mode_out receives the DL_SOLVE_MODE_* of the branch that produced the
+ *   answer (R7-M) and may be NULL; it is only written on success.
  *============================================================================*/
 int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
                         const uint64_t *toa_dtu,
@@ -1280,7 +1375,8 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
                         const float *prior_weight,
                         float *x_cm_out, float *y_cm_out, float *z_cm_out,
                         float *rms_out,
-                        uint8_t *n_inlier_out);
+                        uint8_t *n_inlier_out,
+                        uint8_t *mode_out);
 
 /*============================================================================
  * Anchor runtime state (set via AT+COORD from host, broadcast in TimeSync)

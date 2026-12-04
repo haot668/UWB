@@ -128,13 +128,41 @@ def run():
     # --------------------------------------------------------------- #
     # 3. behavioural RULES that live in the C code
     # --------------------------------------------------------------- #
-    # tdoa_solver.c : "fewer than five anchors" forces the 2-D solver
-    hits = _grep("shared/downlink/tdoa_solver.c", r"if \(n < 5\)")
-    ck.check("solver: 'n < 5' rule still in tdoa_solver.c", bool(hits),
+    # tdoa_solver.c : the R7-M rules
+    #
+    # The rule of before R7-M -- "fewer than five anchors -> the
+    # horizontal plane" -- is GONE: the solve is 3-D by default and the
+    # height is only given up when the geometry or the data does not
+    # support it.  The check looks for the EXECUTABLE form of the old
+    # rule; the sentence still stands in a comment, and a comment is not
+    # a rule.
+    hits = _grep("shared/downlink/tdoa_solver.c", r"^\s*if \(n < 5\)\s*use_2d")
+    ck.check("solver: the 'n < 5' downgrade is gone", not hits,
               "line %s" % hits)
     hits = _grep("shared/downlink/tdoa_solver.c", r"if \(n_distinct < 4\)")
     ck.check("solver: 'n_distinct < 4' rule present", bool(hits),
               "line %s" % hits)
+    # the coplanar rule: the height is CONSTRAINED to the anchor plane
+    hits = _grep("shared/downlink/tdoa_solver.c",
+                 r"dz_spread\s*<\s*DL_TDOA_COPLANAR_DZ_CM")
+    ck.check("solver: the coplanar rule present", bool(hits),
+              "line %s" % hits)
+    # the trust region and the backtracking of the 3D step
+    hits = _grep("shared/downlink/tdoa_solver.c", r"DL_TDOA_STEP_MAX_CM")
+    ck.check("solver: the trust region present", bool(hits),
+              "line %s" % hits)
+    hits = _grep("shared/downlink/tdoa_solver.c", r"DL_TDOA_BACKTRACKS")
+    ck.check("solver: the backtracking present", bool(hits),
+              "line %s" % hits)
+    # the gain test: a height is only published when the 3D fit explains
+    # the data better than "the height is the plane of the anchors"
+    hits = _grep("shared/downlink/tdoa_solver.c", r"DL_TDOA_3D_GAIN_SQ")
+    ck.check("solver: the gain test present", bool(hits),
+              "line %s" % hits)
+    # the verdict must be taken at the FINAL position
+    hits = _grep("shared/downlink/tdoa_solver.c", r"Hlast, g, res")
+    ck.check("solver: the verdict is taken at the final position",
+              bool(hits), "line %s" % hits)
     # fusion_tag.c : slot compensation needs at least three selected anchors
     hits = _grep("shared/fusion_tag/fusion_tag.c",
                  r"use_slot_compensation\s*=\s*\(n_sel >= 3\)")
@@ -159,6 +187,64 @@ def run():
                  "prog=0x%X" % prog)
         ck.check("proto.dx_time_trunc_err(0x%X) is -(grid & 0xFF)" % grid,
                  trunc == -(grid & 0xFF), "trunc=%d" % trunc)
+
+    # --------------------------------------------------------------- #
+    # 3b. the 3x3 solve of the port must be Cramer's rule (R7-M)
+    #
+    # The mirror had a typo in the z component of the Cramer expansion
+    # ("f * i" where the firmware has "g[1] * i").  It produced a wrong
+    # HEIGHT step, and the whole simulation then measured the wrong
+    # thing: the mirror and the firmware disagreed about the height of
+    # the same measurement by 25 cm.  The invariant is simple and it
+    # catches that class of typo: the solution has to satisfy H x = g.
+    # --------------------------------------------------------------- #
+    import random
+    rnd = random.Random(20261204)
+    worst = 0.0
+    for _trial in range(200):
+        Hm = [[rnd.uniform(-2.0, 2.0) for _ in range(3)] for _ in range(3)]
+        gm = [rnd.uniform(-2.0, 2.0) for _ in range(3)]
+        xm = solver._solve_3x3(Hm, gm)
+        if xm is None:
+            continue
+        for row in range(3):
+            lhs = sum(Hm[row][col] * xm[col] for col in range(3))
+            worst = max(worst, abs(lhs - gm[row]))
+    ck.check("solver._solve_3x3 satisfies H x = g", worst < 1e-9,
+              "worst residual %.3e" % worst)
+
+    # --------------------------------------------------------------- #
+    # 3c. the mirror and the firmware must agree on a 3-D solve (R7-M)
+    #
+    # Four anchors at different heights, the tag 190 cm below them:
+    # the network the old rule threw away.  The expected numbers are the
+    # firmware's own (test/solver_host_test.c, case 14) -- the mirror
+    # has to reproduce them, otherwise the simulation measures something
+    # the tag will never do.
+    # --------------------------------------------------------------- #
+    import math as _math
+    A4 = solver.Anchor
+    net = [A4(1, 0, 0, 250), A4(2, 400, 0, 200),
+           A4(3, 400, 300, 280), A4(4, 0, 300, 220)]
+    truth = (130.0, 80.0, 60.0)
+
+    def _r(a, t):
+        return _math.sqrt((t[0] - a.x_cm) ** 2 + (t[1] - a.y_cm) ** 2
+                           + (t[2] - a.z_cm) ** 2)
+
+    _r0 = _r(net[0], truth)
+    toa4 = [0] + [int((_r(a, truth) - _r0) / solver.CM_PER_DTU)
+                  for a in net[1:]]
+    res4, st4 = solver.tdoa_solve_seeded_w(net, toa4, 4, None, None)
+    ck.check("mirror: the mixed-height network solves in 3D", st4 == 1,
+              "status=%s" % st4)
+    if res4:
+        ck.near("mirror: x matches the firmware (132.38 cm)",
+                res4["x_cm"], 132.38, 0.05)
+        ck.near("mirror: y matches the firmware (82.12 cm)",
+                res4["y_cm"], 82.12, 0.05)
+        ck.near("mirror: z matches the firmware (65.63 cm)",
+                res4["z_cm"], 65.63, 0.05)
 
     # --------------------------------------------------------------- #
     # 4. the frame codec must round-trip

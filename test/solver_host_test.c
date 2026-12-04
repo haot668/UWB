@@ -94,6 +94,101 @@ static float cond_ratio_at(const dl_anchor_entry_t *a, int n, float px, float py
     }
 }
 
+/* The conditioning of the FULL 3x3 TDOA normal matrix at a given point
+ * (R7-M).  This mirrors cond3_of() in the solver: the ratio between the
+ * largest and the smallest pivot of the Cholesky factorisation.  It is
+ * computed HERE at the TRUE tag position, so the geometry of each case can
+ * be read independently of whether the solver accepted it. */
+static float cond3_at(const dl_anchor_entry_t *a, int n, float px, float py, float pz)
+{
+    float H[3][3];
+    float r0, j0, j1, j2;
+    int k;
+    float d1, l21, l31, d2, l32, d3, mx, mn;
+
+    H[0][0] = H[0][1] = H[0][2] = 0;
+    H[1][0] = H[1][1] = H[1][2] = 0;
+    H[2][0] = H[2][1] = H[2][2] = 0;
+
+    { float dx = px - (float)a[0].x_cm;
+      float dy = py - (float)a[0].y_cm;
+      float dz = pz - (float)a[0].z_cm;
+      r0 = sqrtf(dx * dx + dy * dy + dz * dz);
+      if (r0 < 1.0f) r0 = 1.0f;
+      j0 = dx / r0; j1 = dy / r0; j2 = dz / r0; }
+
+    for (k = 1; k < n; k++) {
+        float ddx = px - (float)a[k].x_cm;
+        float ddy = py - (float)a[k].y_cm;
+        float ddz = pz - (float)a[k].z_cm;
+        float rk = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
+        float J0, J1, J2;
+        if (rk < 1.0f) rk = 1.0f;
+        J0 = ddx / rk - j0;
+        J1 = ddy / rk - j1;
+        J2 = ddz / rk - j2;
+        H[0][0] += J0 * J0; H[0][1] += J0 * J1; H[0][2] += J0 * J2;
+        H[1][1] += J1 * J1; H[1][2] += J1 * J2; H[2][2] += J2 * J2;
+    }
+    H[1][0] = H[0][1]; H[2][0] = H[0][2]; H[2][1] = H[1][2];
+
+    d1 = H[0][0];
+    if (!(d1 > 0.0f)) return 1e30f;
+    l21 = H[1][0] / d1;
+    l31 = H[2][0] / d1;
+    d2 = H[1][1] - l21 * l21 * d1;
+    if (!(d2 > 0.0f)) return 1e30f;
+    l32 = (H[2][1] - l31 * l21 * d1) / d2;
+    d3 = H[2][2] - l31 * l31 * d1 - l32 * l32 * d2;
+    if (!(d3 > 0.0f)) return 1e30f;
+
+    mx = d1; if (d2 > mx) mx = d2; if (d3 > mx) mx = d3;
+    mn = d1; if (d2 < mn) mn = d2; if (d3 < mn) mn = d3;
+    return mx / mn;
+}
+
+/* The share of the 3x3 normal matrix that belongs to the vertical direction
+ * (z_info) at a given point -- the measure the solver uses to decide
+ * whether the height carried any information at all. */
+static float zinfo_at(const dl_anchor_entry_t *a, int n, float px, float py, float pz)
+{
+    float H00 = 0, H01 = 0, H02 = 0, H11 = 0, H12 = 0, H22 = 0;
+    float r0, j0, j1, j2;
+    int k;
+    float dx = px - (float)a[0].x_cm;
+    float dy = py - (float)a[0].y_cm;
+    float dz = pz - (float)a[0].z_cm;
+    r0 = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (r0 < 1.0f) r0 = 1.0f;
+    j0 = dx / r0; j1 = dy / r0; j2 = dz / r0;
+    for (k = 1; k < n; k++) {
+        float ddx = px - (float)a[k].x_cm;
+        float ddy = py - (float)a[k].y_cm;
+        float ddz = pz - (float)a[k].z_cm;
+        float rk = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
+        float J0, J1, J2;
+        if (rk < 1.0f) rk = 1.0f;
+        J0 = ddx / rk - j0; J1 = ddy / rk - j1; J2 = ddz / rk - j2;
+        H00 += J0 * J0; H01 += J0 * J1; H02 += J0 * J2;
+        H11 += J1 * J1; H12 += J1 * J2; H22 += J2 * J2;
+    }
+    (void)H01; (void)H12;
+    { float tr = H00 + H11 + H22;
+      return (tr > 0.0f) ? (H22 / tr) : 0.0f; }
+}
+
+/* The name of a solve mode (R7-M), for the report of the harness. */
+static const char *mode_name(uint8_t m)
+{
+    switch (m) {
+        case DL_SOLVE_MODE_3D:          return "3D";
+        case DL_SOLVE_MODE_2D_COPLANAR: return "2D-COPLANAR";
+        case DL_SOLVE_MODE_2D_FEW:      return "2D-FEW";
+        case DL_SOLVE_MODE_2D_FALLBACK: return "2D-FALLBACK";
+        default:                        return "?";
+    }
+}
+
 /* Build the exact TDOA set for a tag at (tx,ty,tz) and run the solver.
  *
  *   mode     : 0 = derive the TDOAs from the true tag position (perfect data)
@@ -102,18 +197,25 @@ static float cond_ratio_at(const dl_anchor_entry_t *a, int n, float px, float py
  *                  exactly the error the slot compensation injects when the
  *                  tag's rate estimate for the Root is off (the bias grows
  *                  with the slot index)
+ *              3 = null measurements (all differences zero)
  *   bias_cm  : the size of one slot's worth of path error, in cm
+ *
+ * mode_out receives the DL_SOLVE_MODE_* of the branch that produced the
+ * answer (R7-M); it may be NULL.  err3_out receives the 3D error (the
+ * distance from the truth in all three directions) and may be NULL.
  *
  * Prints one line per case and returns the solver's return code. */
 static int run_case(const char *name,
                     const dl_anchor_entry_t *anchors, int n,
                     float tx, float ty, float tz,
-                    int mode, float bias_cm)
+                    int mode, float bias_cm,
+                    uint8_t *mode_out, float *err3_out)
 {
     uint64_t toa[MAXA];
     dl_anchor_entry_t a[MAXA];
     float x = 0, y = 0, z = 0, rms = 0;
     uint8_t ninl = 0;
+    uint8_t smode = DL_SOLVE_MODE_3D;
     float cx = 0, cy = 0, cz = 0;
     int i;
 
@@ -137,21 +239,34 @@ static int run_case(const char *name,
         } else {
             float d = dist_cm(&a[i], tx, ty, tz) - dist_cm(&a[0], tx, ty, tz);
             if (mode == 2) d += bias_cm * (float)i;
+            if (mode == 4) {
+                /* A deterministic pseudo-random perturbation, uniform in
+                 * [-bias_cm, +bias_cm].  The generator is seeded from the
+                 * anchor index, so the same case always gets the same
+                 * noise and the test stays reproducible. */
+                uint32_t r = 1103515245u * (uint32_t)(i + 1) + 12345u;
+                r = (r >> 16) & 0x7FFFu;
+                d += bias_cm * (2.0f * ((float)r / 32767.0f) - 1.0f);
+            }
             toa[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
         }
     }
 
-    int ret = tdoa_solve(a, toa, (uint8_t)n, &x, &y, &z, &rms, &ninl);
+    int ret = tdoa_solve(a, toa, (uint8_t)n, &x, &y, &z, &rms, &ninl, &smode);
     float err = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty));
+    float err3 = sqrtf(err * err + (z - tz) * (z - tz));
     float dcx = x - cx, dcy = y - cy;
     float dcen = sqrtf(dcx * dcx + dcy * dcy);
 
-    printf("%-34s ret=%2d  pos=(%8.1f,%8.1f,%8.1f)  err=%8.1f cm  rms=%7.2f cm"
-           "  n_inl=%u  dist_to_centroid=%8.1f cm  cond=%.4f",
-           name, ret, x, y, z, err, rms, (unsigned)ninl, dcen,
-           cond_ratio_at(a, n, tx, ty));
+    printf("%-34s ret=%2d  pos=(%8.1f,%8.1f,%8.1f)  err=%8.1f cm  err3=%8.1f cm  rms=%7.2f cm"
+           "  n_inl=%u  dist_to_centroid=%8.1f cm  cond=%.4f  cond3=%.1f  zinfo=%.4f  mode=%s",
+           name, ret, x, y, z, err, err3, rms, (unsigned)ninl, dcen,
+           cond_ratio_at(a, n, tx, ty), cond3_at(a, n, tx, ty, tz),
+           zinfo_at(a, n, tx, ty, tz), mode_name(smode));
     if (ret == 0 && dcen < 1.0f) printf("   <== IS THE CENTROID");
     printf("\n");
+    if (mode_out) *mode_out = smode;
+    if (err3_out) *err3_out = err3;
     return ret;
 }
 
@@ -177,7 +292,7 @@ int main(void)
         a[2] = (dl_anchor_entry_t){ 3, 1000, 1000,    0 };
         a[3] = (dl_anchor_entry_t){ 4,    0, 1000,    0 };
         printf("--- case 1: 4 anchors, square, tag inside, perfect data\n");
-        int ret = run_case("square/inside", a, 4, 300, 400, 50, 0, 0);
+        int ret = run_case("square/inside", a, 4, 300, 400, 50, 0, 0, NULL, NULL);
         expect(ret == 0, "case 1 should solve");
     }
 
@@ -189,7 +304,7 @@ int main(void)
         a[3] = (dl_anchor_entry_t){ 4,    0, 1000,    0 };
         printf("\n--- case 2: 4 anchors, tag EXACTLY at the centroid\n");
         printf("    (this is a LEGITIMATE fix — a centroid ban would break it)\n");
-        int ret = run_case("square/tag-at-centroid", a, 4, 500, 500, 0, 0, 0);
+        int ret = run_case("square/tag-at-centroid", a, 4, 500, 500, 0, 0, 0, NULL, NULL);
         expect(ret == 0, "case 2 should solve");
     }
 
@@ -199,7 +314,7 @@ int main(void)
         a[1] = (dl_anchor_entry_t){ 2, 1000,    0,    0 };
         a[2] = (dl_anchor_entry_t){ 3,  500,  800,    0 };
         printf("\n--- case 3: 3 anchors, exactly determined (2 TDOAs, 2 unknowns)\n");
-        int ret = run_case("triangle/3-anchors", a, 3, 300, 400, 50, 0, 0);
+        int ret = run_case("triangle/3-anchors", a, 3, 300, 400, 50, 0, 0, NULL, NULL);
         expect(ret == 0, "case 3 should solve");
     }
 
@@ -210,7 +325,7 @@ int main(void)
         a[2] = (dl_anchor_entry_t){ 3, 1000,    0,    0 };
         a[3] = (dl_anchor_entry_t){ 4, 1500,    0,    0 };
         printf("\n--- case 4: 4 anchors COLLINEAR, tag off the line\n");
-        run_case("collinear/tag-off-line", a, 4, 300, 400, 50, 0, 0);
+        run_case("collinear/tag-off-line", a, 4, 300, 400, 50, 0, 0, NULL, NULL);
     }
 
     /* ── Case 5: four anchors COLLINEAR, tag ON the line ───────────────── */
@@ -221,7 +336,7 @@ int main(void)
         a[3] = (dl_anchor_entry_t){ 4, 1500,    0,    0 };
         printf("\n--- case 5: 4 anchors COLLINEAR, tag ON the line\n");
         printf("    (the TDOA Jacobian is rank deficient here)\n");
-        run_case("collinear/tag-on-line", a, 4, 300, 0, 50, 0, 0);
+        run_case("collinear/tag-on-line", a, 4, 300, 0, 50, 0, 0, NULL, NULL);
     }
 
     /* ── Case 6: four anchors, garbage measurements ────────────────────── */
@@ -231,7 +346,7 @@ int main(void)
         a[2] = (dl_anchor_entry_t){ 3, 1000, 1000,    0 };
         a[3] = (dl_anchor_entry_t){ 4,    0, 1000,    0 };
         printf("\n--- case 6: 4 anchors, GARBAGE measurements\n");
-        run_case("square/garbage-tdoa", a, 4, 300, 400, 50, 1, 0);
+        run_case("square/garbage-tdoa", a, 4, 300, 400, 50, 1, 0, NULL, NULL);
     }
 
     /* ── Case 7: two anchors — underdetermined, must be refused ────────── */
@@ -239,7 +354,7 @@ int main(void)
         a[0] = (dl_anchor_entry_t){ 1,    0,    0,    0 };
         a[1] = (dl_anchor_entry_t){ 2, 1000,    0,    0 };
         printf("\n--- case 7: 2 anchors (underdetermined)\n");
-        int ret = run_case("two-anchors", a, 2, 300, 400, 50, 0, 0);
+        int ret = run_case("two-anchors", a, 2, 300, 400, 50, 0, 0, NULL, NULL);
         expect(ret != 0, "case 7 must be refused");
     }
 
@@ -254,7 +369,7 @@ int main(void)
                        (int16_t)lrintf(R * sinf(ang)), 0 };
         }
         printf("\n--- case 8: 6 anchors in a ring, tag inside, perfect data\n");
-        int ret = run_case("ring/6-anchors", a, 6, 250, -180, 40, 0, 0);
+        int ret = run_case("ring/6-anchors", a, 6, 250, -180, 40, 0, 0, NULL, NULL);
         expect(ret == 0, "case 8 should solve");
     }
 
@@ -266,7 +381,7 @@ int main(void)
         a[3] = (dl_anchor_entry_t){ 4, 0, 0, 0 };
         printf("\n--- case 9: all 4 anchors COINCIDENT (coordinates never set)\n");
         printf("    (this is what \"the anchors all sit at the origin\" looks like)\n");
-        run_case("coincident/all-at-origin", a, 4, 300, 400, 50, 0, 0);
+        run_case("coincident/all-at-origin", a, 4, 300, 400, 50, 0, 0, NULL, NULL);
     }
 
     /* ── Case 10: three anchors coincident, one elsewhere ──────────────── */
@@ -276,7 +391,7 @@ int main(void)
         a[2] = (dl_anchor_entry_t){ 3,    0,    0,    0 };
         a[3] = (dl_anchor_entry_t){ 4, 1000,    0,    0 };
         printf("\n--- case 10: 3 anchors COINCIDENT + 1 elsewhere\n");
-        run_case("coincident/3-at-one-point", a, 4, 300, 400, 50, 0, 0);
+        run_case("coincident/3-at-one-point", a, 4, 300, 400, 50, 0, 0, NULL, NULL);
     }
 
     /* ── Case 11: perfectly good anchors, but NULL measurements ────────── */
@@ -287,7 +402,7 @@ int main(void)
         a[3] = (dl_anchor_entry_t){ 4,    0, 1000,    0 };
         printf("\n--- case 11: 4 anchors, NULL TDOAs (all differences zero)\n");
         printf("    (mathematically the only fit is the centroid — rms ~ 0)\n");
-        run_case("square/null-tdoa", a, 4, 300, 400, 50, 3, 0);
+        run_case("square/null-tdoa", a, 4, 300, 400, 50, 3, 0, NULL, NULL);
     }
 
     /* ── Case 12/13: the slot-compensation error ─────────────────────────
@@ -310,11 +425,139 @@ int main(void)
         a[2] = (dl_anchor_entry_t){ 3, 1000, 1000,    0 };
         a[3] = (dl_anchor_entry_t){ 4,    0, 1000,    0 };
         printf("\n--- case 12: slot error, 10 cm of path per slot index\n");
-        run_case("slot-bias/10cm-per-slot", a, 4, 300, 400, 50, 2, 10.0f);
+        run_case("slot-bias/10cm-per-slot", a, 4, 300, 400, 50, 2, 10.0f, NULL, NULL);
 
         printf("\n--- case 13: slot error, 375 cm of path per slot index\n");
         printf("    (one slot at 20 ppm — the tag's single-cycle rate error)\n");
-        run_case("slot-bias/375cm-per-slot", a, 4, 300, 400, 50, 2, 375.0f);
+        run_case("slot-bias/375cm-per-slot", a, 4, 300, 400, 50, 2, 375.0f, NULL, NULL);
+    }
+
+    /* ── Case 14: FOUR anchors at DIFFERENT heights, tag below them ─────
+     *
+     * R7-M: this is the deployment the user described -- the anchors hang
+     * at different heights -- and it is the case the old rule threw away:
+     * "if (n < 5) use_2d = 1" made the solve 2D, so the height was the
+     * anchor plane (here 250 cm) instead of the measured 60 cm.
+     *
+     * Four anchors give three independent TDOAs for three unknowns: the
+     * system is exactly determined, which is the price of the extra
+     * height.  With perfect data the fit has to be exact. */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 280 };
+        a[3] = (dl_anchor_entry_t){ 4,   0, 300, 220 };
+        printf("\n--- case 14: 4 anchors at DIFFERENT heights, tag below\n");
+        printf("    (the old rule forced this to 2D: the height was the plane)\n");
+        int ret = run_case("3d/4-anchors-mixed-height", a, 4,
+                           130, 80, 60, 0, 0, &m, NULL);
+        expect(ret == 1, "case 14 should solve in 3D");
+        expect(m == DL_SOLVE_MODE_3D, "case 14 should be a 3D solve");
+    }
+
+    /* ── Case 15: FIVE anchors at different heights ────────────────────── */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 280 };
+        a[3] = (dl_anchor_entry_t){ 4,   0, 300, 220 };
+        a[4] = (dl_anchor_entry_t){ 5, 200, 150, 260 };
+        printf("\n--- case 15: 5 anchors at different heights, tag below\n");
+        int ret = run_case("3d/5-anchors-mixed-height", a, 5,
+                           130, 80, 60, 0, 0, &m, NULL);
+        expect(ret == 1, "case 15 should solve in 3D");
+        expect(m == DL_SOLVE_MODE_3D, "case 15 should be a 3D solve");
+    }
+
+    /* ── Case 16: COPLANAR anchors -- the height is a CONSTRAINT ────────
+     *
+     * Coplanar anchors cannot observe the height at all: the TDOA set of a
+     * tag at z is the same as the one of a tag at 2*z_plane - z, so a 3D
+     * solve would converge to one of the two mirror positions --
+     * confidently, with a small residual, and wrong.  The height is
+     * therefore constrained to the plane and the mode says so. */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 200 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 200 };
+        a[3] = (dl_anchor_entry_t){ 4,   0, 300, 200 };
+        printf("\n--- case 16: 4 COPLANAR anchors (all z = 200)\n");
+        int ret = run_case("2d/coplanar", a, 4, 130, 80, 60, 0, 0, &m, NULL);
+        expect(ret == 0, "case 16 should solve in the horizontal plane");
+        expect(m == DL_SOLVE_MODE_2D_COPLANAR,
+               "case 16 should be reported as coplanar");
+    }
+
+    /* ── Case 17: three distinct anchors -- 2D is all there is ─────────── */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 280 };
+        printf("\n--- case 17: 3 anchors at different heights\n");
+        printf("    (two TDOAs cannot place a tag in three dimensions)\n");
+        int ret = run_case("2d/3-anchors", a, 3, 130, 80, 60, 0, 0, &m, NULL);
+        expect(ret == 0, "case 17 should solve in the horizontal plane");
+        expect(m == DL_SOLVE_MODE_2D_FEW,
+               "case 17 should be reported as 'too few anchors'");
+    }
+
+    /* ── Case 18: nearly coplanar -- the 3D fit has to be REFUSED ────────
+     *
+     * The anchors are 15 cm apart in height, which is above the coplanar
+     * threshold, but they stand in a ten-metre room: the vertical
+     * direction of the fit is a hundred times weaker than the horizontal
+     * ones, and a 3D solve would be fitting noise.  The condition gate
+     * refuses it and the horizontal solve takes over -- and the mode says
+     * FALLBACK, which is the one case the field has to be able to see. */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,    0,    0, 200 };
+        a[1] = (dl_anchor_entry_t){ 2, 1000,    0, 205 };
+        a[2] = (dl_anchor_entry_t){ 3, 1000, 1000, 210 };
+        a[3] = (dl_anchor_entry_t){ 4,    0, 1000, 215 };
+        printf("\n--- case 18: 4 anchors, 15 cm of height spread in a 10 m room\n");
+        int ret = run_case("3d/nearly-coplanar", a, 4, 300, 400, 60, 0, 0, &m, NULL);
+        expect(ret == 0, "case 18 should still produce a position");
+        expect(m == DL_SOLVE_MODE_2D_FALLBACK,
+               "case 18 should fall back to the horizontal plane");
+    }
+
+    /* ── Case 19: what the change BUYS, measured ─────────────────────────
+     *
+     * The same five anchors, the same noise, the same tag -- once with the
+     * heights the deployment has (the anchors hang at different heights)
+     * and once with them flattened into one plane.  The flat run is what
+     * the old code did with every network of fewer than five anchors: the
+     * height was pinned to the plane of the anchors.
+     *
+     * The noise is the same in both runs (the generator is seeded from the
+     * anchor index), so the two errors differ only in the geometry. */
+    {
+        float e3_3d = 0.0f, e3_flat = 0.0f;
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 280 };
+        a[3] = (dl_anchor_entry_t){ 4,   0, 300, 220 };
+        a[4] = (dl_anchor_entry_t){ 5, 200, 150, 260 };
+        printf("\n--- case 19: the same network with and without height spread\n");
+        printf("    (5 cm of TDOA noise, tag 190 cm below the anchors)\n");
+        run_case("noise/3d-mixed-height", a, 5, 130, 80, 60, 4, 5.0f,
+                 NULL, &e3_3d);
+        a[0] = (dl_anchor_entry_t){ 1,   0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2, 400,   0, 250 };
+        a[2] = (dl_anchor_entry_t){ 3, 400, 300, 250 };
+        a[3] = (dl_anchor_entry_t){ 4,   0, 300, 250 };
+        a[4] = (dl_anchor_entry_t){ 5, 200, 150, 250 };
+        run_case("noise/2d-flat-plane", a, 5, 130, 80, 60, 4, 5.0f,
+                 NULL, &e3_flat);
+        printf("    3D error %.1f cm  vs  the pinned plane %.1f cm\n",
+               (double)e3_3d, (double)e3_flat);
+        expect(e3_3d < e3_flat,
+               "case 19: the 3D solve is closer than the pinned anchor plane");
     }
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);

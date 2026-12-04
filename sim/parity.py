@@ -159,6 +159,17 @@ def _checks():
          "shared/downlink/tdoa_solver.c", "PRIOR_W_MAX", 1),
         ("solver.CM_PER_DTU", solver.CM_PER_DTU,
          "shared/shared_data/shared_defines.h", "CM_PER_DTU_F", 1),
+        # R7-M: the two gates of the 3D solve.
+        ("solver.COPLANAR_DZ_CM", solver.COPLANAR_DZ_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_COPLANAR_DZ_CM", 1),
+        ("solver.COND_MAX", solver.COND_MAX,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_COND_MAX", 1),
+        ("solver.STEP_MAX_CM", solver.STEP_MAX_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_STEP_MAX_CM", 1),
+        ("solver.BACKTRACKS", solver.BACKTRACKS,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_BACKTRACKS", 1),
+        ("solver.GAIN_SQ", solver.GAIN_SQ,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_3D_GAIN_SQ", 1),
 
         # --- TDOA window (shared/shared_data/tdoa_window.h) ---------------- #
         ("sysmodel.TdoaWindow.N", TW.N,

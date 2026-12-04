@@ -26,7 +26,44 @@ COINCIDENT_CM = 10.0
 COND_MIN_RATIO = 0.010
 Z_INFO_MIN = 0.02
 
+# --- constants copied from downlink_protocol.h (R7-M) ------------------------
+COPLANAR_DZ_CM = 10.0      # DL_TDOA_COPLANAR_DZ_CM
+COND_MAX = 1000.0          # DL_TDOA_COND_MAX
+STEP_MAX_CM = 30.0         # DL_TDOA_STEP_MAX_CM
+BACKTRACKS = 6             # DL_TDOA_BACKTRACKS
+GAIN_SQ = 0.6              # DL_TDOA_3D_GAIN_SQ
+
+# The solve modes (R7-M) — the same numbers as DL_SOLVE_MODE_*.
+SOLVE_MODE_3D = 0
+SOLVE_MODE_2D_COPLANAR = 1
+SOLVE_MODE_2D_FEW = 2
+SOLVE_MODE_2D_FALLBACK = 3
+
 CM_PER_DTU = CM_PER_DTU_F
+
+# --- the solver policy (R7-M) ----------------------------------------------
+#
+# "r7m"   the current firmware: 3D by default, the horizontal plane only
+#          when the geometry does not allow a 3D fit.
+# "legacy" the rule the firmware used before R7-M: fewer than five anchors
+#          and the height was pinned to the anchor plane, whatever the
+#          anchors' heights were.
+#
+# The policy is a SWITCH so that the two can be run over the same fixed
+# scenarios and compared -- the shadow comparison (run.py --shadow).
+POLICY = "r7m"
+
+
+def set_policy(policy):
+    """Select the solver policy: "r7m" (current) or "legacy" (before R7-M)."""
+    global POLICY
+    if policy not in ("r7m", "legacy"):
+        raise ValueError("unknown solver policy: %r" % (policy,))
+    POLICY = policy
+
+
+def policy():
+    return POLICY
 
 
 class Anchor(object):
@@ -57,7 +94,7 @@ def _solve_3x3(H, g):
     x1 = (a * (g[1] * h22 - f * g[2])
           + g[0] * (f * gh - d * h22)
           + c * (d * g[2] - g[1] * gh)) * inv
-    x2 = (a * (e * g[2] - f * i)
+    x2 = (a * (e * g[2] - g[1] * i)
           + b * (g[1] * gh - d * g[2])
           + g[0] * (d * i - e * gh)) * inv
     return [x0, x1, x2]
@@ -72,88 +109,131 @@ def _solve_2x2(H, g):
              (H[0][0] * g[1] - g[0] * H[1][0]) * inv)]
 
 
+def _cond3_of(H):
+    """The spread between the pivots of the Cholesky factorisation of the 3x3
+    normal matrix (R7-M).  Mirrors cond3_of() in the C file."""
+    d1 = H[0][0]
+    if not (d1 > 0.0):
+        return 1e30
+    l21 = H[1][0] / d1
+    l31 = H[2][0] / d1
+    d2 = H[1][1] - l21 * l21 * d1
+    if not (d2 > 0.0):
+        return 1e30
+    l32 = (H[2][1] - l31 * l21 * d1) / d2
+    d3 = H[2][2] - l31 * l31 * d1 - l32 * l32 * d2
+    if not (d3 > 0.0):
+        return 1e30
+    mx = max(d1, d2, d3)
+    mn = min(d1, d2, d3)
+    return mx / mn
+
+
+def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
+    """One evaluation of the fit at the position (x, y, z).
+
+    Returns the normal matrix, the gradient, the residuals and the two
+    residual scales (plain and weighted).  Mirrors the accumulation block of
+    gn_solve() in the C file -- it is a function of its own there so that
+    the verdict can be taken at the FINAL position of the iteration and not
+    at the position of the last step.
+    """
+    H = [[0.0] * 3 for _ in range(3)]
+    g = [0.0, 0.0, 0.0]
+    res = [0.0] * DL_MAX_ANCHORS
+    rms = 0.0
+    weighted_rms = 0.0
+    used_count = 0
+
+    r = [0.0] * DL_MAX_ANCHORS
+    for k in range(n):
+        dx = x - anchors[k].x_cm
+        dy = y - anchors[k].y_cm
+        dz = z - anchors[k].z_cm
+        rk = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if rk < 1.0:
+            rk = 1.0
+        r[k] = rk
+
+    for k in range(1, n):
+        if weight[k] < 0.5:
+            continue
+        pred = r[k] - r[0]
+        res[k] = pred - tdoa_cm[k]
+        pw = prior_w[k] if prior_w is not None else 1.0
+        if not (pw > 0.0):
+            pw = 0.0
+        if pw <= 0.0:
+            weight[k] = 0.0
+            continue
+        w = weight[k]
+        we = w * pw
+        rms += res[k] * res[k]
+        weighted_rms += (res[k] * res[k]) * w
+        used_count += 1
+
+        dx0 = (x - anchors[0].x_cm) / r[0]
+        dy0 = (y - anchors[0].y_cm) / r[0]
+        dz0 = (z - anchors[0].z_cm) / r[0]
+        dxk = (x - anchors[k].x_cm) / r[k]
+        dyk = (y - anchors[k].y_cm) / r[k]
+        dzk = (z - anchors[k].z_cm) / r[k]
+
+        J0 = dxk - dx0
+        J1 = dyk - dy0
+        J2 = dzk - dz0
+
+        H[0][0] += J0 * J0 * we
+        H[0][1] += J0 * J1 * we
+        H[0][2] += J0 * J2 * we
+        H[1][1] += J1 * J1 * we
+        H[1][2] += J1 * J2 * we
+        H[2][2] += J2 * J2 * we
+        g[0] -= J0 * res[k] * we
+        g[1] -= J1 * res[k] * we
+        g[2] -= J2 * res[k] * we
+
+    H[1][0] = H[0][1]
+    H[2][0] = H[0][2]
+    H[2][1] = H[1][2]
+
+    denom = float(used_count - 1) if used_count > 0 else 1.0
+    return {
+        "H": H, "g": g, "res": res,
+        "rms": math.sqrt(rms / denom),
+        "w_rms": math.sqrt(weighted_rms / denom),
+        "used": used_count,
+    }
+
+
 def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
-    """One Gauss-Newton run.  Returns None on a singular/ill-conditioned fit."""
+    """One Gauss-Newton run.  Returns None on a singular/ill-conditioned fit.
+
+    R7-M: the 3D branch got a TRUST REGION and a BACKTRACKING LINE SEARCH.
+    The vertical direction of a TDOA system is weak whenever the anchors
+    hang at similar heights -- and a weak direction turns the Gauss-Newton
+    step into a wild excursion: the measured iteration jumped from z = 62 cm
+    (the right answer) to z = 341, then to -61, then to 1486 cm, and the
+    fit got worse at every step.  The step is now capped, and a step that
+    does not improve the residual is halved and tried again; a step that
+    cannot improve it at all ends the iteration.  The fit therefore never
+    gets worse than the seed it started from.
+    """
     n = num_anchors
     x, y, z = x0, y0, z0
-    last_z_info = 0.0
     weight = [1.0] * DL_MAX_ANCHORS
     prev_rms = 1e9
     diverge_count = 0
     last_step_singular = False
-    cond_ratio = 1.0
-    Hlast = [[0.0] * 3 for _ in range(3)]
 
     for it in range(MAX_ITER):
-        H = [[0.0] * 3 for _ in range(3)]
-        g = [0.0, 0.0, 0.0]
-        res = [0.0] * DL_MAX_ANCHORS
-        rms = 0.0
-        weighted_rms = 0.0
-        used_count = 0
-
-        r = [0.0] * DL_MAX_ANCHORS
-        for k in range(n):
-            dx = x - anchors[k].x_cm
-            dy = y - anchors[k].y_cm
-            dz = z - anchors[k].z_cm
-            rk = math.sqrt(dx * dx + dy * dy + dz * dz)
-            if rk < 1.0:
-                rk = 1.0
-            r[k] = rk
-
-        for k in range(1, n):
-            if weight[k] < 0.5:
-                continue
-            pred = r[k] - r[0]
-            res[k] = pred - tdoa_cm[k]
-            pw = prior_w[k] if prior_w is not None else 1.0
-            if not (pw > 0.0):
-                pw = 0.0
-            if pw <= 0.0:
-                weight[k] = 0.0
-                continue
-            w = weight[k]
-            we = w * pw
-            rms += res[k] * res[k]
-            weighted_rms += (res[k] * res[k]) * w
-            used_count += 1
-
-            dx0 = (x - anchors[0].x_cm) / r[0]
-            dy0 = (y - anchors[0].y_cm) / r[0]
-            dz0 = (z - anchors[0].z_cm) / r[0]
-            dxk = (x - anchors[k].x_cm) / r[k]
-            dyk = (y - anchors[k].y_cm) / r[k]
-            dzk = (z - anchors[k].z_cm) / r[k]
-
-            J0 = dxk - dx0
-            J1 = dyk - dy0
-            J2 = dzk - dz0
-
-            H[0][0] += J0 * J0 * we
-            H[0][1] += J0 * J1 * we
-            H[0][2] += J0 * J2 * we
-            H[1][1] += J1 * J1 * we
-            H[1][2] += J1 * J2 * we
-            H[2][2] += J2 * J2 * we
-            g[0] -= J0 * res[k] * we
-            g[1] -= J1 * res[k] * we
-            g[2] -= J2 * res[k] * we
-
-        H[1][0] = H[0][1]
-        H[2][0] = H[0][2]
-        H[2][1] = H[1][2]
-
-        for rr in range(3):
-            for cc in range(3):
-                Hlast[rr][cc] = H[rr][cc]
-
-        tr = H[0][0] + H[1][1] + H[2][2]
-        last_z_info = (H[2][2] / tr) if tr > 0.0 else 0.0
-
-        denom = float(used_count - 1) if used_count > 0 else 1.0
-        rms = math.sqrt(rms / denom)
-        w_rms = math.sqrt(weighted_rms / denom)
+        ev = _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z)
+        H = ev["H"]
+        g = ev["g"]
+        res = ev["res"]
+        rms = ev["rms"]
+        w_rms = ev["w_rms"]
+        used_count = ev["used"]
 
         # outlier rejection
         if it > 0 and used_count >= 3:
@@ -203,12 +283,32 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             if math.sqrt(dx * dx + dy * dy) < CONV_THRESH:
                 break
         else:
-            H2 = [row[:] for row in H]
-            g2 = g[:]
-            delta = _solve_3x3(H2, g2)
+            delta = _solve_3x3([row[:] for row in H], g[:])
             if delta is None:
                 return None
             delta = [d * damp for d in delta]
+
+            # trust region: a step may not carry the tag further than
+            # STEP_MAX_CM in one go
+            ln = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
+            if ln > STEP_MAX_CM and ln > 0.0:
+                sc = STEP_MAX_CM / ln
+                delta = [d * sc for d in delta]
+
+            # backtracking: the step is only taken if it improves the fit
+            step_ok = False
+            for _bt in range(BACKTRACKS):
+                trial = _gn_eval(anchors, tdoa_cm, n, prior_w, weight,
+                                 x + delta[0], y + delta[1], z + delta[2])
+                if trial["w_rms"] <= w_rms:
+                    step_ok = True
+                    break
+                delta = [d * 0.5 for d in delta]
+            if not step_ok:
+                # no step improves the fit -- the iteration is at a local
+                # minimum and must not wander off it
+                break
+
             x += delta[0]
             y += delta[1]
             z += delta[2]
@@ -217,17 +317,34 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
 
         prev_rms = w_rms
 
-    tr = Hlast[0][0] + Hlast[1][1]
+    # ── The verdict on the geometry, taken at the FINAL position ──────────
+    #
+    # The old code judged the matrix of the LAST STEP, which is the matrix
+    # of the position BEFORE that step.  A 3D iteration that took a wild
+    # step therefore published a position that no verdict had ever been
+    # taken on.  The evaluation is repeated here, at the position that is
+    # actually published.
+    ev = _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z)
+    Hlast = ev["H"]
+    tr = Hlast[0][0] + Hlast[1][1] + Hlast[2][2]
+    last_z_info = (Hlast[2][2] / tr) if tr > 0.0 else 0.0
+
+    tr2 = Hlast[0][0] + Hlast[1][1]
     det = Hlast[0][0] * Hlast[1][1] - Hlast[0][1] * Hlast[1][0]
-    disc = tr * tr - 4.0 * det
+    disc = tr2 * tr2 - 4.0 * det
     if disc < 0.0:
         disc = 0.0
-    lmin = 0.5 * (tr - math.sqrt(disc))
-    cond_ratio = (lmin / tr) if tr > 1e-12 else 0.0
+    lmin = 0.5 * (tr2 - math.sqrt(disc))
+    cond_ratio = (lmin / tr2) if tr2 > 1e-12 else 0.0
 
     if last_step_singular:
         return None
     if cond_ratio < COND_MIN_RATIO:
+        return None
+    # R7-M: the 3D attempt is refused when the whole matrix is badly
+    # conditioned.  The horizontal attempt takes over.
+    cond3 = _cond3_of(Hlast)
+    if not use_2d and POLICY == "r7m" and cond3 > COND_MAX:
         return None
 
     clean = 0
@@ -236,8 +353,8 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             clean += 1
 
     return {
-        "x": x, "y": y, "z": z, "rms": prev_rms,
-        "n_used": clean, "z_info": last_z_info,
+        "x": x, "y": y, "z": z, "rms": ev["w_rms"],
+        "n_used": clean, "z_info": last_z_info, "cond3": cond3,
     }
 
 
@@ -335,6 +452,7 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
     if n_distinct < 3:
         return None, -1
     use_2d = 1 if n_distinct < 4 else 0
+    few_anchors = use_2d
 
     spread = 0.0
     for k in range(n):
@@ -346,43 +464,113 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
             if d > spread:
                 spread = d
 
-    if n < 5:
+    # R7-M: 3D by default.  The rule the firmware used before ("fewer than
+    # five anchors -> the horizontal plane") threw the height away in every
+    # network of four anchors, and the deployment hangs the anchors at
+    # DIFFERENT heights -- so the height is real information there.
+    #
+    # What is left of the old rule is the geometric necessity (a 3D fit
+    # needs four distinct anchors, see above) and the coplanarity: anchors
+    # that all stand at the same height cannot observe the height at all,
+    # so there the height is CONSTRAINED to their plane.
+    coplanar = False
+    dz_spread = 0.0
+    zmin = zmax = anchors[0].z_cm
+    for k in range(1, n):
+        az = anchors[k].z_cm
+        if az < zmin:
+            zmin = az
+        if az > zmax:
+            zmax = az
+    dz_spread = zmax - zmin
+    coplanar = dz_spread < COPLANAR_DZ_CM
+    if POLICY == "legacy":
+        if n < 5:
+            use_2d = 1
+    elif coplanar:
         use_2d = 1
 
-    bx = by = bz = br = 0.0
-    have = False
-    used_2d = use_2d
-    attempts = 1 if use_2d else 2
-    bn = 0
-
-    for attempt in range(attempts):
-        if have:
-            break
-        try_2d = use_2d or (attempt > 0)
-
+    # ── The multi-start ──────────────────────────────────────────────────
+    #
+    # Two starts per branch: the previous solution and the centroid of the
+    # anchors.  The start with the smaller residual wins.
+    def _attempt(try_2d):
+        best = None
+        starts = []
         if seed_valid:
-            sz_seed = cz if try_2d else seed_z
-            r = gn_solve(anchors, tdoa_cm, n, try_2d,
-                         seed_x, seed_y, sz_seed, prior_n)
-            if r is not None and _z_result_usable(try_2d, r["z_info"]):
-                bx, by, bz, br, bn = r["x"], r["y"], r["z"], r["rms"], r["n_used"]
-                have = True
-                used_2d = try_2d
+            # In the horizontal solve the height is FIXED at the anchor
+            # plane, so it is seeded with cz and not with the previous
+            # height: the residuals and the reported height then agree.
+            starts.append((seed_x, seed_y, cz if try_2d else seed_z))
+        starts.append((cx, cy, cz))
+        for (sx, sy, sz) in starts:
+            r = gn_solve(anchors, tdoa_cm, n, try_2d, sx, sy, sz, prior_n)
+            if r is None:
+                continue
+            if not _z_result_usable(try_2d, r["z_info"]):
+                continue
+            if best is None or r["rms"] < best["rms"]:
+                best = r
+        return best
 
-        r = gn_solve(anchors, tdoa_cm, n, try_2d, cx, cy, cz, prior_n)
-        if r is not None and _z_result_usable(try_2d, r["z_info"]):
-            if (not have) or r["rms"] < br:
-                bx, by, bz, br, bn = r["x"], r["y"], r["z"], r["rms"], r["n_used"]
-                have = True
-                used_2d = try_2d
+    used_2d = True
+    best = None
+    if use_2d:
+        # coplanar anchors, or too few of them for a 3D fit
+        best = _attempt(1)
+    elif POLICY == "legacy":
+        # the rule of before R7-M: the 3D attempt first, the horizontal one
+        # only when the 3D one could not produce an answer
+        best = _attempt(0)
+        used_2d = False
+        if best is None:
+            best = _attempt(1)
+            used_2d = True
+    else:
+        # R7-M: the 3D attempt AND the horizontal reference are both run.
+        # The height is only published when the 3D fit explains the data
+        # clearly better than the "the height is the plane of the anchors"
+        # hypothesis -- otherwise the height was not observed, it was
+        # assumed, and the assumption is published as a fallback.
+        r3 = _attempt(0)
+        r2 = _attempt(1)
+        if r3 is not None and r2 is not None:
+            if r3["rms"] * r3["rms"] <= GAIN_SQ * r2["rms"] * r2["rms"] + 0.25:
+                best = r3
+                used_2d = False
+            else:
+                best = r2
+                used_2d = True
+        elif r3 is not None:
+            best = r3
+            used_2d = False
+        else:
+            best = r2
+            used_2d = True
 
-    if not have:
+    if best is None:
         return None, -1
+
+    bx, by, bz, br, bn = best["x"], best["y"], best["z"], best["rms"], best["n_used"]
     if not (br >= 0.0) or not (br <= spread):
         return None, -1
 
     z_valid = 0 if used_2d else 1
     z = cz if used_2d else bz
+
+    # Which branch produced the answer (R7-M).
+    if not used_2d:
+        mode = SOLVE_MODE_3D
+    elif not use_2d:
+        mode = SOLVE_MODE_2D_FALLBACK
+    elif few_anchors:
+        mode = SOLVE_MODE_2D_FEW
+    elif coplanar:
+        mode = SOLVE_MODE_2D_COPLANAR
+    else:
+        # Only reachable under the "legacy" policy: the height was thrown
+        # away by the old "fewer than five anchors" rule.
+        mode = SOLVE_MODE_2D_FALLBACK
 
     return {
         "x_cm": bx, "y_cm": by, "z_cm": z,
@@ -393,6 +581,9 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
         # anchor centroid (cz) and is NOT observable
         "used_2d": (1 if used_2d else 0),
         "n_distinct": n_distinct,
+        "mode": mode,
+        "dz_spread": dz_spread,
+        "coplanar": (1 if coplanar else 0),
     }, (1 if z_valid else 0)
 
 

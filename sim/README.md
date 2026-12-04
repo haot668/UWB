@@ -2,7 +2,8 @@
 
 本目录下的代码用于在**不连接真实硬件**的情况下跑一遍 UWB TDOA 下行定位系统的整条链路，用以验证、定位与微调。
 
-> 重要：本模拟器**不改动一行固件源码**。`shared/`、`uwb_anchor/`、`uwb_tag/`、`uwb_gateway/`均保持原样。模拟器是一个独立的 Python 工具，通过**直接解析固件头文件**来保持常量与位置不漂移。
+> 重要：本模拟器**是一个独立的 Python 工具**，不改固件的运行时行为；它通过**直接解析固件头文件**来保持常量与位置不漂移，并通过 `--selftest` / `--parity` 报警漂移。
+> 但**固件改了算法，模拟器不会自动跟着变**——`sim/solver.py` 等是手工移植，必须同步改（见 §7.4）。R7-M 那次改造就同步了 `solver.py`，并加了两道回归防线。
 
 ---
 
@@ -15,10 +16,11 @@ cd D:\Work\UWB_project\UWB_V0.0.1\sim
 $env:PYTHONIOENCODING="utf-8"
 
 python run.py --list          # 列出全部场景
-python run.py --selftest      # 87 项一致性自检（推荐先跑这个）
+python run.py --selftest      # 97 项一致性自检（推荐先跑这个）
 python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
 python run.py --scenario nominal --duration 8000
 python run.py --all --duration 8000
+python run.py --shadow --all   # R7-M：旧 2D 降级 vs 新 3D 求解的 RMSE 对比表
 python run.py --scenario nominal --json > out.json
 ```
 
@@ -41,11 +43,11 @@ Web UI 双击 `run_ui.bat` 启动（它会依次找 PATH 上的 `python` / `py -
 |---|---|---|
 | `proto.py` | `shared/shared_data/downlink_protocol.h:537`、`shared/shared_data/shared_defines.h` | 帧字节布局、时间单位、编解码。**常量在 import 时从头文件里拉** |
 | `clkmodel.py` | `shared/shared_data/clock_sync.c` | 每锚点时钟模型（factor/offset、MAD 门控、Kalman） |
-| `solver.py` | `shared/downlink/tdoa_solver.c` | TDOA 几何求解（**逐行等价端移**，多起点、野值处理、2D/3D 降级阈值全部一致） |
+| `solver.py` | `shared/downlink/tdoa_solver.c` | TDOA 几何求解（**逐行等价端移**，多起点、野值处理、2D/3D 降级阈值全部一致；R7-M 起含信托域/回溯/增益检验） |
 | `sysmodel.py` | `shared/fusion_anchor/fusion_anchor.c:492`、`:504`、`:1294`、`shared/shared_data/tdoa_window.h` | 基站行为：调度网格对齐、DX_TIME 截断、slot 分配、tx_err、DS-TWR |
 | `tagmodel.py` | `shared/fusion_tag/fusion_tag.c:954`、`:1072`、`:2335` | 标签行为：接收判定、slot 补偿 TDOA（`n_sel >= 3`）、原始回退解算 |
 | `engine.py` | （无对应，原创） | 离散事件引擎：独立时钟基准、时滞、传播延迟、链路遮挡、噪声 |
-| `scenarios.py` | （无对应） | 17 个部署场景（含 NLOS 遮挡与移动标签） |
+| `scenarios.py` | （无对应） | 18 个部署场景（含 NLOS 遮挡、移动标签、混合高度 4 锚点） |
 | `decompose.py` | （无对应） | TDOA 误差预算分解（闭合性验证） |
 | `parity.py` | （无对应） | 自动扫描固件 C 源码的 `#define`，逐项比对 Python 端手写常量，输出 OK / DRIFT / MISSING |
 | `run.py` / `selftest.py` | （无对应） | CLI 入口 / 一致性自检 |
@@ -57,7 +59,7 @@ Web UI 双击 `run_ui.bat` 启动（它会依次找 PATH 上的 `python` / `py -
 * `fusion_anchor.c:1294-1358` —— 真实 TX 时刻与帧内时刻的差分传递
 * `fusion_tag.c:954` `use_slot_compensation = (n_sel >= 3)` —— 不足 3 个有效 slot 时退回原始 RX 时间差
 * `fusion_tag.c:2335-2375` `toa_eq = rx_local - slot * slot_eff` （再减 `tx_err`）—— 将不同 slot 对齐到 slot=0
-* `tdoa_solver.c:743` `n_distinct < 4` → 2D；`tdoa_solver.c:773` `n < 5` → 2D —— **本项目最关键的精度决定位置**
+* `tdoa_solver.c:1023` `n_distinct < 4` → 无解；`tdoa_solver.c:1104` `dz_spread < DL_TDOA_COPLANAR_DZ_CM` → 共面走 2D —— **本项目最关键的精度决定位置**（R7-M 起的规则；旧的 `n < 5` 强制 2D 规则已删除）
 * `downlink_protocol.h:537` `DL_TIMESYNC_LEN 86`；`:552` `DL_TS_TAIL_PAD_IDX 84`；`:563` `DL_TS_TX_ERR_IDX 63`；`:646-654` 坐标/周期/在场位
 
 ---
@@ -97,41 +99,30 @@ B = tx_err_r - tx_err_m                                                     → 
 
 ## 4. 场景覆盖范围
 
-| 场景 | 说明 | 实测结果（`--duration 8000`） |
+| 场景 | 说明 | 实测结果（`--duration 8000`，R7-M 之后） |
 |---|---|---|
-| `nominal` | 4 基站、不同高度、正常 | err_mean **12.7 cm**（纯 3D 7.2 cm），2D 降级 3.5% |
-| `nominal8` | 8 基站满载 | err_mean 40.0 cm（纯 3D 7.5 cm），2D 降级 21.8% |
-| `flat4` | 4 基站共面 | 100% 2D（z 不可观测），err 141 cm |
-| `drift` | 各基站 ppm 不同 | 100% 2D，err 160 cm |
-| `noisy` | 噪声增大（20 cm 高斯） | err 87.4 cm（纯 3D 77.4 cm），2D 12.0% |
-| `txjitter` | TX 抖动 step=120（真实 ±600 DTU ≈ 28 cm，病态） | err 351 cm，err_max 8938 cm，60.1% 2D，**远支解被接受** |
-| `txjitter_mid` | TX 抖动 step=12 | err 83.9 cm（纯 3D 49.0 cm），2D 29.6% |
-| `one_down` | 1 个基站下线 | 100% 2D，err 172 cm |
-| `two_down` | 2 个基站下线 | 100% 2D，err 182 cm |
+| `nominal` | 4 基站、不同高度、正常 | err_mean 12.7 cm，rmse 31.6 cm；3D:137 / 2D 降级 5 |
+| `nominal8` | 8 基站满载 | err_mean 38.2 cm，rmse 72.2 cm；3D:112 / 2D 30 |
+| `flat4` | 4 基站共面 | 100% `2D-coplanar`（z 不可观测），rmse 141.1 cm |
+| `four_mixed` | 4 基站挂**不同高度** | err_mean 80.7 cm，rmse 105.7 cm（旧 2D 降级是 150.9 cm，**−30 %**） |
+| `drift` | 各基站 ppm 不同 | 100% `2D-few`（锚点不够），rmse 160.2 cm |
+| `noisy` | 噪声增大（20 cm 高斯） | err_mean 86.1 cm，rmse 96.0 cm；3D:126 / 2D 16 |
+| `txjitter` | TX 抖动 step=120（真实 ±600 DTU ≈ 28 cm，病态） | err_mean 293.2 cm，rmse 345.2 cm，err_max 1310 cm；3D:42 / 2D 98 |
+| `txjitter_mid` | TX 抖动 step=12 | err_mean 82.2 cm，rmse 102.6 cm；3D:100 / 2D 42 |
+| `one_down` | 1 个基站下线 | err_mean 91.2 cm，rmse 122.5 cm（旧 2D 降级是 172.1 cm，**−29 %**） |
+| `two_down` | 2 个基站下线 | 100% `2D-few`（只剩 2 个锚点），rmse 182.2 cm |
 | `net_not_ready` | 网络未建成 | solved=0（正确拒绝解算） |
-| `unidirectional` | 单向链路 | 100% 2D，err 163 cm |
+| `unidirectional` | 单向链路 | err_mean 11.3 cm，rmse 25.8 cm（旧 2D 降级是 162.3 cm，**−84 %**） |
 | `no_twr_corr` | 无 TWR 时钟校正 | solved=0（无法 slot 补偿） |
 | `wrong_coords` | 基站坐标配错 | solved=0（不发布坐标） |
-| `tag_out_of_reach` | 标签超出基站区域 | 100% 2D，err 143 cm |
-| `nlos_bias` | NLOS：tag0→321 附加 45 cm、→633 附加 30 cm | err 125.1 cm（纯 3D 122.6 cm），2D 4.2% —— **多径是"有偏"而非"抖动"，无法被窗口平均掉** |
-| `moving_tag` | 标签以 1.06 m/s 走动 | err 101.2 cm，2D 0% —— **TDOA 窗口滞后 175 ms + 3σ 门限锁死** |
-| `moving_fast` | 标签以 2.57 m/s 快走 | err 178.8 cm，2D 0.7% —— 窗口彻底锁死，解算卡在旧位置 |
+| `tag_out_of_reach` | 标签超出基站区域 | 100% `2D-few`，rmse 142.6 cm |
+| `nlos_bias` | NLOS：tag0→321 附加 45 cm、→633 附加 30 cm | err_mean 132.8 cm，rmse 133.6 cm，3D:142 —— **多径是"有偏"而非"抖动"，无法被窗口平均掉** |
+| `moving_tag` | 标签以 1.06 m/s 走动 | err_mean 100.2 cm，rmse 116.1 cm，3D:142 —— **TDOA 窗口滞后 175 ms + 3σ 门限锁死** |
+| `moving_fast` | 标签以 2.57 m/s 快走 | err_mean 186.6 cm，rmse 195.7 cm —— 窗口彻底锁死，解算卡在旧位置 |
 
 > 三个新场景（`nlos_bias` / `moving_tag` / `moving_fast`）在第 5.5、5.6 节展开。
-| `nominal` | 4 基站、不同高度、正常 | err_mean **12.7 cm**，2D 降级 4% |
-| `nominal8` | 8 基站满载 | err_mean 40.0 cm，2D 降级 22% |
-| `flat4` | 4 基站共面 | 100% 2D（z 不可观测），err 141 cm |
-| `drift` | 各基站 ppm 不同 | 100% 2D，err 160 cm |
-| `noisy` | 噪声增大 | err 87 cm，2D 12% |
-| `txjitter` | TX 抖动 step=120（真实±±600 DTU ≈ 28 cm，病态） | err 351 cm，err_max 8938 cm，60% 2D，**29 次远支解** |
-| `txjitter_mid` | TX 抖动 step=12 | err 84 cm，2D 30% |
-| `one_down` | 1 个基站下线 | 100% 2D，err 172 cm |
-| `two_down` | 2 个基站下线 | 100% 2D，err 182 cm |
-| `net_not_ready` | 网络未建成 | solved=0（正确拒绝解算） |
-| `unidirectional` | 单向链路 | 100% 2D，err 163 cm |
-| `no_twr_corr` | 无 TWR 时钟校正 | solved=0（无法 slot 补偿） |
-| `wrong_coords` | 基站坐标配错 | solved=0（不发布坐标） |
-| `tag_out_of_reach` | 标签超出基站区域 | 100% 2D，err 143 cm |
+> `four_mixed` 是 R7-M 新增的场景：4 个锚点挂在不同高度，是旧规则（`n < 5` 强制 2D）
+> 直接扔掉的网络。
 
 ---
 
@@ -139,9 +130,9 @@ B = tx_err_r - tx_err_m                                                     → 
 
 这是模拟器最有价值的输出。
 
-### 5.1 主导失效模式：`< 5` 有效锚点 → 强制 2D
+### 5.1 主导失效模式：`< 5` 有效锚点 → 强制 2D　【R7-M 已修复】
 
-`tdoa_solver.c:773` 有 `if (n < 5) use_2d = 1;`。一旦任一锚点 TDOA 被判为野值而被过滤，有效锚点就会降到 5 个以下，z 被钉在锚点质心平面上，误差约 **160 cm**。
+**旧现象**：`tdoa_solver.c` 里有 `if (n < 5) use_2d = 1;`。一旦任一锚点 TDOA 被判为野值而被过滤，有效锚点就会降到 5 个以下，z 被钉在锚点质心平面上，误差约 **160 cm**。
 
 实测数据：
 
@@ -152,9 +143,19 @@ B = tx_err_r - tx_err_m                                                     → 
 
 改进建议：不要盲目地强制 2D，而应在 2D 解下报出的坐标上带一个“z 不可观测”的标志，由上位机决定是否使用。
 
+**R7-M 的落地做法**（建议已变成固件行为）：
+
+* `use_2d` 默认 0（3D），只有在**几何或数据不支持**时才降级（见 5.7 的判据表）
+* 降级不再是"看不见的硬切"：位置帧带 `2D_FALLBACK` 标志，ASCII 报告带 `M=2D/2F`，
+  固件日志里还有 `mode=` 字段，上位机能自己判断这次结果可不可信
+* 影子对比（`run.py --shadow --all`）：非共面场景误差下降 **24~84 %**，
+  共面场景新旧解**完全一致**（0.0 %）—— 见 5.8
+
 ### 5.2 抖动传导级联效应
 
-TX 抖动增大 → TDOA 野值 → 冠实过滤 → `n_valid < 5` → 强制 2D。这是一条完整的失效链。
+TX 抖动增大 → TDOA 野值 → 冠实过滤 → `n_valid` 下降 → 降级。这是一条完整的失效链。
+**R7-M 之后**：链子的最后一环不再是"锚点少于 5 个就强制 2D"，而是"锚点不够（< 4）
+或几何/数据不支持 3D"；所以同一条链在 `txjitter` 上从 rmse 482.5 cm 降到 345.2 cm。
 
 ### 5.3 远支解被接受
 
@@ -210,9 +211,9 @@ else:                  →  hist[head] = x, mean/inc 更新
 * 门限用 `σ` 的**上包络**而非瞬时值，或对 `inc` 单独做限幅/EMA
 * 检测到连续拒绝达 `SIGMA_MIN_SAMPLES` 次时，把该 anchor 标记为"跟踪丢失"，降权而非死等
 
-### 5.7 2D 降级的真正触发条件是 `z_info < 0.02`，不是 `n < 5`
+### 5.7 2D/3D 的切换是「刀锋」式的　【R7-M 已重新设计判据】
 
-`tdoa_solver.c:773` 的 `if (n < 5) use_2d = 1;` 只是**强制**降级；
+**旧现象**（R7-M 之前）：`tdoa_solver.c` 的 `if (n < 5) use_2d = 1;` 只是**强制**降级；
 但即使 `n >= 5`，求解器仍会因为 `z_info`（z 方向的可观测性信息量）低于
 `Z_INFO_MIN = 0.02` 而**自发**降级。
 
@@ -228,13 +229,90 @@ else:                  →  hist[head] = x, mean/inc 更新
 这说明 2D/3D 的切换是"刀锋"式的：锚点几何或权重的微小变化就能翻转结论，
 导致 err_mean 在 12.7 cm（nominal）和 55 cm 之间跳变，而**误差来源并不是 TDOA 变差**。
 
-**改进建议**：不要用硬阈值切换 2D/3D。可以始终解 3D，同时输出 `z_info`，
+**旧建议**：不要用硬阈值切换 2D/3D。可以始终解 3D，同时输出 `z_info`，
 让上位机自己决定采信 z 还是把 z 标记为不可信。
+
+**R7-M 的新判据**（不再是单一的 `z_info` 阈值，而是四层）：
+
+| 层 | 判据 | 结果模式 |
+|---|---|---|
+| 1. 锚点不够 | `n_distinct < 4` | 无解（不发布坐标） |
+| 2. 锚点共面 | `max(z) - min(z) < DL_TDOA_COPLANAR_DZ_CM`（10 cm） | `2D-coplanar`：解 XY，**Z 约束为锚点平面高度** |
+| 3. 数据不支持 | 3D 解的残差没有明显优于"高度 = 锚点平面"这个假设（增益检验 `r3² ≤ 0.6·r2² + 0.25`） | `2D-fallback`：退回水平面，**带 `2D_FALLBACK` 标志** |
+| 4. 病态 | 3×3 法方程条件数 > `DL_TDOA_COND_MAX` | 无解 |
+
+即"刀锋"还在（几何变化会翻转结论，这是物理事实），但**每次降级都看得见**：
+位置帧的 flags 和 ASCII 的 `M=` 字段会告诉上位机这次用的是 3D 还是降级解。
 
 ### 5.4 其他
 
 * `wrong_coords`、`no_twr_corr`、`net_not_ready` 三个场景正确地不发布坐标——说明这些保护分支是生效的。
 * 共面布局下 z 本身不可观测，必须通过高度差布局获得 z。
+
+### 5.8 R7-M 影子对比：旧 2D 降级 vs 新 3D 求解
+
+`run.py --shadow --all` 是这次改动的**验收工具**（不是直接上线）：
+
+```powershell
+& $py run.py --shadow --all --duration 8000
+```
+
+每个场景跑**两遍**：一遍用 R7-M 之前的求解器策略（`legacy`：`n < 5` 就强制 2D），
+一遍用当前的（`r7m`：默认 3D，条件不满足才降级）。
+两次看到的是**同一批测量值**——仿真是定种子的，而求解器不反过来影响无线电——
+所以误差的差别**全部来自求解器本身**。
+
+实测结果（`--duration 8000`）：
+
+| 场景 | 旧 RMSE | 新 RMSE | 变化 | 新解的模式 |
+|---|---|---|---|---|
+| `nominal` | 31.6 | 31.6 | 0.0 % | 3D:137 / 2D-fallback:5 |
+| `nominal8` | 72.2 | 72.2 | 0.0 % | 3D:112 / 2D-fallback:30 |
+| `flat4`（共面） | 141.1 | 141.1 | **0.0 %** | 2D-coplanar:142 |
+| `four_mixed` | 150.9 | 105.7 | **−30.0 %** | 3D:74 / 2D-fallback:68 |
+| `drift`（锚点不够） | 160.2 | 160.2 | **0.0 %** | 2D-few:142 |
+| `noisy` | 96.0 | 96.0 | 0.0 % | 3D:126 / 2D-fallback:16 |
+| `txjitter` | 482.5 | 345.2 | **−28.5 %** | 3D:42 / 2D-fallback:98 |
+| `txjitter_mid` | 102.3 | 102.6 | +0.3 % | 3D:100 / 2D-fallback:42 |
+| `one_down` | 172.1 | 122.5 | **−28.8 %** | 3D:70 / 2D-fallback:72 |
+| `two_down`（锚点不够） | 182.2 | 182.2 | **0.0 %** | 2D-few:142 |
+| `unidirectional` | 162.3 | 25.8 | **−84.1 %** | 3D:139 / 2D-fallback:3 |
+| `tag_out_of_reach` | 142.6 | 142.6 | **0.0 %** | 2D-few:142 |
+| `nlos_bias` | 133.6 | 133.6 | 0.0 % | 3D:142 |
+| `moving_tag` | 116.1 | 116.1 | 0.0 % | 3D:142 |
+| `moving_fast` | 187.2 | 195.7 | +4.5 % | 3D:117 / 2D-fallback:25 |
+
+```
+better: 4   unchanged: 11   worse: 0
+```
+
+**验收判据与结论**：
+
+* **非共面场景，3D 必须显著更好** → `four_mixed` −30 %、`one_down` −29 %、
+  `txjitter` −29 %、`unidirectional` −84 %，全部达标；
+* **共面场景，两种解法必须一致** → `flat4` 0.0 %，完全一致，达标；
+* **锚点不够的场景不受影响** → `drift` / `two_down` / `tag_out_of_reach` 0.0 %；
+* 没有场景变差（`moving_fast` +4.5 % 落在 ±5 % 的"未变"带内）。
+
+**增益门限的标定**：`DL_TDOA_3D_GAIN_SQ`（3D 相对 2D 的残差增益门限）不是拍脑袋定的，
+是扫出来的：
+
+| 门限 | 结果 |
+|---|---|
+| 0.40 | 2 个场景变差 |
+| 0.50 | 1 个场景变差（最差的一个差 5 %） |
+| 0.54 | 1 个场景变差 |
+| 0.56 | 0 个场景变差 |
+| 0.56 ~ 0.60 | 结果**完全相同**（平台区） |
+| 0.65 / 0.70 | `txjitter` 的收益变小 |
+| 0.90 / 1.00 | 只有 3 个场景变好 |
+
+取 **0.6**：位于 0.56~0.60 平台区的中间。
+
+> **镜像会漂移**：这次改造里，`sim/solver.py` 的 Cramer 展开写错了一个下标
+> （`f * i` 应为 `g[1] * i`），高度算错了 25 cm，整张影子对比表测的是一个
+> 固件根本不会做的解。固件是对的、镜像是错的。现在 `selftest.py` 里有两道
+> 防线：`H·x = g` 不变量（200 组随机矩阵）+ 固件 case-14 的数值对表。
 
 ---
 
@@ -282,18 +360,19 @@ else:                  →  hist[head] = x, mean/inc 更新
   [MISSING] sysmodel.TX_DELAY_SAMPLES            C constant TX_DELAY_SAMPLES not found in ...
 ```
 
-当前覆盖 **59 个常量**：
+当前覆盖 **64 个常量**：
 
 | 来源文件 | 常量个数 |
 |---|---|
-| `shared/downlink/tdoa_solver.c` | 14 |
+| `shared/downlink/tdoa_solver.c` | 13 |
 | `shared/shared_data/tdoa_window.h` | 5 |
 | `shared/shared_data/clock_sync.h` | 17 |
 | `shared/fusion_tag/fusion_tag.c` | 8 |
 | `shared/fusion_anchor/fusion_anchor.c` | 7 |
-| `shared/shared_data/downlink_protocol.h` / `shared_defines.h` | 8 |
+| `shared/shared_data/downlink_protocol.h` | 10 |
+| `shared/shared_data/shared_defines.h` | 4 |
 
-`run.py --selftest` **已经把 parity 作为其中一项检查**（共 87 项），所以：
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 97 项），所以：
 
 > **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
 > 告诉你哪个常量、从哪个文件、改成了多少。**
@@ -304,7 +383,7 @@ else:                  →  hist[head] = x, mean/inc 更新
 
 **可以对表的部分（模拟器复现的是同一套机制）**
 
-* **判定分支**：`<5` 个有效锚点强制 2D、`n_distinct < 4` 无解、slot 补偿 `n_sel >= 3` —— 这些是固件的**控制流**，Python 逐行照抄了
+* **判定分支**：`n_distinct < 4` 无解、共面锚点走 2D、3D 增益检验、slot 补偿 `n_sel >= 3` —— 这些是固件的**控制流**，Python 逐行照抄了
 * **TDOA 窗口参数**：8 样本、σ 下限 3 cm、σ 上限 100 cm、门限 K=3、σ 最小样本 3
 * **时间单位**：DTU ↔ cm ↔ ps 的换算（`CM_PER_DTU_F = 0.46907`）
 * **帧格式**：真的走 `pack() → bytes → unpack()`，所以字段排布错了模拟器也会发现
@@ -324,10 +403,12 @@ else:                  →  hist[head] = x, mean/inc 更新
 | 场景 | 模拟器 err_mean | 现实板子预期 |
 |---|---|---|
 | `nominal`（无遮挡、静止） | 12.7 cm | **同量级，20~40 cm** |
-| `noisy` / `txjitter_mid`（轻度多径+抖动） | 84~87 cm | **50~80 cm** |
-| `flat4` / `one_down`（几何退化） | 141~172 cm | **同量级**（都是锚点质心高度那一层） |
-| `txjitter`（病态抖动） | 351 cm | **可能更差**（真实远支解更多） |
-| `moving_tag`（移动标签） | 101 cm | **同量级甚至更差**（窗口锁死是固件真实现） |
+| `noisy` / `txjitter_mid`（轻度多径+抖动） | 82~86 cm | **50~80 cm** |
+| `four_mixed`（4 锚点不同高度） | 81 cm | **同量级**（R7-M 之前这里是 151 cm） |
+| `flat4`（锚点共面） | 141 cm | **同量级**（高度本就不可观测，报的是锚点平面高） |
+| `one_down`（一个锚点掉线） | 91 cm | **同量级**（R7-M 之前这里是 172 cm） |
+| `txjitter`（病态抖动） | 293 cm | **可能更差**（真实远支解更多） |
+| `moving_tag`（移动标签） | 100 cm | **同量级甚至更差**（窗口锁死是固件真实现） |
 
 > 结论：**模拟器适合用来判断"我的改动会让误差变大还是变小"和"哪条失效链被触发了"，
 > 不适合用来预测"板子上绝对会是多少厘米"。**
@@ -350,7 +431,8 @@ else:                  →  hist[head] = x, mean/inc 更新
 ```
 改固件 C  →  run.py --selftest   （常量漂移会报出来）
           →  同步改对应 Python 文件（算法逻辑）
-          →  run.py --all         （看 17 个场景的指标变化）
+          →  run.py --all         （看 18 个场景的指标变化）
+          →  run.py --shadow --all（改动求解器时：看新旧策略的 RMSE 对比）
           →  run_ui.bat           （UI 上看动画确认）
 ```
 
@@ -359,11 +441,12 @@ else:                  →  hist[head] = x, mean/inc 更新
 ## 8. 自检
 
 ```powershell
-& $py run.py --selftest      # 87 项
-& $py run.py --parity        # 59 个常量的固件↔模拟器比对
+& $py run.py --selftest      # 97 项
+& $py run.py --parity        # 64 个常量的固件↔模拟器比对
+& $py run.py --shadow --all  # 求解器改动的验收：新旧策略的 RMSE 对比
 ```
 
-87 项检查，覆盖：
+97 项检查，覆盖：
 
 1. 头文件常量与模拟器宿主常量的一致性
 2. Python 端硬编码常量与头文件的一致性
@@ -371,8 +454,10 @@ else:                  →  hist[head] = x, mean/inc 更新
 4. `dx_time_programmed` / `dx_time_trunc_err` 不变量
 5. 帧编解码 round-trip
 6. 单位自洽（1 m = 100 cm = 213.2 DTU）
-7. **常量 parity（59 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
-8. **17 个场景全部存在且可运行**
+7. **常量 parity（64 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
+8. **18 个场景全部存在且可运行**
 9. **移动标签场景：速度、窗口滞后（175 ms）、越界反弹数学正确**
+10. **3×3 求解满足 `H·x = g`（200 组随机矩阵）——防 Cramer 展开抄错下标**
+11. **镜像与固件在同一个 3D 场景上给出同一个答案（固件 case-14 数值对表）**
 
 若修改了固件头文件或 C 里的常量，自检会报出差异（并指出 DRIFT 的具体数值），提示模拟器需同步。

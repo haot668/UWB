@@ -241,10 +241,10 @@ static void test_weighted_solve(void)
     /* All the weights equal -> the same answer as the unweighted solve. */
     for (i = 0; i < 4; i++) w[i] = 1.0f;
     memset(&seed, 0, sizeof(seed));
-    ret_w = tdoa_solve_seeded_w(a, toa, 4, &seed, w, &x, &y, &z, &rms, &ninl);
+    ret_w = tdoa_solve_seeded_w(a, toa, 4, &seed, w, &x, &y, &z, &rms, &ninl, NULL);
     float xw = x, yw = y;
     memset(&seed, 0, sizeof(seed));
-    ret_u = tdoa_solve_seeded(a, toa, 4, &seed, &x, &y, &z, &rms, &ninl);
+    ret_u = tdoa_solve_seeded(a, toa, 4, &seed, &x, &y, &z, &rms, &ninl, NULL);
     expect(ret_w == ret_u, "the equal-weight solve returns the same code");
     expect(fabs(xw - x) < 0.5f && fabs(yw - y) < 0.5f,
            "the equal-weight solve returns the same position");
@@ -260,11 +260,11 @@ static void test_weighted_solve(void)
         w[1] = dl_tdoa_win_weight(3.0f);
         w[3] = dl_tdoa_win_weight(3.0f);
         ret_w = tdoa_solve_seeded_w(a, toa, 4, &seed, w,
-                                    &x2, &y2, &z2, &rms2, &ninl2);
+                                    &x2, &y2, &z2, &rms2, &ninl2, NULL);
         float err_w = sqrtf((x2 - tx) * (x2 - tx) + (y2 - ty) * (y2 - ty));
 
         memset(&seed, 0, sizeof(seed));
-        ret_u = tdoa_solve_seeded(a, toa, 4, &seed, &x, &y, &z, &rms, &ninl);
+        ret_u = tdoa_solve_seeded(a, toa, 4, &seed, &x, &y, &z, &rms, &ninl, NULL);
         float err_u = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty));
 
         printf("    unweighted: (%.1f, %.1f) err=%.1f cm\n", x, y, err_u);

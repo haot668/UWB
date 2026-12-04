@@ -481,7 +481,8 @@ class Sim(object):
                 zinfo = zi
         if zinfo:
             for k in ("n_valid", "n_inlier", "rms_cm", "ref_rank",
-                      "used_2d", "n_distinct", "quality"):
+                      "used_2d", "n_distinct", "quality", "mode",
+                      "dz_spread"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}
@@ -550,12 +551,23 @@ class Sim(object):
             errs = [r["err_cm"] for r in ok]
             degraded = len([r for r in ok
                             if r["info"].get("used_2d")])
+            # The RMSE of the 3D error — the number the shadow comparison
+            # (run.py --shadow) compares the two solver policies with.
+            rmse = (math.sqrt(sum(e * e for e in errs) / len(errs))
+                    if errs else None)
+            # How the solves were made: 3D / coplanar / too few / fallback.
+            modes = {}
+            for r in ok:
+                m = r["info"].get("mode", 0)
+                modes[m] = modes.get(m, 0) + 1
             out[name] = {
                 "solves": len(recs),
                 "solved": len(ok),
                 "err_mean_cm": (sum(errs) / len(errs)) if errs else None,
                 "err_max_cm": max(errs) if errs else None,
+                "err_rmse_cm": rmse,
                 "degraded_2d": degraded,
+                "modes": modes,
                 "last": recs[-1] if recs else None,
             }
         return out

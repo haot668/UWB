@@ -15,12 +15,20 @@
 ------------------
 实际部署把基站吊在**不同高度**，且至少 5 个。这一点直接决定算法表现：
 
-  * ``shared/downlink/tdoa_solver.c`` 里写死了 ``if (n < 5) use_2d = 1``，
-    参与解算的基站少于 5 个就**强制降级成 2-D**（z 直接钉在基站形心上）；
+  * R7-M 之前，``shared/downlink/tdoa_solver.c`` 里写死了
+    ``if (n < 5) use_2d = 1``，参与解算的基站少于 5 个就**强制降级成 2-D**
+    （z 直接钉在基站形心上）——哪怕基站的高度明明各不相同，z 是可以观测的；
   * 所有基站共面时，z 方向本来就不可观测，解出来必然是错的。
 
-``flat4`` 场景就是特意保留"4 个共面基站"这套老布局，用来把这个上限
-**记录下来**，而不是修掉它。
+R7-M 之后：**默认走 3-D**，只有几何本身不允许时才退到 2-D：
+
+  * 共面（高度差 < 10 cm）→ z 被**约束**在基站平面上（是约束，不是失败）；
+  * 参与解算的不同位置基站少于 4 个 → 2-D 是几何上唯一的选择；
+  * 法方程病态 → 3-D 被**拒绝**，回退到 2-D（这一档要在现场能看出来）。
+
+``flat4`` 场景保留"4 个共面基站"这套老布局，用来验证共面判据；
+``four_mixed`` 是同样 4 个基站但高度各不相同 —— 旧规则下它只能出 2-D，
+新规则下它出 3-D，这正是 R7-M 要买的东西。
 """
 
 import math
@@ -58,6 +66,15 @@ LAYOUT_4_FLAT = [
     (488, (400.0, 0.0, 200.0), 1),
     (512, (400.0, 300.0, 200.0), 2),
     (633, (0.0, 300.0, 200.0), 3),
+]
+
+# R7-M：同样 4 个基站，但高度各不相同 —— 旧规则下只能出 2-D，
+# 新规则下应当走 3-D。这是本次改造要买的那一档。
+LAYOUT_4_MIXED = [
+    (209, (0.0, 0.0, 200.0), 0),
+    (488, (400.0, 0.0, 220.0), 1),
+    (512, (400.0, 300.0, 180.0), 2),
+    (633, (0.0, 300.0, 240.0), 3),
 ]
 
 # 标签真值位置（cm）。不在基站平面上，所以 z 方向有真实的可观测性
@@ -130,12 +147,21 @@ def _report(sim):
         ok3d = [r for r in ok if not (r.get("info") or {}).get("used_2d")]
         errs3d = [r["err_cm"] for r in ok3d]
         n2d = len(ok) - len(ok3d)
+        # R7-M: the RMSE of the 3-D error and how the solves were made.
+        rmse = (math.sqrt(sum(e * e for e in errs) / len(errs))
+                if errs else None)
+        modes = {}
+        for r in ok:
+            m = (r.get("info") or {}).get("mode", 0)
+            modes[m] = modes.get(m, 0) + 1
         last = recs[-1] if recs else None
         rep[name] = {
             "solves": len(recs),
             "solved": len(ok),
             "err_mean_cm": round(sum(errs) / len(errs), 1) if errs else None,
             "err_max_cm": round(max(errs), 1) if errs else None,
+            "err_rmse_cm": round(rmse, 1) if rmse is not None else None,
+            "modes": modes,
             "err_win_mean_cm": (round(sum(werrs) / len(werrs), 1)
                                 if werrs else None),
             "err_mean_3d_cm": (round(sum(errs3d) / len(errs3d), 1)
@@ -187,13 +213,24 @@ def sc_nominal8(duration_ms=6000):
 
 
 def sc_flat4(duration_ms=6000):
-    """4 个**共面**基站 —— 求解器被迫退化到 2-D。
+    """4 个**共面**基站 —— z 方向本来就观测不到，高度只能是约束。
 
-    这是老布局的历史包袱，不是 bug：
-      * tdoa_solver.c 规定 n < 5 就强制 use_2d = 1；
-      * 4 个共面基站本身就观测不到 z。
+    R7-M 之后不再是"n < 5 就强制 2-D"，而是"共面 → z 被约束在基站平面上"。
+    两种说法的结论一样（z 不是测出来的），但只有后者说得清**为什么**。
+
     报告会显示 z 被钉在基站形心上，误差相应变大。"""
     return _run(LAYOUT_4_FLAT, "flat4", duration_ms)
+
+
+def sc_four_mixed(duration_ms=6000):
+    """4 个基站，**高度各不相同** —— R7-M 的主场景。
+
+    旧规则（n < 5 → 2-D）下这个网络只能解出平面坐标，z 被钉在基站平面上
+    （约 210 cm），而标签真值在 60 cm —— 光高度就差 150 cm。
+    新规则下它是 3-D 解：4 个基站给 3 个独立 TDOA，正好定解。
+
+    和 flat4 对照着看，两个场景的差别只有"高度有没有差异"。"""
+    return _run(LAYOUT_4_MIXED, "four_mixed", duration_ms)
 
 
 # ------------------------------------------------------------ impairments -- #
@@ -242,7 +279,8 @@ def sc_txjitter_mid(duration_ms=8000):
 def sc_one_down(duration_ms=8000):
     """一个基站掉线 —— 标签仍应能定位。
 
-    掉的是 R=512（槽位 2）。剩下 4 个基站 < 5，会走 2-D 分支，
+    掉的是 R=512（槽位 2）。剩下 4 个基站，高度仍然各不相同：
+    R7-M 之前这里会走 2-D 分支（z 被钉在平面上），现在走 3-D。
     所以这个场景专门看"少一个基站时还剩多少精度"。"""
     sim = _build(LAYOUT_5, name="one_down")
     sim.set_tag_link("tag0", 512, False)
@@ -387,6 +425,7 @@ SCENARIOS = {
     "nominal": sc_nominal,
     "nominal8": sc_nominal8,
     "flat4": sc_flat4,
+    "four_mixed": sc_four_mixed,
     "drift": sc_drift,
     "noisy": sc_noisy,
     "txjitter": sc_txjitter,
