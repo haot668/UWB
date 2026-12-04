@@ -15,6 +15,10 @@ result is a table of
     DRIFT   both sides have the constant but the values differ
     MISSING the constant only exists on one side
 
+Constants are only half of the story: a rule can change without a single
+number moving.  That second half lives in algo_rules.py (the branch
+behaviour) and is reported by the same command.
+
 Run it with
 
     python run.py --parity
@@ -32,6 +36,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 sys.path.insert(0, _HERE)
 
+import algo_rules                 # noqa: E402
 import proto                      # noqa: E402
 import solver                     # noqa: E402
 import sysmodel                   # noqa: E402
@@ -162,8 +167,14 @@ def _checks():
         # R7-M: the two gates of the 3D solve.
         ("solver.COPLANAR_DZ_CM", solver.COPLANAR_DZ_CM,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_COPLANAR_DZ_CM", 1),
-        ("solver.COND_MAX", solver.COND_MAX,
-         "shared/shared_data/downlink_protocol.h", "DL_TDOA_COND_MAX", 1),
+        # R7-M2 / P1-A: the sigma_z criterion REPLACED the cond3 gate, so
+        # DL_TDOA_COND_MAX is gone from the header -- the mirror keeps its
+        # own copy (solver.COND_MAX) as the regression baseline of the old
+        # firmware and the parity check follows the new constants.
+        ("solver.SIGMA_TDOA_CM", solver.SIGMA_TDOA_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_SIGMA_TDOA_CM", 1),
+        ("solver.SIGMA_Z_MAX_CM", solver.SIGMA_Z_MAX_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_SIGMA_Z_MAX_CM", 1),
         ("solver.STEP_MAX_CM", solver.STEP_MAX_CM,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_STEP_MAX_CM", 1),
         ("solver.BACKTRACKS", solver.BACKTRACKS,
@@ -329,10 +340,23 @@ def format_report(rows):
 def main():
     rows, drift = run()
     print("=" * 72)
-    print("firmware <-> simulator constant parity")
+    print("firmware <-> simulator CONSTANT parity")
     print("=" * 72)
     print(format_report(rows))
-    return 1 if drift else 0
+
+    arows, adrift = algo_rules.run()
+    print()
+    print("=" * 72)
+    print("firmware <-> simulator ALGORITHM parity (branch behaviour)")
+    print("=" * 72)
+    print(algo_rules.format_report(arows))
+
+    total = drift + adrift
+    if total:
+        print()
+        print("%d drift(s) found -- the Python port no longer matches "
+              "the firmware." % total)
+    return 1 if total else 0
 
 
 if __name__ == "__main__":

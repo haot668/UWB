@@ -1342,6 +1342,10 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             case DL_SOLVE_MODE_2D_FEW:      mname = "2D-FEW";      break;
             default:                        mname = "2D-FALLBACK"; break;
         }
+        /* (R7-M2 / P1-A) A 3D solve whose height was too uncertain to be
+         * published as a measurement: the position is a 3D one, the height
+         * is not a measurement. */
+        if (ret == 0 && solve_mode == DL_SOLVE_MODE_3D) mname = "3D-z?";
         { char dbg[128];
           sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f\r\n",
                   z->zone_id, mname, n_valid, n_inlier, (double)rms,
@@ -1476,6 +1480,14 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     if (ret == 1) {
         /* A 3D solve that carried real vertical information. */
         out->flags |= DL_POS_FLAG_Z_VALID | DL_POS_FLAG_3D_SOLVED;
+    } else if (solve_mode == DL_SOLVE_MODE_3D) {
+        /* (R7-M2 / P1-A) The 3D solve ran and it is the better fit, but the
+         * height's own uncertainty -- the Cramer-Rao bound of the height at
+         * the published position -- was larger than
+         * DL_TDOA_SIGMA_Z_MAX_CM: the height was NOT observed well enough to
+         * be published as a measurement.  The x/y are still the 3D fit; the
+         * z is not a measured height and Z_VALID says so. */
+        out->flags |= DL_POS_FLAG_3D_SOLVED | DL_POS_FLAG_Z_UNCERTAIN;
     } else if (solve_mode == DL_SOLVE_MODE_2D_FALLBACK) {
         out->flags |= DL_POS_FLAG_2D_FALLBACK;
     }

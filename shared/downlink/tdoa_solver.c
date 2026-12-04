@@ -149,7 +149,7 @@ static int z_result_usable(int try_2d, float z_info)
 }
 
 /*============================================================================
- * cond3_of -- how badly conditioned is the FULL 3x3 normal matrix?
+ * sigma_z_of -- the Cramer-Rao bound of the HEIGHT (R7-M2 / P1-A)
  *
  * The two guards that used to end a solve (the singular step and
  * COND_MIN_RATIO) only look at the HORIZONTAL block of the normal matrix.
@@ -158,36 +158,61 @@ static int z_result_usable(int try_2d, float z_info)
  * vertical direction multiplies the noise by a hundred.  The fit then looks
  * good (a small residual) and is half a metre off.
  *
- * The measure here is the spread between the pivots of the Cholesky
- * factorisation of the matrix.  For a symmetric positive definite matrix
- * those pivots interlace its eigenvalues, so the ratio between the largest
- * and the smallest one says how much the fit leans on its weakest
- * direction.  It is scale free (the three pivots grow and shrink together
- * with the weights) and it needs no eigenvalues -- a cubic root would be
- * far too much arithmetic for an M4.
+ * So the height needs a verdict of its own, and the verdict has to be a
+ * physical quantity.  Hobs is the OBSERVABILITY matrix: the sum of the
+ * outer products of the TDOA Jacobian rows with the OUTLIER weight only --
+ * no noise weight.  It is the pure geometry of the network, and its
+ * inverse says how many centimetres of height one centimetre of TDOA
+ * noise costs:
  *
- * A pivot that is not positive means the matrix is not positive definite at
- * all: the 3D fit is not worth attempting.  That case answers with a large
- * number, which the caller compares against DL_TDOA_COND_MAX like any
- * other bad conditioning.
+ *       sigma_z = sigma * sqrt((Hobs^-1)33)
+ *
+ * (Hobs^-1)33 is the top-left 2x2 minor over the determinant.  A matrix
+ * that is not positive definite has no inverse in that sense: the vertical
+ * direction is not determined at all, and the answer is an infinite
+ * uncertainty.
+ *
+ * The noise scale sigma is the larger of
+ *   - the noise the fit itself shows (its residuals), when the system has
+ *     a degree of freedom to spare: three unknowns, so a fit of four or
+ *     more measurements has one.  The residuals also carry the model
+ *     error, which makes the estimate CONSERVATIVE.
+ *   - the nominal noise of the system (DL_TDOA_SIGMA_TDOA_CM), which is
+ *     all there is when the system is exactly determined: with three
+ *     measurements the residual is zero whatever the noise is.
+ *
+ * This replaced cond3_of(), the ratio between the pivots of the Cholesky
+ * factorisation of the normal matrix.  That number was not a measure of
+ * the height at all: it is the product of the horizontal information and
+ * the VERTICAL IGNORANCE, so it is LARGEST exactly where the horizontal
+ * geometry is best -- the middle of the room -- and it refused the best
+ * positions of a network and accepted the worst ones.
  *==========================================================================*/
-static float cond3_of(const float H[3][3])
+static float sigma_z_of(const float Hobs[3][3], float rms, uint8_t used_count)
 {
-    float d1 = H[0][0];
-    float l21, l31, d2, l32, d3, mx, mn;
+    float a = Hobs[0][0], b = Hobs[0][1], c = Hobs[0][2];
+    float d = Hobs[1][0], e = Hobs[1][1], f = Hobs[1][2];
+    float gh = Hobs[2][0], i = Hobs[2][1], h22 = Hobs[2][2];
+    float det, minor, h33, sigma;
 
-    if (!(d1 > 0.0f)) return 1e30f;
-    l21 = H[1][0] / d1;
-    l31 = H[2][0] / d1;
-    d2 = H[1][1] - l21 * l21 * d1;
-    if (!(d2 > 0.0f)) return 1e30f;
-    l32 = (H[2][1] - l31 * l21 * d1) / d2;
-    d3 = H[2][2] - l31 * l31 * d1 - l32 * l32 * d2;
-    if (!(d3 > 0.0f)) return 1e30f;
+    det = a * (e * h22 - f * i) - b * (d * h22 - f * gh) + c * (d * i - e * gh);
+    minor = a * e - b * d;
+    if (!(det > SING_THRESH) || !(minor > 0.0f))
+        return 1e30f;      /* the vertical direction is not determined */
 
-    mx = d1; if (d2 > mx) mx = d2; if (d3 > mx) mx = d3;
-    mn = d1; if (d2 < mn) mn = d2; if (d3 < mn) mn = d3;
-    return mx / mn;
+    sigma = DL_TDOA_SIGMA_TDOA_CM;
+    if (used_count > 3u && rms > 0.0f)
+    {
+        /* The residuals of the fit over the degrees of freedom it has
+         * left: (used_count - 1) residuals for three unknowns. */
+        float sumsq = rms * rms * (float)(used_count - 1u);
+        float s = sqrtf(sumsq / (float)(used_count - 3u));
+        if (s > sigma) sigma = s;
+    }
+
+    h33 = minor / det;
+    if (!(h33 > 0.0f)) return 1e30f;
+    return sigma * sqrtf(h33);
 }
 
 /*============================================================================
@@ -252,7 +277,8 @@ static void gn_eval(const dl_anchor_entry_t *anchors,
                     const float *prior_w,
                     float *weight,
                     float x, float y, float z,
-                    float H[3][3], float g[3], float res[DL_MAX_ANCHORS],
+                    float H[3][3], float Hobs[3][3], float g[3],
+                    float res[DL_MAX_ANCHORS],
                     float *rms_out, float *w_rms_out, uint8_t *used_out)
 {
     float r[DL_MAX_ANCHORS];
@@ -263,6 +289,7 @@ static void gn_eval(const dl_anchor_entry_t *anchors,
     for (k = 0; k < 3; k++)
     {
         H[k][0] = H[k][1] = H[k][2] = 0.0f;
+        Hobs[k][0] = Hobs[k][1] = Hobs[k][2] = 0.0f;
         g[k] = 0.0f;
     }
     for (k = 0; k < (int)DL_MAX_ANCHORS; k++) res[k] = 0.0f;
@@ -352,6 +379,16 @@ static void gn_eval(const dl_anchor_entry_t *anchors,
         H[1][1] += J1 * J1 * we;
         H[1][2] += J1 * J2 * we;
         H[2][2] += J2 * J2 * we;
+        /* The OBSERVABILITY matrix (R7-M2 / P1-A): the same Jacobian rows,
+         * but with the OUTLIER weight only -- no noise weight.  It is the
+         * pure geometry, so its inverse says how many centimetres of
+         * height one centimetre of TDOA noise costs. */
+        Hobs[0][0] += J0 * J0 * w;
+        Hobs[0][1] += J0 * J1 * w;
+        Hobs[0][2] += J0 * J2 * w;
+        Hobs[1][1] += J1 * J1 * w;
+        Hobs[1][2] += J1 * J2 * w;
+        Hobs[2][2] += J2 * J2 * w;
         g[0] -= J0 * res[k] * we;
         g[1] -= J1 * res[k] * we;
         g[2] -= J2 * res[k] * we;
@@ -361,6 +398,9 @@ static void gn_eval(const dl_anchor_entry_t *anchors,
     H[1][0] = H[0][1];
     H[2][0] = H[0][2];
     H[2][1] = H[1][2];
+    Hobs[1][0] = Hobs[0][1];
+    Hobs[2][0] = Hobs[0][2];
+    Hobs[2][1] = Hobs[1][2];
 
     {
         float denom = (float)(used_count > 0 ? used_count - 1 : 1);
@@ -433,6 +473,10 @@ static float gn_rms_at(const dl_anchor_entry_t *anchors,
  *   z_info_out  : the share of the normal matrix that belongs to the
  *                 vertical direction, i.e. how much the height was
  *                 actually determined by the measurements (may be NULL)
+ *   sigma_z_out : the Cramer-Rao bound of the HEIGHT at the published
+ *                 position, in centimetres (may be NULL).  It is only
+ *                 meaningful for a 3D solve: in the horizontal one the
+ *                 height is not solved for at all.
  *
  *   Returns 0 on success, -1 on a singular matrix.
  *============================================================================*/
@@ -445,7 +489,7 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                     float *x_out, float *y_out, float *z_out,
                     float *rms_out,
                     uint8_t *n_used_out, float *z_info_out,
-                    float *cond3_out)
+                    float *sigma_z_out)
 {
     float x = x0, y = y0, z = z0;
     int iter, k;
@@ -462,24 +506,24 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
 
     /* The normal matrix, the gradient and the residuals of the CURRENT
      * position. */
-    float H[3][3], g[3];
+    float H[3][3], Hobs[3][3], g[3];
     float res[DL_MAX_ANCHORS];
     float rms = 0.0f, w_rms = 0.0f;
     uint8_t used_count = 0;
 
     /* The normal matrix of the FINAL position -- the position that is
      * actually published.  See the verdict at the end of the function. */
-    float Hlast[3][3];
+    float Hlast[3][3], Hlast_obs[3][3];
     float last_z_info = 0.0f;
     float cond_ratio = 0.0f;
-    float cond3 = 0.0f;
+    float sigma_z = 0.0f;
 
     /* 3. Gauss-Newton iteration with outlier rejection */
     for (iter = 0; iter < MAX_ITER; iter++)
     {
         /* 3a/3b/3c. The fit at the current position. */
         gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z,
-                H, g, res, &rms, &w_rms, &used_count);
+                H, Hobs, g, res, &rms, &w_rms, &used_count);
 
         /* 3d. Outlier rejection: update weights based on residuals */
         if (iter > 0 && used_count >= 3)
@@ -670,7 +714,7 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
      * position is the one AFTER the last step, so the geometry has to be
      * judged there. */
     gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z,
-            Hlast, g, res, &rms, &w_rms, &used_count);
+            Hlast, Hlast_obs, g, res, &rms, &w_rms, &used_count);
     {
         float tr3 = Hlast[0][0] + Hlast[1][1] + Hlast[2][2];
         last_z_info = (tr3 > 0.0f) ? (Hlast[2][2] / tr3) : 0.0f;
@@ -689,13 +733,26 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
         return -1;
     if (cond_ratio < COND_MIN_RATIO)
         return -1;
-    /* R7-M: the 3D attempt is refused when the vertical direction cannot
-     * carry its share of the fit.  The horizontal attempt takes over -- the
+    /* R7-M2 / P1-A: the height is judged by its OWN uncertainty -- the
+     * Cramer-Rao bound of the height at the published position.  The old
+     * judge (cond3_of) was the ratio between the pivots of the Cholesky
+     * factorisation, which is the product of the horizontal information and
+     * the VERTICAL IGNORANCE: it is largest exactly where the horizontal
+     * geometry is best, so it refused the best positions of a network and
+     * accepted the worst ones.
+     *
+     * Only the DEGENERATE case ends the attempt: an observability matrix
+     * that is not positive definite means the vertical direction is not
+     * determined at all, and the horizontal attempt takes over -- the
      * multi-start always has it lined up -- and the caller is told which
-     * of the two produced the answer (DL_SOLVE_MODE_*). */
-    cond3 = cond3_of(Hlast);
+     * of the two produced the answer (DL_SOLVE_MODE_*).
+     *
+     * A height that is merely UNCERTAIN does not end the solve: the 3D
+     * fit is still the better fit, and only its height is not published
+     * (the caller decides that, from sigma_z). */
     if (!use_2d) {
-        if (cond3 > DL_TDOA_COND_MAX)
+        sigma_z = sigma_z_of(Hlast_obs, rms, used_count);
+        if (sigma_z >= 1e29f)
             return -1;
     }
 
@@ -721,7 +778,7 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
         if (n_used_out)  *n_used_out  = clean;
     }
     if (z_info_out)  *z_info_out  = last_z_info;
-    if (cond3_out)   *cond3_out   = cond3;
+    if (sigma_z_out) *sigma_z_out = sigma_z;
     return 0;
 }
 
@@ -817,7 +874,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
                           float cx, float cy, float cz,
                           float *x_out, float *y_out, float *z_out,
                           float *rms_out, uint8_t *n_used_out,
-                          float *z_info_out, float *cond3_out)
+                          float *z_info_out, float *sigma_z_out)
 {
     float best_rms = 0.0f;
     int have = 0;
@@ -826,7 +883,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
     for (s = 0; s < 2; s++)
     {
         float sx, sy, sz;
-        float tx, ty, tz, tr, tzi, tc3;
+        float tx, ty, tz, tr, tzi, tsz;
         uint8_t tu;
 
         if (s == 0)
@@ -849,7 +906,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
 
         if (gn_solve(anchors, tdoa_cm, n, prior_n, try_2d,
                      sx, sy, sz,
-                     &tx, &ty, &tz, &tr, &tu, &tzi, &tc3) != 0)
+                     &tx, &ty, &tz, &tr, &tu, &tzi, &tsz) != 0)
             continue;
         if (!z_result_usable(try_2d, tzi))
             continue;
@@ -862,7 +919,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
             *rms_out = tr;
             *n_used_out = tu;
             *z_info_out = tzi;
-            *cond3_out = tc3;
+            *sigma_z_out = tsz;
         }
     }
     return have ? 0 : -1;
@@ -1066,8 +1123,10 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
      *    the comment on Z_INFO_MIN).  It is judged in three places instead:
      *    here, on the GEOMETRY (3a: are the anchors coplanar at all?),
      *    after the iteration, on the information the vertical direction
-     *    actually carried (Z_INFO_MIN, z_result_usable), and on the
-     *    conditioning of the whole matrix (cond3_of). */
+     *    actually carried (Z_INFO_MIN, z_result_usable), and -- since
+     *    R7-M2 / P1-A -- on the UNCERTAINTY of the height itself
+     *    (sigma_z_of: the Cramer-Rao bound of the height at the published
+     *    position). */
 
     /* 3a. Are the anchors coplanar?
      *
@@ -1116,17 +1175,23 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
      *    NO position at all for a four-anchor network.
      *
      *    R7-M: the same fallback now also carries the case "the 3D fit was
-     *    badly conditioned" (cond3_of) and the case "the vertical direction
+     *    badly conditioned" and the case "the vertical direction
      *    carried too little information" (z_result_usable).  The caller
      *    learns which of the two attempts produced the answer, so a
      *    fallback can be told apart from a network that never had a height
-     *    to give. */
+     *    to give.
+     *
+     *    R7-M2 / P1-A: the case "the height was observed, but not well
+     *    enough to publish" (sigma_z_of) does NOT go through the fallback.
+     *    The 3D fit is still the better fit, so the 3D position is kept and
+     *    the height is simply not published as a measurement -- the caller
+     *    is told through the return value (0) and the mode (3D). */
     {
         float bx = 0.0f, by = 0.0f, bz = 0.0f, br = 0.0f;
         int have = 0;
         int used_2d = use_2d;
         uint8_t bn = 0;
-        float bzi = 0.0f, bc3 = 0.0f;
+        float bzi = 0.0f, bsz = 0.0f;
 
         if (use_2d)
         {
@@ -1135,7 +1200,7 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
             if (solve_attempt(anchors, tdoa_cm, n, prior_n, 1,
                               seed_valid, seed_x, seed_y, seed_z,
                               cx, cy, cz,
-                              &bx, &by, &bz, &br, &bn, &bzi, &bc3) != 0)
+                              &bx, &by, &bz, &br, &bn, &bzi, &bsz) != 0)
                 return -1;
             have = 1;
             used_2d = 1;
@@ -1143,10 +1208,10 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
         else
         {
             float x3 = 0.0f, y3 = 0.0f, z3 = 0.0f, r3 = 0.0f;
-            float zi3 = 0.0f, c3 = 0.0f;
+            float zi3 = 0.0f, sz3 = 0.0f;
             uint8_t n3 = 0;
             float x2 = 0.0f, y2 = 0.0f, z2 = 0.0f, r2 = 0.0f;
-            float zi2 = 0.0f, c2 = 0.0f;
+            float zi2 = 0.0f, sz2 = 0.0f;
             uint8_t n2 = 0;
             int have3, have2;
 
@@ -1159,11 +1224,11 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
             have3 = (solve_attempt(anchors, tdoa_cm, n, prior_n, 0,
                                     seed_valid, seed_x, seed_y, seed_z,
                                     cx, cy, cz,
-                                    &x3, &y3, &z3, &r3, &n3, &zi3, &c3) == 0);
+                                    &x3, &y3, &z3, &r3, &n3, &zi3, &sz3) == 0);
             have2 = (solve_attempt(anchors, tdoa_cm, n, prior_n, 1,
                                     seed_valid, seed_x, seed_y, seed_z,
                                     cx, cy, cz,
-                                    &x2, &y2, &z2, &r2, &n2, &zi2, &c2) == 0);
+                                    &x2, &y2, &z2, &r2, &n2, &zi2, &sz2) == 0);
 
             if (have3 && have2)
             {
@@ -1173,13 +1238,13 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
                 if (r3 * r3 <= DL_TDOA_3D_GAIN_SQ * r2 * r2 + 0.25f)
                 {
                     bx = x3; by = y3; bz = z3; br = r3; bn = n3;
-                    bzi = zi3; bc3 = c3;
+                    bzi = zi3; bsz = sz3;
                     used_2d = 0;
                 }
                 else
                 {
                     bx = x2; by = y2; bz = z2; br = r2; bn = n2;
-                    bzi = zi2; bc3 = c2;
+                    bzi = zi2; bsz = sz2;
                     used_2d = 1;
                 }
                 have = 1;
@@ -1187,14 +1252,14 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
             else if (have3)
             {
                 bx = x3; by = y3; bz = z3; br = r3; bn = n3;
-                bzi = zi3; bc3 = c3;
+                bzi = zi3; bsz = sz3;
                 used_2d = 0;
                 have = 1;
             }
             else if (have2)
             {
                 bx = x2; by = y2; bz = z2; br = r2; bn = n2;
-                bzi = zi2; bc3 = c2;
+                bzi = zi2; bsz = sz2;
                 used_2d = 1;
                 have = 1;
             }
@@ -1233,6 +1298,21 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
         /* The height is meaningful only if the solve was a 3D one. */
         z_valid = used_2d ? 0 : 1;
 
+        /* (R7-M2 / P1-A) The height is a MEASUREMENT only when its own
+         * uncertainty is small enough.  The Cramer-Rao bound of the height
+         * at the published position says how well the vertical direction
+         * was observed; the old judge (the Cholesky pivot ratio) said
+         * nothing of the sort and refused the best positions of a network.
+         *
+         * An uncertain height does NOT end the solve: the 3D fit is still
+         * the better fit, so the 3D position AND the 3D height are kept --
+         * only the height is not published as a measured one.  The mode
+         * still says DL_SOLVE_MODE_3D, so the receiver can tell "the fit was
+         * a 3D one whose height was too uncertain to publish" apart from
+         * "the fit was a 2D one". */
+        if (z_valid && bsz > DL_TDOA_SIGMA_Z_MAX_CM)
+            z_valid = 0;
+
         x = bx; y = by; z = bz;
 
         /* Remember the solution as the seed of the next round -- in the
@@ -1257,8 +1337,11 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
     if (mode_out) *mode_out = (uint8_t)mode;
     /* 1 = solved and the height is meaningful, 0 = solved but the height
      * carries no information (coplanar anchors, or too few anchors for a
-     * 3D fit).  The caller must NOT read a height in the second case as
-     * a measured one. */
+     * 3D fit) OR the height's own uncertainty was too large to publish it
+     * as a measurement (R7-M2 / P1-A: sigma_z > DL_TDOA_SIGMA_Z_MAX_CM --
+     * in that case the mode is still DL_SOLVE_MODE_3D, so the caller can
+     * tell the two apart).  The caller must NOT read a height in the
+     * second case as a measured one. */
     return z_valid ? 1 : 0;
 }
 

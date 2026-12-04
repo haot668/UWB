@@ -482,7 +482,7 @@ class Sim(object):
         if zinfo:
             for k in ("n_valid", "n_inlier", "rms_cm", "ref_rank",
                       "used_2d", "n_distinct", "quality", "mode",
-                      "dz_spread"):
+                      "dz_spread", "sigma_z", "z_valid"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}
@@ -560,6 +560,10 @@ class Sim(object):
             for r in ok:
                 m = r["info"].get("mode", 0)
                 modes[m] = modes.get(m, 0) + 1
+            # R7-M2 / P1-A: the uncertainty of the height of every 3D solve.
+            szs = sorted(r["info"]["sigma_z"] for r in ok
+                         if r["info"].get("sigma_z") is not None
+                         and r["info"].get("mode", 0) == 0)
             out[name] = {
                 "solves": len(recs),
                 "solved": len(ok),
@@ -568,6 +572,9 @@ class Sim(object):
                 "err_rmse_cm": rmse,
                 "degraded_2d": degraded,
                 "modes": modes,
+                "sigma_z_min": (szs[0] if szs else None),
+                "sigma_z_med": (szs[len(szs) // 2] if szs else None),
+                "sigma_z_max": (szs[-1] if szs else None),
                 "last": recs[-1] if recs else None,
             }
         return out

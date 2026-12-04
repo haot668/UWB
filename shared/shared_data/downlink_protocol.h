@@ -1133,7 +1133,15 @@ typedef char dl_zone_role_polarity_check[
 #define DL_POS_FLAG_Z_VALID      0x01u  /* the height was measured, not the
                                          * anchor plane (i.e. the anchors
                                          * were NOT coplanar and the 3D solve
-                                         * carried real vertical information) */
+                                         * carried real vertical information)
+                                         * AND its own uncertainty (the
+                                         * Cramer-Rao bound sigma_z) was small
+                                         * enough to be worth publishing
+                                         * (R7-M2 / P1-A).  Without this bit
+                                         * the height is NOT a measurement:
+                                         * it is the anchor plane, or a height
+                                         * the geometry could not pin down
+                                         * (see DL_POS_FLAG_Z_UNCERTAIN).  */
 #define DL_POS_FLAG_SOLVE_VALID  0x02u  /* the position is a fresh solution
                                          * (not the "no solution" marker)   */
 #define DL_POS_FLAG_3D_SOLVED    0x04u  /* the solve ran in 3D at all       */
@@ -1155,7 +1163,18 @@ typedef char dl_zone_role_polarity_check[
                                          * says the geometry was not fit for
                                          * a 3D fix at all, and waiting will
                                          * not change that.                    */
-#define DL_POS_FLAG_ALL          0x1Fu
+#define DL_POS_FLAG_Z_UNCERTAIN 0x20u  /* the 3D solve RAN and is the better
+                                         * fit, but the height's own
+                                         * uncertainty (the Cramer-Rao bound
+                                         * sigma_z of the height at the
+                                         * published position) was larger
+                                         * than DL_TDOA_SIGMA_Z_MAX_CM: the
+                                         * height was NOT observed well enough
+                                         * to be published as a measurement,
+                                         * so Z_VALID is NOT set.  The x/y
+                                         * are still the 3D fit and are as
+                                         * good as any.  (R7-M2 / P1-A)     */
+#define DL_POS_FLAG_ALL          0x3Fu
 
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */
@@ -1220,19 +1239,62 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
  *   then CONSTRAINED to the plane of the anchors instead of being solved
  *   for -- the horizontal solve gives x and y, and the height is the plane.
  *
- * DL_TDOA_COND_MAX -- the largest spread between the best and the worst
- *   direction of the 3D fit that is still worth solving in 3D.  The spread
- *   is the ratio between the pivots of the Cholesky factorisation of the
- *   3x3 normal matrix; at 30 the weakest direction multiplies the noise
- *   thirty times over the strongest one.  Above it the 3D attempt is
- *   refused and the horizontal one takes over.
- *
  * Both are calibration numbers: they are thresholds of the DEPLOYMENT, not
  * of the algorithm, and they are the ones to touch first if a site reports
  * heights that do not make sense.
  *==========================================================================*/
 #define DL_TDOA_COPLANAR_DZ_CM   10.0f
-#define DL_TDOA_COND_MAX       1000.0f
+
+/*============================================================================
+ * The uncertainty of the HEIGHT (R7-M2 / P1-A)
+ *
+ * The height is judged by its own Cramer-Rao bound:
+ *
+ *     sigma_z = sigma_tdoa * sqrt((H^-1)33)
+ *
+ * where H is the unit-weight observability matrix of the TDOA system (the
+ * pure geometry, no noise weights) and sigma_tdoa is the noise of ONE TDOA
+ * measurement.  It says how many centimetres of height one centimetre of
+ * TDOA noise costs -- a physical quantity, the same for every topology.
+ *
+ * This replaced DL_TDOA_COND_MAX (the ratio between the pivots of the
+ * Cholesky factorisation of the normal matrix).  That number was not a
+ * measure of the height at all: it is the product of the horizontal
+ * information and the VERTICAL IGNORANCE, so it is LARGEST exactly where
+ * the horizontal geometry is best -- the middle of the room -- and it
+ * refused the best positions of a network and accepted the worst ones.
+ *
+ * DL_TDOA_SIGMA_TDOA_CM -- the nominal noise of one TDOA measurement, in
+ *   centimetres.  It is the yardstick the bound needs.  The solver uses
+ *   the noise of the fit itself when the system has a degree of freedom to
+ *   spare (four or more measurements), and this nominal value otherwise:
+ *   with exactly three measurements the fit is exactly determined and its
+ *   residual is zero whatever the noise is.
+ *
+ * DL_TDOA_SIGMA_Z_MAX_CM -- the largest uncertainty of the height that is
+ *   still published as a MEASUREMENT.  Above it the height is not
+ *   published at all (the flag Z_VALID says so) and the horizontal
+ *   position is kept: the 3D fit is still the better fit, it is only its
+ *   height that was not observed.
+ *
+ *   The value comes from the measured behaviour of the simulator (the
+ *   scenarios of sim/scenarios.py, 8000 ms each):
+ *
+ *       nominal (5 anchors, mixed heights)   sigma_z  12 ..  37 cm
+ *       nominal8 (8 anchors)                  sigma_z  14 ..  15 cm
+ *       one_down (4 anchors, one down)        sigma_z  16 ..  18 cm
+ *       unidirectional                        sigma_z  11 ..  14 cm
+ *       four_mixed (4 anchors, 4 m box)       sigma_z  53 .. 152 cm
+ *       noisy                                 sigma_z  10 .. 225 cm
+ *       txjitter                              sigma_z  14 .. 6647 cm
+ *
+ *   40 cm is the gap between the two groups: the deployments whose
+ *   geometry observes the height (up to 18 cm) are two and a half times
+ *   below it, and the deployments whose geometry does not (from 53 cm on)
+ *   are above it.
+ *==========================================================================*/
+#define DL_TDOA_SIGMA_TDOA_CM     5.0f
+#define DL_TDOA_SIGMA_Z_MAX_CM   40.0f
 
 /*============================================================================
  * The trust region of the 3D step (R7-M)

@@ -2052,6 +2052,10 @@ def handle_pos(parts):
     # says so in the flags; with coplanar anchors the height carries no
     # information at all and must not be used as if it did.
     d["z_valid"] = bool(flags & 0x01)
+    # (R7-M2 / P1-A) The 3D solve ran, but the height's own uncertainty was
+    # too large to publish it as a measurement: z_valid is then 0 while the
+    # position is still the 3D fit.
+    d["z_uncertain"] = bool(flags & 0x20)
     d["no_fix"] = no_fix
     S.last_update[uid] = time.time()
     S.timed_out.discard(uid)

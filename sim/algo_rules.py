@@ -1,0 +1,398 @@
+"""算法级 parity：Python 移植必须复现固件**当前的**分支行为。
+
+常量 parity（parity.py）只能发现"数字变了"。这一层查的是**分支**：
+固件改了判定条件、解算顺序、拒绝规则之后，Python 端还在按老规矩走，
+或者反过来——Python 端"顺手修好了"，而固件里的毛病还在，两边就对不上了。
+
+每一条规则有两半：
+
+  1. **C 侧**：这个分支还在固件源码里吗？（在源码里找可执行的形式，
+     注释不算数——固件里那句"n < 5"还写在注释里，但规则早就不存在了。）
+  2. **Python 侧**：喂一组合成输入，Python 现在的行为还是这条分支吗？
+
+两半都过 = 一致；少一半 = 报警。
+
+注意：这些规则**复现固件现有的毛病也是对的**。比如 TDOA 窗口的 3σ 门限
+在固件里一旦拒绝就再也不恢复，Python 端必须同样地"卡死"——如果只有
+Python 端修好了，那这两边就不可能再互相验证了。真正要修的时候，固件和
+Python 一起改，改完这条规则会重新变绿。
+"""
+
+import io
+import math
+import os
+import re
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
+sys.path.insert(0, _HERE)
+
+import proto                      # noqa: E402
+import solver                     # noqa: E402
+import sysmodel                   # noqa: E402
+
+SOLVER_C = "shared/downlink/tdoa_solver.c"
+WINDOW_C = "shared/shared_data/tdoa_window.h"
+PROTO_C = "shared/shared_data/downlink_protocol.h"
+
+_C_CACHE = {}
+
+
+def _c_text(rel):
+    """Read a mirrored C source with the COMMENTS stripped (cached).
+
+    The comments are removed on purpose: the firmware still *mentions* the
+    old 'if (n < 5) use_2d = 1' rule inside a comment, and a comment is
+    not a rule.  Every C-side check below therefore looks at the
+    executable code only.
+    """
+    if rel not in _C_CACHE:
+        full = os.path.join(_ROOT, rel)
+        if os.path.exists(full):
+            with io.open(full, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        else:
+            text = ""
+        text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+        text = re.sub(r"//[^\n]*", " ", text)
+        _C_CACHE[rel] = text
+    return _C_CACHE[rel]
+
+
+def _has(rel, pattern):
+    """True when the pattern is in the EXECUTABLE code of that C file."""
+    return re.search(pattern, _c_text(rel)) is not None
+
+
+# --------------------------------------------------------------------------- #
+#  合成输入
+# --------------------------------------------------------------------------- #
+def _anchors(rows):
+    """rows = [(x, y, z), ...] -> solver 的 Anchor 列表。"""
+    return [solver.Anchor(i, r[0], r[1], r[2]) for i, r in enumerate(rows)]
+
+
+def _toa(anchors, tag):
+    """按几何真值算出各基站的 TOA（DTU），喂给求解器。"""
+    out = []
+    for a in anchors:
+        d = math.sqrt((tag[0] - a.x_cm) ** 2 +
+                      (tag[1] - a.y_cm) ** 2 +
+                      (tag[2] - a.z_cm) ** 2)
+        out.append(int(round(d / solver.CM_PER_DTU)))
+    return out
+
+
+# 四种几何：非共面 / 共面 / 只有三个不同位置 / 两个基站重合
+GEOM_MIXED = [(0.0, 0.0, 200.0), (400.0, 0.0, 220.0),
+              (400.0, 300.0, 180.0), (0.0, 300.0, 240.0)]
+GEOM_FLAT = [(0.0, 0.0, 200.0), (400.0, 0.0, 200.0),
+             (400.0, 300.0, 200.0), (0.0, 300.0, 200.0)]
+GEOM_DUP = [(0.0, 0.0, 200.0), (5.0, 0.0, 200.0),
+            (400.0, 0.0, 220.0), (400.0, 300.0, 240.0)]
+GEOM_TRIPLE = [(0.0, 0.0, 200.0), (5.0, 0.0, 200.0), (400.0, 0.0, 220.0)]
+TAG = (130.0, 80.0, 60.0)
+
+
+def _solve(rows, tag=TAG):
+    ans = _anchors(rows)
+    res, st = solver.tdoa_solve_seeded(ans, _toa(ans, tag), len(rows))
+    return res, st
+
+
+# --------------------------------------------------------------------------- #
+#  规则
+# --------------------------------------------------------------------------- #
+def _r_distinct3():
+    """n_distinct < 3 -> 拒绝出解（宁可不出，也不输出质心）。"""
+    if not _has(SOLVER_C, r"n_distinct\s*<\s*3"):
+        return False, "C 里找不到 n_distinct < 3 的守卫"
+    res, st = _solve(GEOM_TRIPLE)
+    if res is not None:
+        return False, "只有两个不同位置时 Python 仍然出了解（status=%d）" % st
+    return True, "两个不同位置 -> 拒绝出解（status=%d），与 C 的 return -1 一致" % st
+
+
+def _r_distinct4():
+    """n_distinct < 4 -> 2-D（DL_SOLVE_MODE_2D_FEW）。"""
+    if not _has(SOLVER_C, r"n_distinct\s*<\s*4"):
+        return False, "C 里找不到 n_distinct < 4 的规则"
+    res, st = _solve(GEOM_DUP)
+    if res is None:
+        return False, "三个不同位置时 Python 拒绝出解（status=%d）" % st
+    if res["mode"] != solver.SOLVE_MODE_2D_FEW:
+        return False, ("三个不同位置时 mode=%d，不是 2D_FEW(%d)"
+                       % (res["mode"], solver.SOLVE_MODE_2D_FEW))
+    return True, "三个不同位置 -> mode=2D_FEW，与 C 的 few_anchors 分支一致"
+
+
+def _r_coplanar():
+    """共面 -> 高度被约束在基站平面（DL_SOLVE_MODE_2D_COPLANAR）。"""
+    if not _has(SOLVER_C, r"dz_spread\s*<\s*DL_TDOA_COPLANAR_DZ_CM"):
+        return False, "C 里找不到共面判据 dz_spread < DL_TDOA_COPLANAR_DZ_CM"
+    res, st = _solve(GEOM_FLAT)
+    if res is None:
+        return False, "共面网络 Python 拒绝出解（status=%d）" % st
+    if res["mode"] != solver.SOLVE_MODE_2D_COPLANAR:
+        return False, ("共面网络 mode=%d，不是 2D_COPLANAR(%d)"
+                       % (res["mode"], solver.SOLVE_MODE_2D_COPLANAR))
+    if abs(res["z_cm"] - 200.0) > 1e-6:
+        return False, "共面网络的高度不是基站平面（z=%.1f，应为 200.0）" % res["z_cm"]
+    return True, "共面网络 -> mode=2D_COPLANAR，z 被钉在基站平面 200 cm"
+
+
+def _r_3d_default():
+    """四个不同高度的基站 -> 默认走 3-D（这是 R7-M 买到的东西）。"""
+    res, st = _solve(GEOM_MIXED)
+    if res is None:
+        return False, "非共面网络 Python 拒绝出解（status=%d）" % st
+    if res["mode"] != solver.SOLVE_MODE_3D:
+        return False, ("非共面网络 mode=%d，不是 3D(%d) —— 旧的 n<5 降级"
+                       "可能又回来了" % (res["mode"], solver.SOLVE_MODE_3D))
+    return True, "四个不同高度的基站 -> mode=3D，高度是解出来的不是猜的"
+
+
+def _r_coincident():
+    """距离小于 COINCIDENT_CM 的两个基站算同一个位置。"""
+    if not _has(SOLVER_C, r"COINCIDENT_CM"):
+        return False, "C 里找不到 COINCIDENT_CM"
+    res, st = _solve(GEOM_DUP)
+    if res is None:
+        return False, "含重合基站的解算失败了（status=%d）" % st
+    if res["n_distinct"] != 3:
+        return False, ("两个相距 5 cm 的基站没有被算作同一个位置，"
+                       "n_distinct=%d" % res["n_distinct"])
+    return True, "相距 5 cm 的两个基站算同一个位置（n_distinct=3）"
+
+
+def _r_residual():
+    """残差超出基站之间的最大跨距 -> 拒绝出解。"""
+    if not _has(SOLVER_C, r"br\s*<=\s*spread"):
+        return False, "C 里找不到残差上界 br <= spread"
+    ans = _anchors(GEOM_MIXED)
+    toa = _toa(ans, TAG)
+    toa[1] = toa[0] + 3000          # 1407 cm 的假 TDOA，网络根本装不下
+    res, st = solver.tdoa_solve_seeded(ans, toa, len(ans))
+    if res is not None:
+        return False, "残差远超基站跨距时 Python 仍然出了解（rms=%.1f cm）" % res["rms"]
+    return True, "残差超过基站跨距 -> 拒绝出解（status=%d），与 C 的守卫一致" % st
+
+
+def _r_mode_numbers():
+    """DL_SOLVE_MODE_* 的数值两侧必须一致。"""
+    names = (("DL_SOLVE_MODE_3D", solver.SOLVE_MODE_3D),
+             ("DL_SOLVE_MODE_2D_COPLANAR", solver.SOLVE_MODE_2D_COPLANAR),
+             ("DL_SOLVE_MODE_2D_FEW", solver.SOLVE_MODE_2D_FEW),
+             ("DL_SOLVE_MODE_2D_FALLBACK", solver.SOLVE_MODE_2D_FALLBACK))
+    bad = []
+    for c_name, py_val in names:
+        m = re.search(r"#define\s+%s\s+(\d+)u?" % c_name, _c_text(PROTO_C))
+        if m is None:
+            bad.append("%s 在 C 头文件里找不到" % c_name)
+        elif int(m.group(1)) != py_val:
+            bad.append("%s: C=%s Python=%d" % (c_name, m.group(1), py_val))
+    if bad:
+        return False, "; ".join(bad)
+    return True, "4 个 DL_SOLVE_MODE_* 的数值两侧一致"
+
+
+def _r_z_info():
+    """z_info < Z_INFO_MIN 的 3-D 结果不可用。"""
+    if not _has(SOLVER_C, r"Z_INFO_MIN"):
+        return False, "C 里找不到 Z_INFO_MIN"
+    if solver._z_result_usable(False, solver.Z_INFO_MIN * 0.5):
+        return False, "z_info 低于门限时 Python 仍然认为高度可用"
+    if not solver._z_result_usable(False, solver.Z_INFO_MIN * 2.0):
+        return False, "z_info 高于门限时 Python 反而认为高度不可用"
+    if not solver._z_result_usable(True, 0.0):
+        return False, "2-D 解的高度被误判为不可用"
+    return True, "z_info 门限 %.3f 两侧行为一致（低于即拒绝 3-D 结果）" % solver.Z_INFO_MIN
+
+
+def _r_legacy_gone():
+    """旧的 n < 5 降级规则必须已经从固件里删干净。"""
+    if _has(SOLVER_C, r"if\s*\(\s*n\s*<\s*5\s*\)"):
+        return False, "C 里还留着可执行的 n < 5 降级规则"
+    try:
+        with io.open(os.path.join(_HERE, "solver.py"), "r",
+                     encoding="utf-8") as fh:
+            py = fh.read()
+    except Exception:
+        return False, "读不到 sim/solver.py"
+    n = len(re.findall(r"n\s*<\s*5", py))
+    if n > 1:
+        return False, "sim/solver.py 里有 %d 处 n < 5（只允许在 legacy 分支里有一处）" % n
+    return True, "旧的 n < 5 降级规则只留在 Python 的 legacy 对照分支里"
+
+
+def _r_three_guards():
+    """三条守卫（重合 / 奇异 / 残差）必须都还在。"""
+    missing = []
+    if not _has(SOLVER_C, r"COINCIDENT_CM"):
+        missing.append("重合基站")
+    if not _has(SOLVER_C, r"SING_THRESH"):
+        missing.append("奇异矩阵")
+    if not _has(SOLVER_C, r"br\s*>=\s*0"):
+        missing.append("残差下界")
+    if not _has(SOLVER_C, r"br\s*<=\s*spread"):
+        missing.append("残差上界")
+    if missing:
+        return False, "C 里少了守卫：" + "、".join(missing)
+    return True, "三条守卫（重合 / 奇异 / 残差区间）都在固件里"
+
+
+def _r_win_gate():
+    """TDOA 窗口的 3σ 门限：拒绝之后漂移量冻结（固件现在的行为）。"""
+    if not _has(WINDOW_C, r"DL_TDOA_REJ_K"):
+        return False, "C 里找不到 DL_TDOA_REJ_K"
+    if not _has(WINDOW_C, r"w->inc"):
+        return False, "C 里找不到预测里的漂移量 w->inc"
+    w = sysmodel.TdoaWindow()
+    for x in (1000, 1010, 1020):
+        w.push(x)
+    inc_before = w.inc
+    accepted = w.push(1020 + 10000)      # 跳变 10000 DTU，门限一定拒绝
+    if accepted:
+        return False, "3σ 门限没有拒绝跳变样本（固件里是会拒绝的）"
+    if w.inc != inc_before:
+        return False, ("拒绝之后漂移量变了（%d -> %d）；固件里 inc 不会更新，"
+                       "pred 因此冻结" % (inc_before, w.inc))
+    return True, ("3σ 门限拒绝跳变样本后 inc 冻结在 %d（复现固件现状："
+                  "被拒后没有恢复机制）" % w.inc)
+
+
+def _r_win_arithmetic():
+    """窗口的均值 / 漂移 / 噪声公式。"""
+    w = sysmodel.TdoaWindow()
+    for x in (100, 110, 125, 130):
+        w.push(x)
+    if w.mean != 116:
+        return False, "窗口均值 = %d，C 的公式给出 116" % w.mean
+    if w.inc != 10:
+        return False, "窗口漂移 = %d，C 的公式给出 10" % w.inc
+    want = math.sqrt(25.0 / 2.0) * proto.CM_PER_DTU_F
+    if abs(w.sigma_cm - want) > 1e-4:
+        return False, "窗口噪声 = %.4f cm，C 的公式给出 %.4f cm" % (w.sigma_cm, want)
+    return True, ("窗口均值 116 / 漂移 10 / 噪声 %.4f cm —— 与 C 的"
+                  "var(x)=var(d)/2 一致" % w.sigma_cm)
+
+
+def _r_win_weight():
+    """测量权重的上下限截断。"""
+    if not _has(WINDOW_C, r"dl_tdoa_win_weight"):
+        return False, "C 里找不到 dl_tdoa_win_weight"
+    w = sysmodel.TdoaWindow()
+    w.sigma_cm = 0.0
+    if abs(w.weight() - 1.0) > 1e-9:
+        return False, "未知噪声时权重 = %.6f，C 的公式给出 1.0" % w.weight()
+    w.sigma_cm = 1.0
+    if abs(w.weight() - 1.0 / 9.0) > 1e-6:
+        return False, "低于下限的噪声权重 = %.6f，C 的公式给出 1/9" % w.weight()
+    w.sigma_cm = 1000.0
+    if abs(w.weight() - 1.0 / 10000.0) > 1e-9:
+        return False, "高于上限的噪声权重 = %.8f，C 的公式给出 1/10000" % w.weight()
+    return True, "权重的上下限截断（3 cm / 100 cm）与 C 一致"
+
+
+def _r_win_overflow():
+    """int32 溢出保护：超出 +-2^30 DTU 的样本直接拒收。"""
+    if not _has(WINDOW_C, r"1073741824"):
+        return False, "C 里找不到 int32 溢出保护"
+    w = sysmodel.TdoaWindow()
+    if w.push(1073741825):
+        return False, "超大样本被收进了窗口"
+    if w.rej != 1:
+        return False, "超大样本没有被计入 rej（rej=%d）" % w.rej
+    return True, "超大样本被拒收并计入 rej（与 C 一致）"
+
+
+def _r_gate_matches_firmware():
+    """3D 接受判据必须和固件现在用的那一个一致。
+
+    这是最要命的一条：常量全对、解算流程全对，只要"用哪个判据决定要不要
+    出 3D 解"不一样，模拟器给出的坐标就和板子给的不一样——而且从外面
+    看不出来（数值都合理，只是偏了 60 cm）。
+
+    所以判据不是写死在 Python 里的，而是**从固件源码里读出来的**：
+      * 固件里有 DL_TDOA_SIGMA_Z_MAX_CM  -> 固件用 sigma_z
+      * 固件里有 cond3 > DL_TDOA_COND_MAX -> 固件用 cond3
+    然后要求 Python 的默认策略（solver.FIRMWARE_POLICY）正好是前者。
+    """
+    fw_sigma = _has(SOLVER_C, r"DL_TDOA_SIGMA_Z_MAX_CM")
+    fw_cond3 = _has(SOLVER_C, r"cond3\s*>\s*DL_TDOA_COND_MAX")
+    if fw_sigma and fw_cond3:
+        return False, ("固件里同时有 sigma_z 和 cond3 两个判据 —— "
+                      "Python 端不知道该跟哪个，请先确定固件的最终行为")
+    if fw_sigma:
+        want = "sigma_z"
+    elif fw_cond3:
+        want = "cond3"
+    else:
+        return False, "固件里既没有 DL_TDOA_SIGMA_Z_MAX_CM 也没有 cond3 判据"
+
+    gate = solver.POLICY_GATE.get(solver.FIRMWARE_POLICY)
+    if gate != want:
+        return False, ("固件用的是 %s 判据，但模拟器的默认策略 %r 用的是 %s"
+                       % (want, solver.FIRMWARE_POLICY, gate))
+    if want == "sigma_z":
+        # 固件已经采用了 sigma_z 判据（P1-A 落地）。这时候"提案策略必须与
+        # 固件不同"这条要求已经不适用了——它说的是"固件还没改的时候"。
+        # 但旧策略必须仍然保留，否则就没有回归对照了。
+        if solver.POLICY_GATE.get("r7m") == gate:
+            return False, ("旧策略 r7m 也变成了 %s 判据，回归对照失效" % gate)
+        return True, ("固件=%s 判据，模拟器默认策略 %r 一致（旧策略 r7m 保留为对照）"
+                       % (want, solver.FIRMWARE_POLICY))
+    # 固件还在用旧判据：提案策略必须与之不同，否则预览失去意义
+    if solver.POLICY_GATE.get("r7m2") == gate:
+        return False, ("r7m2（提案）策略和固件策略用的是同一个判据 —— "
+                       "预览就失去意义了")
+    return True, ("固件=%s 判据，模拟器默认策略 %r 一致"
+                   % (want, solver.FIRMWARE_POLICY))
+
+RULES = (
+    ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
+    ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
+    ("solver", "共面网络高度被约束", _r_coplanar),
+    ("solver", "非共面默认 3D 解", _r_3d_default),
+    ("solver", "重合基站算同一位置", _r_coincident),
+    ("solver", "残差超界拒绝出解", _r_residual),
+    ("solver", "解算模式编号一致", _r_mode_numbers),
+    ("solver", "z_info 门限一致", _r_z_info),
+    ("solver", "旧 n<5 规则已删除", _r_legacy_gone),
+    ("solver", "三条守卫都在", _r_three_guards),
+    ("solver", "3D 接受判据与固件一致", _r_gate_matches_firmware),
+    ("window", "3σ 门限与漂移冻结", _r_win_gate),
+    ("window", "窗口均值/漂移/噪声", _r_win_arithmetic),
+    ("window", "权重上下限截断", _r_win_weight),
+    ("window", "int32 溢出保护", _r_win_overflow),
+)
+
+
+def run():
+    """Return (rows, drift) where rows are (area, name, status, detail)."""
+    rows = []
+    drift = 0
+    for area, name, fn in RULES:
+        try:
+            ok, detail = fn()
+        except Exception as exc:                 # pragma: no cover
+            ok, detail = False, "规则本身跑挂了: %r" % (exc,)
+        rows.append((area, name, "OK" if ok else "DRIFT", detail))
+        if not ok:
+            drift += 1
+    return rows, drift
+
+
+def format_report(rows):
+    out = []
+    area = None
+    for a, name, status, detail in rows:
+        if a != area:
+            area = a
+            out.append("  --- %s ---" % area)
+        out.append("  [%-5s] %-24s %s" % (status, name, detail))
+    out.append("-" * 72)
+    bad = len([r for r in rows if r[2] != "OK"])
+    out.append("  %d algorithm rules checked, %d drifted" % (len(rows), bad))
+    return "\n".join(out)

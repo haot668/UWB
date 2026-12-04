@@ -32,6 +32,43 @@ COND_MAX = 1000.0          # DL_TDOA_COND_MAX
 STEP_MAX_CM = 30.0         # DL_TDOA_STEP_MAX_CM
 BACKTRACKS = 6             # DL_TDOA_BACKTRACKS
 GAIN_SQ = 0.6              # DL_TDOA_3D_GAIN_SQ
+# R7-M2 / P1-A: the height's uncertainty.  SIGMA_TDOA_CM is the nominal
+# noise of one TDOA measurement -- the yardstick the CRLB needs; the
+# threshold SIGMA_Z_MAX_CM is the largest height uncertainty that is
+# still worth publishing.
+SIGMA_TDOA_CM = 5.0        # DL_TDOA_SIGMA_TDOA_CM
+SIGMA_Z_MAX_CM = 40.0      # DL_TDOA_SIGMA_Z_MAX_CM (measured, see the docs)
+
+# What happens when the height is not determined well enough:
+#   "flag"      the 3D position AND the 3D height are kept -- the 3D fit is
+#               still the better fit -- but the height is NOT published as a
+#               measurement (z_valid = 0).  THIS IS WHAT THE FIRMWARE DOES.
+#   "reject"    the 3D attempt is refused and the horizontal one takes over
+#               (this is what the old cond3 gate did) -- an experiment, not
+#               the firmware
+#   "invalidate" the 3D position is kept -- x and y are still the best fit
+#               -- and the height is pinned to the reference height -- also
+#               an experiment only
+SIGMA_Z_ACTION = "flag"
+
+# Which gate refuses the 3-D attempt.  It is a property of the POLICY:
+#   "none"     the firmware before R7-M -- no gate at all
+#   "cond3"    R7-M, the firmware before R7-M2: the ratio between the
+#              pivots of the Cholesky factorisation of the 3x3 normal
+#              matrix, compared against DL_TDOA_COND_MAX (1000).  It is
+#              kept here as the REGRESSION BASELINE of the new criterion.
+#   "sigma_z"  R7-M2 / P1-A: the Cramer-Rao bound of the height.  This one
+#              is what the firmware does now.
+POLICY_GATE = {
+    "legacy": "none",
+    "r7m":    "cond3",
+    "r7m2":   "sigma_z",
+}
+
+# The policy that mirrors the firmware AS IT STANDS.  The simulator has
+# to default to this one: a simulator that quietly predicts a firmware
+# that does not exist yet is worse than no simulator at all.
+FIRMWARE_POLICY = "r7m2"
 
 # The solve modes (R7-M) — the same numbers as DL_SOLVE_MODE_*.
 SOLVE_MODE_3D = 0
@@ -51,19 +88,30 @@ CM_PER_DTU = CM_PER_DTU_F
 #
 # The policy is a SWITCH so that the two can be run over the same fixed
 # scenarios and compared -- the shadow comparison (run.py --shadow).
-POLICY = "r7m"
+POLICY = "r7m2"
 
 
 def set_policy(policy):
-    """Select the solver policy: "r7m" (current) or "legacy" (before R7-M)."""
+    """Select the solver policy.
+
+    "legacy"  the firmware before R7-M (fewer than five anchors -> 2-D)
+    "r7m"     the firmware between R7-M and R7-M2: the cond3 gate
+    "r7m2"    the firmware as it stands (R7-M2 / P1-A): the sigma_z
+              criterion in place of the cond3 gate -- the simulator default
+    """
     global POLICY
-    if policy not in ("r7m", "legacy"):
+    if policy not in POLICY_GATE:
         raise ValueError("unknown solver policy: %r" % (policy,))
     POLICY = policy
 
 
 def policy():
     return POLICY
+
+
+def gate():
+    """Which gate the current policy uses to refuse the 3-D attempt."""
+    return POLICY_GATE.get(POLICY, POLICY_GATE[FIRMWARE_POLICY])
 
 
 class Anchor(object):
@@ -129,6 +177,46 @@ def _cond3_of(H):
     return mx / mn
 
 
+def _hinv33(Hobs):
+    """(H^-1)[3][3] of a 3x3 matrix: the top-left 2x2 minor over the
+    determinant.  It is the factor by which the noise of the height is
+    amplified: sigma_z = sigma_tdoa * sqrt(this)."""
+    a, b, c = Hobs[0]
+    d, e, f = Hobs[1]
+    gh, i = Hobs[2][0], Hobs[2][1]
+    h22 = Hobs[2][2]
+    det = a * (e * h22 - f * i) - b * (d * h22 - f * gh) + c * (d * i - e * gh)
+    minor = a * e - b * d
+    if det <= 0.0 or minor <= 0.0:
+        return None
+    return minor / det
+
+
+def _sigma_z_of(Hobs, sumsq, used_count):
+    """The uncertainty of the HEIGHT at the published position (R7-M2 /
+    P1-A).
+
+    It is the Cramer-Rao bound of the height: sigma_z = sigma * sqrt((H^-1)33)
+    where H is the unit-weight observability matrix (the pure geometry) and
+    sigma is the noise of one TDOA measurement.
+
+    The noise scale is taken from the residuals of the fit when the system
+    has a degree of freedom to spare (three unknowns, so a fit of four or
+    more measurements has one), and from the nominal noise of the system
+    otherwise -- with exactly three measurements the fit is exactly
+    determined and its residual is zero whatever the noise is.
+    """
+    h33 = _hinv33(Hobs)
+    if h33 is None:
+        return float("inf")
+    sigma = SIGMA_TDOA_CM
+    if used_count > 3 and sumsq > 0.0:
+        sigma_resid = math.sqrt(sumsq / float(used_count - 3))
+        if sigma_resid > sigma:
+            sigma = sigma_resid
+    return sigma * math.sqrt(h33)
+
+
 def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
     """One evaluation of the fit at the position (x, y, z).
 
@@ -139,6 +227,7 @@ def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
     at the position of the last step.
     """
     H = [[0.0] * 3 for _ in range(3)]
+    Hobs = [[0.0] * 3 for _ in range(3)]
     g = [0.0, 0.0, 0.0]
     res = [0.0] * DL_MAX_ANCHORS
     rms = 0.0
@@ -189,6 +278,16 @@ def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
         H[1][1] += J1 * J1 * we
         H[1][2] += J1 * J2 * we
         H[2][2] += J2 * J2 * we
+        # The OBSERVABILITY matrix (R7-M2 / P1-A): the same Jacobian rows,
+        # but with the OUTLIER weight only -- no noise weight.  It is the
+        # pure geometry, so its inverse says how many centimetres of height
+        # one centimetre of TDOA noise costs.
+        Hobs[0][0] += J0 * J0 * w
+        Hobs[0][1] += J0 * J1 * w
+        Hobs[0][2] += J0 * J2 * w
+        Hobs[1][1] += J1 * J1 * w
+        Hobs[1][2] += J1 * J2 * w
+        Hobs[2][2] += J2 * J2 * w
         g[0] -= J0 * res[k] * we
         g[1] -= J1 * res[k] * we
         g[2] -= J2 * res[k] * we
@@ -196,13 +295,17 @@ def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
     H[1][0] = H[0][1]
     H[2][0] = H[0][2]
     H[2][1] = H[1][2]
+    Hobs[1][0] = Hobs[0][1]
+    Hobs[2][0] = Hobs[0][2]
+    Hobs[2][1] = Hobs[1][2]
 
     denom = float(used_count - 1) if used_count > 0 else 1.0
     return {
-        "H": H, "g": g, "res": res,
+        "H": H, "g": g, "res": res, "Hobs": Hobs,
         "rms": math.sqrt(rms / denom),
         "w_rms": math.sqrt(weighted_rms / denom),
         "used": used_count,
+        "sumsq": rms,
     }
 
 
@@ -344,8 +447,42 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
     # R7-M: the 3D attempt is refused when the whole matrix is badly
     # conditioned.  The horizontal attempt takes over.
     cond3 = _cond3_of(Hlast)
-    if not use_2d and POLICY == "r7m" and cond3 > COND_MAX:
-        return None
+    # R7-M2 / P1-A: the height is judged by its OWN uncertainty.  cond3 is
+    # the ratio between the pivots of the Cholesky factorisation, which
+    # says nothing about the height: it is the product of the horizontal
+    # information and the VERTICAL IGNORANCE, so it is LARGEST exactly
+    # where the horizontal geometry is best -- the room centre -- and
+    # smallest at the edges.  The gate therefore refused the best
+    # positions and accepted the worst ones.
+    #
+    # The Cramer-Rao bound of the height is the physical quantity:
+    #   sigma_z = sigma_tdoa * sqrt((H^-1)33)
+    # It is the same for every topology and it means what it says: the
+    # height is published only when it is known to better than
+    # SIGMA_Z_MAX_CM.
+    sigma_z = 0.0
+    z_too_uncertain = False
+    if not use_2d:
+        sigma_z = _sigma_z_of(ev["Hobs"], ev["sumsq"], ev["used"])
+        if sigma_z == float("inf"):
+            # The vertical direction is not determined at all: the 3D
+            # attempt is DEGENERATE and the horizontal one takes over.
+            # This is the only case in which the sigma_z criterion ends
+            # the attempt (mirrors sigma_z_of() >= 1e29 in the C file).
+            return None
+        z_too_uncertain = (sigma_z > SIGMA_Z_MAX_CM)
+    if not use_2d:
+        g = gate()
+        if g == "cond3":
+            if cond3 > COND_MAX:
+                return None
+        elif g == "sigma_z":
+            # The criterion does NOT refuse the 3D attempt: an uncertain
+            # height does not make the fit worse.  It decides whether the
+            # HEIGHT may be published (see tdoa_solve_seeded_w below).
+            # "reject" is an experiment, not the firmware.
+            if z_too_uncertain and SIGMA_Z_ACTION == "reject":
+                return None
 
     clean = 0
     for k in range(1, n):
@@ -355,6 +492,7 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
     return {
         "x": x, "y": y, "z": z, "rms": ev["w_rms"],
         "n_used": clean, "z_info": last_z_info, "cond3": cond3,
+        "sigma_z": sigma_z, "z_too_uncertain": z_too_uncertain,
     }
 
 
@@ -557,6 +695,16 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
 
     z_valid = 0 if used_2d else 1
     z = cz if used_2d else bz
+    # R7-M2 / P1-A: the height can be determined and still be worthless.
+    # When its uncertainty is larger than the threshold, the height is not
+    # published -- but the 3D POSITION and the 3D HEIGHT are both kept,
+    # because the 3D fit is still the better fit; only the flag that says
+    # "this height was measured" is taken away.
+    if (z_valid and best.get("z_too_uncertain")
+            and gate() == "sigma_z"):
+        z_valid = 0
+        if SIGMA_Z_ACTION == "invalidate":
+            z = cz
 
     # Which branch produced the answer (R7-M).
     if not used_2d:
@@ -584,6 +732,10 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
         "mode": mode,
         "dz_spread": dz_spread,
         "coplanar": (1 if coplanar else 0),
+        # R7-M2 / P1-A: the uncertainty of the height at the published
+        # position (cm), and whether it was too large to be published.
+        "sigma_z": best.get("sigma_z", 0.0),
+        "z_too_uncertain": (1 if best.get("z_too_uncertain") else 0),
     }, (1 if z_valid else 0)
 
 

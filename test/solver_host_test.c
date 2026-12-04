@@ -177,6 +177,57 @@ static float zinfo_at(const dl_anchor_entry_t *a, int n, float px, float py, flo
       return (tr > 0.0f) ? (H22 / tr) : 0.0f; }
 }
 
+/* The Cramer-Rao bound of the HEIGHT at a given point (R7-M2 / P1-A).
+ *
+ * This mirrors sigma_z_of() in the solver: the observability matrix (the
+ * sum of the outer products of the TDOA Jacobian rows, with the OUTLIER
+ * weight only -- no noise weight) and
+ *
+ *       sigma_z = sigma * sqrt((H^-1)33)
+ *
+ * with sigma the nominal noise of one TDOA measurement.  It is computed
+ * HERE at the TRUE tag position, so the geometry of each case can be read
+ * independently of what the solver decided to publish.
+ *
+ * NOTE: the solver scales sigma with the residuals of its own fit when the
+ * system has a degree of freedom to spare; this helper uses the nominal
+ * noise, so the two agree exactly for an exactly determined network (four
+ * anchors) and the helper is a lower bound in the noisy cases. */
+static float sigma_z_at(const dl_anchor_entry_t *a, int n,
+                        float px, float py, float pz)
+{
+    float H00 = 0, H01 = 0, H02 = 0, H11 = 0, H12 = 0, H22 = 0;
+    float r0, j0, j1, j2;
+    int k;
+    float dx = px - (float)a[0].x_cm;
+    float dy = py - (float)a[0].y_cm;
+    float dz = pz - (float)a[0].z_cm;
+    float det, minor;
+
+    r0 = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (r0 < 1.0f) r0 = 1.0f;
+    j0 = dx / r0; j1 = dy / r0; j2 = dz / r0;
+
+    for (k = 1; k < n; k++) {
+        float ddx = px - (float)a[k].x_cm;
+        float ddy = py - (float)a[k].y_cm;
+        float ddz = pz - (float)a[k].z_cm;
+        float rk = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
+        float J0, J1, J2;
+        if (rk < 1.0f) rk = 1.0f;
+        J0 = ddx / rk - j0; J1 = ddy / rk - j1; J2 = ddz / rk - j2;
+        H00 += J0 * J0; H01 += J0 * J1; H02 += J0 * J2;
+        H11 += J1 * J1; H12 += J1 * J2; H22 += J2 * J2;
+    }
+
+    det = H00 * (H11 * H22 - H12 * H12)
+        - H01 * (H01 * H22 - H12 * H02)
+        + H02 * (H01 * H12 - H11 * H02);
+    minor = H00 * H11 - H01 * H01;
+    if (!(det > 1e-6f) || !(minor > 0.0f)) return 1e30f;
+    return DL_TDOA_SIGMA_TDOA_CM * sqrtf(minor / det);
+}
+
 /* The name of a solve mode (R7-M), for the report of the harness. */
 static const char *mode_name(uint8_t m)
 {
@@ -259,10 +310,11 @@ static int run_case(const char *name,
     float dcen = sqrtf(dcx * dcx + dcy * dcy);
 
     printf("%-34s ret=%2d  pos=(%8.1f,%8.1f,%8.1f)  err=%8.1f cm  err3=%8.1f cm  rms=%7.2f cm"
-           "  n_inl=%u  dist_to_centroid=%8.1f cm  cond=%.4f  cond3=%.1f  zinfo=%.4f  mode=%s",
+           "  n_inl=%u  dist_to_centroid=%8.1f cm  cond=%.4f  cond3=%.1f  zinfo=%.4f  sigmaz=%8.1f  mode=%s",
            name, ret, x, y, z, err, err3, rms, (unsigned)ninl, dcen,
            cond_ratio_at(a, n, tx, ty), cond3_at(a, n, tx, ty, tz),
-           zinfo_at(a, n, tx, ty, tz), mode_name(smode));
+           zinfo_at(a, n, tx, ty, tz), sigma_z_at(a, n, tx, ty, tz),
+           mode_name(smode));
     if (ret == 0 && dcen < 1.0f) printf("   <== IS THE CENTROID");
     printf("\n");
     if (mode_out) *mode_out = smode;
@@ -558,6 +610,60 @@ int main(void)
                (double)e3_3d, (double)e3_flat);
         expect(e3_3d < e3_flat,
                "case 19: the 3D solve is closer than the pinned anchor plane");
+    }
+
+    /* ── Case 20: the height's own uncertainty decides what is PUBLISHED ──
+     *
+     * R7-M2 / P1-A.  The old judge (cond3, the ratio between the pivots of
+     * the Cholesky factorisation) was not a measure of the height at all:
+     * it is the product of the horizontal information and the VERTICAL
+     * IGNORANCE, so it is LARGEST exactly where the horizontal geometry is
+     * best.  It therefore refused the best positions of a network and
+     * accepted the worst ones -- measured on the host simulation, the
+     * four-anchor mixed-height network below lost 35 % of its accuracy
+     * because of it.
+     *
+     * The criterion now is the Cramer-Rao bound of the height:
+     *
+     *       sigma_z = sigma * sqrt((H^-1)33)
+     *
+     * This network is a 4 x 3 m room whose four anchors hang 60 cm apart in
+     * height: the height is there, but the vertical direction of the fit is
+     * weak, so the height is known only to within a few tens of centimetres.
+     * The 3D solve is still the better fit and its x/y are published; the
+     * height is NOT published as a measurement, because its uncertainty is
+     * larger than DL_TDOA_SIGMA_Z_MAX_CM. */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,    0,   0, 200 };
+        a[1] = (dl_anchor_entry_t){ 2,  400,   0, 220 };
+        a[2] = (dl_anchor_entry_t){ 3,  400, 300, 180 };
+        a[3] = (dl_anchor_entry_t){ 4,    0, 300, 240 };
+        printf("\n--- case 20: 4 anchors 60 cm apart in height, tag below\n");
+        printf("    (the height is uncertain: it is not published as a measurement)\n");
+        int ret = run_case("3d/uncertain-height", a, 4, 130, 80, 60, 0, 0, &m, NULL);
+        expect(m == DL_SOLVE_MODE_3D,
+               "case 20 should be a 3D solve (the position is the 3D fit)");
+        expect(ret == 0,
+               "case 20 must NOT publish the height as a measurement");
+    }
+
+    /* ── Case 21: the same criterion on a network that DOES see the height ─
+     *
+     * The four anchors are 80 cm apart in height in a 4 x 3 m room: the
+     * vertical direction is well observed, the height is known to a few
+     * centimetres, and it is published as a measurement. */
+    {
+        uint8_t m = 0;
+        a[0] = (dl_anchor_entry_t){ 1,    0,   0, 250 };
+        a[1] = (dl_anchor_entry_t){ 2,  400,   0, 200 };
+        a[2] = (dl_anchor_entry_t){ 3,  400, 300, 280 };
+        a[3] = (dl_anchor_entry_t){ 4,    0, 300, 220 };
+        printf("\n--- case 21: 4 anchors 80 cm apart in height, tag below\n");
+        printf("    (the height is observed well enough to be published)\n");
+        int ret = run_case("3d/observed-height", a, 4, 130, 80, 60, 0, 0, &m, NULL);
+        expect(m == DL_SOLVE_MODE_3D, "case 21 should be a 3D solve");
+        expect(ret == 1, "case 21 should publish the height");
     }
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);

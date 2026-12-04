@@ -32,6 +32,8 @@ import sysmodel                   # noqa: E402
 import tagmodel                   # noqa: E402
 import parity                     # noqa: E402
 import scenarios                  # noqa: E402
+import algo_rules                  # noqa: E402
+import baseline                    # noqa: E402
 
 
 class Checker(object):
@@ -160,7 +162,7 @@ def run():
     ck.check("solver: the gain test present", bool(hits),
               "line %s" % hits)
     # the verdict must be taken at the FINAL position
-    hits = _grep("shared/downlink/tdoa_solver.c", r"Hlast, g, res")
+    hits = _grep("shared/downlink/tdoa_solver.c", r"Hlast, Hlast_obs, g, res")
     ck.check("solver: the verdict is taken at the final position",
               bool(hits), "line %s" % hits)
     # fusion_tag.c : slot compensation needs at least three selected anchors
@@ -290,7 +292,8 @@ def run():
     # --------------------------------------------------------------- #
     # 7. every scenario must exist and be runnable
     # --------------------------------------------------------------- #
-    for name in ("nominal", "nominal8", "flat4", "drift", "noisy",
+    for name in ("nominal", "nominal8", "flat4", "four_mixed", "drift",
+                 "noisy",
                  "txjitter", "txjitter_mid", "one_down", "two_down",
                  "net_not_ready", "unidirectional", "no_twr_corr",
                  "wrong_coords", "tag_out_of_reach", "nlos_bias",
@@ -335,8 +338,116 @@ def run():
     ck.check("moving_tag stays inside its bounds for 60 s", inside,
              "violation=%s" % (worst,))
 
-    return ck
+    # --------------------------------------------------------------- #
+    # 8. algorithm-level parity with the firmware (the behavioural alarm)
+    #    Constants can stay identical while a branch changes underneath.
+    #    These rules read the C sources and re-run synthetic inputs through
+    #    the Python port, so a silent logic change cannot pass unnoticed.
+    # --------------------------------------------------------------- #
+    arows, adrift = algo_rules.run()
+    ck.check("parity: no algorithm rule drift (%d checked)" % len(arows),
+             adrift == 0,
+             "; ".join("%s/%s %s (%s)" % (r[0], r[1], r[2], r[3])
+                       for r in arows if r[2] != "OK") or "all OK")
 
+    # --------------------------------------------------------------- #
+    # 9. the regression-baseline module must notice a regression
+    # --------------------------------------------------------------- #
+    # 9a. metrics_of() squeezes a scenario report into comparable scalars
+    fake_rep = {"tag0": {"solves": 10, "solved": 10, "err_mean_cm": 12.5,
+                         "err_rmse_cm": 20.0, "err_max_cm": 33.0,
+                         "err_mean_3d_cm": 7.0, "err_win_mean_cm": 15.0,
+                         "degraded_pct": 10.0}}
+    m = baseline.metrics_of(fake_rep)
+    ck.eq("baseline: metrics_of keeps every metric",
+          sorted(m.keys()), sorted(k for k, _ in baseline.METRICS))
+    ck.near("baseline: metrics_of reads the values",
+            m.get("err_mean_cm"), 12.5, 1e-6)
+    ck.check("baseline: metrics_of ignores non-tag sections",
+             "scenario" not in m and "anchors" not in m, "keys=%s" % list(m))
+
+    # 9b. compare() must flag a worse error and a better one correctly
+    base_m = {"nominal": {"solved": 10, "err_mean_cm": 10.0}}
+    cur_m = {"nominal": {"solved": 10, "err_mean_cm": 20.0}}
+    rows_b = baseline.compare(base_m, cur_m, tol_pct=5.0)
+    st = dict((r["metric"], r["status"]) for r in rows_b)
+    ck.eq("baseline: a doubled error is flagged WORSE",
+          st.get("err_mean_cm"), "WORSE")
+    ck.eq("baseline: an unchanged metric stays SAME",
+          st.get("solved"), "SAME")
+    rows_b2 = baseline.compare(base_m, {"nominal": {"solved": 10,
+                                          "err_mean_cm": 5.0}},
+                                tol_pct=5.0)
+    st2 = dict((r["metric"], r["status"]) for r in rows_b2)
+    ck.eq("baseline: a halved error is flagged BETTER",
+          st2.get("err_mean_cm"), "BETTER")
+    ck.check("baseline: regressions() only reports the bad rows",
+             len(baseline.regressions(rows_b)) == 1,
+             "n=%d" % len(baseline.regressions(rows_b)))
+    rows_m = baseline.compare(base_m, {}, tol_pct=5.0)
+    ck.eq("baseline: a vanished scenario is MISSING",
+          rows_m[0]["status"], "MISSING")
+    rows_n = baseline.compare({}, cur_m, tol_pct=5.0)
+    ck.eq("baseline: an added scenario is NEW", rows_n[0]["status"], "NEW")
+
+    # 9c. save()/load() must round-trip through disk
+    import tempfile
+    tmp_path = os.path.join(tempfile.gettempdir(), "sim_baseline_selftest.json")
+    try:
+        baseline.save(tmp_path, base_m, duration_ms=1000)
+        back = baseline.load(tmp_path)
+        ck.eq("baseline: save/load round-trips the scenarios",
+              back.get("scenarios"), base_m)
+        ck.check("baseline: save() records the metadata",
+                 back.get("meta", {}).get("duration_ms") == 1000,
+                 "meta=%s" % back.get("meta"))
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+    # --------------------------------------------------------------- #
+    # 10. the solver policies: the default MUST be the one that mirrors
+    #     the firmware, and the proposal must not be reachable by accident
+    # --------------------------------------------------------------- #
+    fw_pol = solver.FIRMWARE_POLICY
+    ck.check("solver: the firmware policy exists",
+             fw_pol in solver.POLICY_GATE,
+             "policy=%r" % fw_pol)
+    ck.check("solver: the default policy is the firmware policy",
+             solver.policy() == fw_pol,
+             "policy=%r firmware=%r" % (solver.policy(), fw_pol))
+    ck.check("solver: the firmware policy uses a 3D gate",
+             solver.POLICY_GATE.get(fw_pol) in ("cond3", "sigma_z"),
+             "gate=%r" % solver.POLICY_GATE.get(fw_pol))
+    # (R7-M2 / P1-A) The proposal has LANDED: the firmware policy is now
+    # the one that uses the sigma_z criterion.  What must still hold is
+    # that the OLD firmware (the cond3 gate) is kept as a policy, so that
+    # the two can be run over the same scenarios and compared.
+    ck.check("solver: the old cond3 policy is kept as the regression baseline",
+             solver.POLICY_GATE.get("r7m") != solver.POLICY_GATE.get(fw_pol),
+             "firmware=%r old=%r" % (solver.POLICY_GATE.get(fw_pol),
+                                     solver.POLICY_GATE.get("r7m")))
+
+    # the policy switch must work and must be restorable
+    try:
+        solver.set_policy("r7m2")
+        ck.eq("solver: the proposal policy switches the gate",
+              solver.gate(), "sigma_z")
+        solver.set_policy("legacy")
+        ck.eq("solver: the legacy policy switches the gate off",
+              solver.gate(), "none")
+    finally:
+        solver.set_policy(fw_pol)
+    ck.eq("solver: the policy is restored", solver.policy(), fw_pol)
+    try:
+        solver.set_policy("no-such-policy")
+        ck.check("solver: an unknown policy is refused", False, "no error")
+    except ValueError:
+        ck.check("solver: an unknown policy is refused", True, "")
+
+    return ck
 
 def main():
     ck = run()

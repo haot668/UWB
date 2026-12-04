@@ -589,6 +589,11 @@ class SimTag(object):
         # R7-M: which branch of the solver produced the answer, and how
         # much the anchors differ in height.
         info["mode"] = res.get("mode", 0)
+        # R7-M2 / P1-A: the uncertainty of the height at the published
+        # position (cm) and whether the height was too uncertain to be
+        # published.
+        info["sigma_z"] = res.get("sigma_z", 0.0)
+        info["z_valid"] = res.get("z_valid", 0)
         info["dz_spread"] = res.get("dz_spread", 0.0)
         # The quality score the tag would report (R6/H7) — the same four
         # factors as the firmware.
