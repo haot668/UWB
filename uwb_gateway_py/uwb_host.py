@@ -79,18 +79,31 @@ QUALITY_NONE = 65535
 # THE QUALITY THRESHOLDS (R6/H7) — ONE source of truth.
 #
 # The numbers live in the firmware: shared/shared_data/downlink_protocol.h
-# (DL_Q_GOOD / DL_Q_OK / DL_Q_OUTLIER / DL_Q_CALIB_ID).  The gateway
-# reports them (AT+CALIB? -> +CALIB,<good>,<ok>,<outlier>,<calib_id>) and
-# the host asks for them, so the two cannot drift apart.
+# (DL_Q_GOOD / DL_Q_OK / DL_Q_OUTLIER / DL_Q_CALIB_ID / DL_Q_JUMP_MIN).
+# The gateway reports them (AT+CALIB? ->
+# +CALIB,<good>,<ok>,<outlier>,<calib_id>,<jump_min>) and the host asks
+# for them, so the two cannot drift apart.
 #
 # The values below are only the FALLBACK for a gateway that does not
 # answer the command (an old firmware).  They are the same numbers as the
 # ones in the header — if the header changes, they change with it (see
 # sim/q_calib.py, which is where the numbers come from).
+#
+# R7-A: Q_OUTLIER and Q_JUMP_MIN are TWO different questions and must not
+# be merged:
+#
+#   Q_OUTLIER  "is this fix worthless?" — a fix below it is rejected and
+#              its position is not taken.
+#   Q_JUMP_MIN "may this jump be believed?" — a fix that moved further
+#              than the tag could physically have moved is an outlier
+#              only when its quality is below this.  A fix with a
+#              middling quality may really be a moving tag or a zone
+#              handover, and rejecting it would throw away good fixes.
 Q_GOOD = 956
 Q_OK = 497
 Q_OUTLIER = 1
-Q_CALIB_ID = 2
+Q_CALIB_ID = 3
+Q_JUMP_MIN = 4
 
 # How long the gateway is given to answer AT+CALIB? before the host falls
 # back to the compiled-in thresholds.
@@ -128,6 +141,7 @@ class State:
             "ok": Q_OK,
             "outlier": Q_OUTLIER,
             "calib_id": Q_CALIB_ID,
+            "jump_min": Q_JUMP_MIN,
             "from_gateway": False,
         }
         self.demo_active: bool = False
@@ -1830,9 +1844,11 @@ def handle_pos(parts):
     # until it answers, and the compiled-in ones after that only if it
     # does not know the command at all.
     q_thr = S.q_thresholds
-    Q_GOOD = q_thr["good"]
-    Q_OK = q_thr["ok"]
-    Q_OUTLIER = q_thr["outlier"]
+    # The two bars in use (the gateway's numbers, or the built-in
+    # fallback).  .get() so a state that does not know one of them still
+    # works instead of raising.
+    outlier_thr = q_thr.get("outlier", Q_OUTLIER)
+    jump_min_thr = q_thr.get("jump_min", Q_JUMP_MIN)
 
     prev_x = d.get("x")       # last smoothed position (None on first fix)
     prev_y = d.get("y")
@@ -1845,7 +1861,23 @@ def handle_pos(parts):
     # actually walked.
     no_fix = (q >= QUALITY_NONE)
 
-    if not no_fix and prev_x is not None and prev_y is not None:
+    # R7-A: a fix the outlier threshold rejects is not taken AT ALL.
+    #
+    # Before this, nothing rejected on the quality alone: the score only
+    # ever came into the jump guard below, and that guard only fired
+    # when the position had ALSO moved too far.  A garbage fix (the
+    # calibration set says a bad fix scores 0) that happened to land
+    # near the previous position was therefore smoothed into the trail
+    # and shown as if it were good.  The threshold was documented as
+    # "rejected — the position is not taken", and now it is.
+    #
+    # The tag is still alive, so the bookkeeping below still runs; only
+    # the POSITION is refused.
+    worthless = (not no_fix) and q < outlier_thr
+
+    if worthless:
+        d["dropped"] = d.get("dropped", 0) + 1
+    elif not no_fix and prev_x is not None and prev_y is not None:
         # The gap is measured from the last ACCEPTED position — a dropped
         # frame must not make the next jump look bigger than it is.
         dt = now - d.get("last_acc_t", now)
@@ -1867,8 +1899,15 @@ def handle_pos(parts):
             # that follow the switch (see the single decision point
             # below).
             d["low_conf_until"] = now + LOW_CONF_HOLD_S
-        elif dist > jump_max and q < Q_OUTLIER:
+        elif dist > jump_max and q < jump_min_thr:
             # Outlier: position jumped too far for the time that passed
+            # AND the fix is too poor to believe.  The quality bar here
+            # is DL_Q_JUMP_MIN, not DL_Q_OUTLIER: with the outlier
+            # threshold at 1 this guard degenerated into "the quality is
+            # 0", which is the rejection bar above, and so it never
+            # fired on its own.  A jump with a middling quality may
+            # really be a tag that moved (or a zone handover) and must
+            # not be thrown away.
             d["dropped"] = d.get("dropped", 0) + 1
         else:
             # Accepted: exponential smoothing
@@ -1901,7 +1940,7 @@ def handle_pos(parts):
     S.last_update[uid] = time.time()
     S.timed_out.discard(uid)
 
-    if not no_fix:
+    if not no_fix and not worthless:
         # Trail uses smoothed position
         d["trail"].append((d["x"], d["y"]))
         if len(d["trail"]) > 300:
@@ -2449,19 +2488,26 @@ def _calib_timeout():
     S._calib_timeout_id = None
     if S.q_thresholds.get("from_gateway"):
         return
+    _t = S.q_thresholds
     set_status("网关没有回答 AT+CALIB?（固件可能太旧）— "
-               f"沿用上位机内置的质量门限 (好≥{Q_GOOD}, 可用≥{Q_OK}, "
-               f"异常<{Q_OUTLIER})", "warning")
+               f"沿用上位机内置的质量门限 (好≥{_t['good']}, 可用≥{_t['ok']}, "
+               f"异常<{_t['outlier']}, 跳变<{_t['jump_min']})", "warning")
 
 
 def handle_calib(parts):
-    """+CALIB,<good>,<ok>,<outlier>,<calib_id> — the gateway's quality
-    thresholds (R6/H7).
+    """+CALIB,<good>,<ok>,<outlier>,<calib_id>[,<jump_min>] — the gateway's
+    quality thresholds (R6/H7, extended by R7-A).
 
     These are the numbers the host bands the tag's quality score with.
     They are taken from the gateway so that the two cannot drift apart:
     a host that used its own copy would reject good fixes after the
     quality model changed — which is exactly what happened.
+
+    jump_min (R7-A) is the jump protection's bar and is a separate
+    number from the outlier threshold.  A gateway that does not know it
+    (an older firmware) sends only four fields; the built-in value is
+    then used for the jump protection and the operator is told, so the
+    difference is visible instead of silent.
 
     calib_id is the version of the calibration set.  A gateway that
     answers with a different one is not wrong — it is a different
@@ -2473,17 +2519,36 @@ def handle_calib(parts):
         calib_id = int(parts[4])
     except (ValueError, IndexError):
         return
-    if not (0 <= good <= 1000 and 0 <= ok <= 1000 and 0 <= outlier <= 1000):
+
+    jump_min = Q_JUMP_MIN
+    old_gw = False
+    if len(parts) >= 6:
+        try:
+            jump_min = int(parts[5])
+        except (ValueError, IndexError):
+            return
+    else:
+        # An old gateway: it does not know the jump protection's bar.
+        # The built-in one is used, but it has to stay above the
+        # gateway's outlier bar — the two are ordered bars, and a jump
+        # bar below the outlier bar would mean "a fix that is not
+        # worthless is not believable", which is nonsense.
+        jump_min = max(jump_min, outlier + 1)
+        old_gw = True
+
+    if not (0 <= good <= 1000 and 0 <= ok <= 1000 and 0 <= outlier <= 1000
+            and 0 <= jump_min <= 1000):
         return
-    if not (outlier < ok <= good):
+    if not (outlier < jump_min <= ok <= good):
         # The bands must be ordered; a gateway that sends them out of
         # order is not trusted — the fallback stays in use.
-        set_status(f"网关的质量门限不合理 ({outlier}, {ok}, {good}) — "
-                   "沿用上位机内置的门限", "error")
+        set_status(f"网关的质量门限不合理 (异常<{outlier}, 跳变<{jump_min}, "
+                   f"可用≥{ok}, 好≥{good}) — 沿用上位机内置的门限", "error")
         return
 
     S.q_thresholds.update({"good": good, "ok": ok, "outlier": outlier,
-                           "calib_id": calib_id, "from_gateway": True})
+                           "calib_id": calib_id, "jump_min": jump_min,
+                           "from_gateway": True})
     tid = getattr(S, "_calib_timeout_id", None)
     if tid:
         try:
@@ -2491,13 +2556,15 @@ def handle_calib(parts):
         except Exception:
             pass
         S._calib_timeout_id = None
-    if calib_id != Q_CALIB_ID:
+    bands = (f"好≥{good}, 可用≥{ok}, 异常<{outlier}, 跳变<{jump_min}")
+    if old_gw:
+        set_status(f"质量门限已从网关同步 ({bands}) — 网关固件较旧，"
+                   f"跳变保护门限用上位机内置值 {jump_min}", "warning")
+    elif calib_id != Q_CALIB_ID:
         set_status(f"网关的质量门限标定版本是 {calib_id}，上位机预期 {Q_CALIB_ID}"
-                   f" — 已采用网关的门限 (好≥{good}, 可用≥{ok}, 异常<{outlier})",
-                   "warning")
+                   f" — 已采用网关的门限 ({bands})", "warning")
     else:
-        set_status(f"质量门限已从网关同步 (好≥{good}, 可用≥{ok}, 异常<{outlier})",
-                   "info")
+        set_status(f"质量门限已从网关同步 ({bands})", "info")
 
 
 def handle_nocoord(parts):
@@ -7010,9 +7077,22 @@ def draw_tag(c, uid, d):
 
     # --- Quality indicator (colored arc inside head) ---
     # The quality is the tag's SCORE on 0..1000 (bigger is better).
+    #
+    # The bands come from S.q_thresholds — the gateway's own numbers
+    # (R6/H7).  They used to be hard-coded here (700/400), which is how
+    # the ring and the acceptance logic drifted apart in the first
+    # place: the ring said "yellow" for a fix the logic threw away.
     q = d.get("q")
     if q is not None and q < QUALITY_NONE and online:
-        qc = C["green"] if q >= 700 else (C["yellow"] if q >= 400 else C["red"])
+        _qt = S.q_thresholds
+        if q >= _qt["good"]:
+            qc = C["green"]
+        elif q >= _qt["ok"]:
+            qc = C["yellow"]
+        elif q >= _qt["jump_min"]:
+            qc = C["orange"]
+        else:
+            qc = C["red"]
         qr = max(hr // 2, 4) + 1
         c.create_oval(hx-qr, hy-qr, hx+qr, hy+qr,
                       fill="", outline=qc, width=3)

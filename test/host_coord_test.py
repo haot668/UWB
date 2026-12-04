@@ -212,22 +212,41 @@ check("H7 the host's fallback numbers are the header's numbers",
       H.Q_GOOD == _hdr_const("DL_Q_GOOD")
       and H.Q_OK == _hdr_const("DL_Q_OK")
       and H.Q_OUTLIER == _hdr_const("DL_Q_OUTLIER")
+      and H.Q_JUMP_MIN == _hdr_const("DL_Q_JUMP_MIN")
       and H.Q_CALIB_ID == _hdr_const("DL_Q_CALIB_ID"),
-      f"host {H.Q_GOOD}/{H.Q_OK}/{H.Q_OUTLIER}/{H.Q_CALIB_ID} "
+      f"host {H.Q_GOOD}/{H.Q_OK}/{H.Q_OUTLIER}/{H.Q_JUMP_MIN}"
+      f"/{H.Q_CALIB_ID} "
       f"header {_hdr_const('DL_Q_GOOD')}/{_hdr_const('DL_Q_OK')}"
-      f"/{_hdr_const('DL_Q_OUTLIER')}/{_hdr_const('DL_Q_CALIB_ID')}")
+      f"/{_hdr_const('DL_Q_OUTLIER')}/{_hdr_const('DL_Q_JUMP_MIN')}"
+      f"/{_hdr_const('DL_Q_CALIB_ID')}")
 
 # the gateway answers: its numbers win
-H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
-                         "calib_id": 7, "from_gateway": False})
-H.handle_calib(["+CALIB", "900", "500", "400", "7"])
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 100,
+                         "jump_min": 200, "calib_id": 7,
+                         "from_gateway": False})
+H.handle_calib(["+CALIB", "900", "500", "100", "7", "200"])
 check("H7 the gateway's thresholds are adopted",
       H.S.q_thresholds["good"] == 900 and H.S.q_thresholds["ok"] == 500
-      and H.S.q_thresholds["outlier"] == 400
+      and H.S.q_thresholds["outlier"] == 100
+      and H.S.q_thresholds["jump_min"] == 200
       and H.S.q_thresholds["from_gateway"] is True,
       f"got {H.S.q_thresholds}")
 
+# an old gateway sends four fields: the jump protection falls back to the
+# built-in value, and says so
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 100,
+                         "jump_min": 200, "calib_id": 7,
+                         "from_gateway": False})
+H.handle_calib(["+CALIB", "900", "500", "100", "7"])
+check("H7 an old gateway leaves the jump bar at the built-in value",
+      H.S.q_thresholds["jump_min"] == max(H.Q_JUMP_MIN, 101)
+      and H.S.q_thresholds["outlier"] == 100,
+      f"got {H.S.q_thresholds}")
+
 # the outlier test uses the LOADED threshold, not the compiled-in one
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
+                         "jump_min": 100, "calib_id": 7,
+                         "from_gateway": False})
 H.S.devices = {"T200": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
 H.handle_pos(_pos("T200", 10.0, 0.0, q=450, zone=0))     # 450 >= 400 -> kept
 d = H.S.devices["T200"]
@@ -243,28 +262,67 @@ check("H7 a fix below the loaded outlier threshold is dropped",
 # a different calibration version is not an error — the gateway's numbers
 # are still the ones in use
 H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
-                         "calib_id": 7, "from_gateway": False})
-H.handle_calib(["+CALIB", "800", "450", "350", "99"])
+                         "jump_min": 100, "calib_id": 7,
+                         "from_gateway": False})
+H.handle_calib(["+CALIB", "800", "450", "150", "99", "200"])
 check("H7 a foreign calib_id does not keep the old numbers",
-      H.S.q_thresholds["outlier"] == 350 and H.S.q_thresholds["from_gateway"],
+      H.S.q_thresholds["outlier"] == 150 and H.S.q_thresholds["from_gateway"],
       f"got {H.S.q_thresholds}")
 
 # bands out of order are not trusted: the fallback stays in use
 H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
-                         "calib_id": 7, "from_gateway": True})
-H.handle_calib(["+CALIB", "300", "800", "500", "7"])
+                         "jump_min": 100, "calib_id": 7,
+                         "from_gateway": True})
+H.handle_calib(["+CALIB", "300", "800", "500", "7", "100"])
 check("H7 bands out of order are refused",
       H.S.q_thresholds["outlier"] == 400, f"got {H.S.q_thresholds}")
+
+# the jump bar must sit between the outlier bar and the ok bar
+H.handle_calib(["+CALIB", "900", "500", "100", "7", "600"])
+check("H7 a jump bar above the ok bar is refused",
+      H.S.q_thresholds["jump_min"] == 100, f"got {H.S.q_thresholds}")
 
 # a malformed line must not raise
 H.handle_calib(["+CALIB", "x", "y", "z", "w"])
 check("H7 a malformed line is ignored", H.S.q_thresholds["outlier"] == 400,
       f"got {H.S.q_thresholds}")
 
+# ── A: the two bars are two different questions ─────────────────────────────
+# With the real numbers (956 / 497 / 1 / 4):
+H.S.q_thresholds.update({"good": H.Q_GOOD, "ok": H.Q_OK,
+                         "outlier": H.Q_OUTLIER, "jump_min": H.Q_JUMP_MIN,
+                         "calib_id": H.Q_CALIB_ID, "from_gateway": True})
+
+# A fix the outlier bar rejects is not taken AT ALL — not even when it did
+# not move.  Before R7-A nothing rejected on the quality alone, so a
+# garbage fix that landed near the previous position was smoothed in.
+H.S.devices = {"T300": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T300", 0.05, 0.0, q=0, zone=0))      # 0 < 1 -> refused
+d = H.S.devices["T300"]
+check("A a worthless fix is refused even when it does not jump",
+      d.get("dropped", 0) == 1 and d["x"] == 0.0,
+      f"got dropped={d.get('dropped')} x={d.get('x')}")
+
+# a jump with a middling quality is KEPT: it may really be a moving tag
+H.S.devices = {"T300": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T300", 10.0, 0.0, q=300, zone=0))     # 300 >= 4 -> kept
+d = H.S.devices["T300"]
+check("A a jump with a middling quality is kept",
+      d.get("dropped", 0) == 0 and d["x"] > 1.0,
+      f"got dropped={d.get('dropped')} x={d.get('x')}")
+
+# a jump with a hopeless quality is dropped by the jump protection
+H.S.devices = {"T300": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T300", 10.0, 0.0, q=2, zone=0))       # 2 < 4 -> dropped
+d = H.S.devices["T300"]
+check("A a jump below the jump bar is dropped",
+      d.get("dropped", 0) == 1 and d["x"] == 0.0,
+      f"got dropped={d.get('dropped')} x={d.get('x')}")
+
 # back to the fallback for the tests that follow
 H.S.q_thresholds.update({"good": H.Q_GOOD, "ok": H.Q_OK,
-                         "outlier": H.Q_OUTLIER, "calib_id": H.Q_CALIB_ID,
-                         "from_gateway": False})
+                         "outlier": H.Q_OUTLIER, "jump_min": H.Q_JUMP_MIN,
+                         "calib_id": H.Q_CALIB_ID, "from_gateway": False})
 
 print()
 if FAILED:

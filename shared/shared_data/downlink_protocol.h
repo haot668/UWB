@@ -1059,11 +1059,12 @@ typedef char dl_zone_role_polarity_check[
 /* The quality thresholds — ONE source of truth (R6/H7).
  *
  * The tag sends a quality SCORE on 0..1000 (see "THE QUALITY SCALE"
- * above).  These three numbers are the bands the host bands it with:
+ * above).  These are the bands the host bands it with:
  *
- *     q >= DL_Q_GOOD     a good fix
- *     q >= DL_Q_OK       usable
- *     q <  DL_Q_OUTLIER  rejected — the position is not taken
+ *     q >= DL_Q_GOOD      a good fix
+ *     q >= DL_Q_OK        usable
+ *     q >= DL_Q_JUMP_MIN  usable at all (the jump protection's bar)
+ *     q <  DL_Q_OUTLIER   rejected — the position is not taken
  *
  * They used to live in the host only, and they were calibrated for the
  * OLD three-factor scale.  Since R3 the score has four factors and the
@@ -1071,7 +1072,7 @@ typedef char dl_zone_role_polarity_check[
  * the "ok" band).
  *
  * They live here now, and the gateway REPORTS them
- * (AT+CALIB? -> +CALIB,<good>,<ok>,<outlier>,<calib_id>), so the host
+ * (AT+CALIB? -> +CALIB,<good>,<ok>,<outlier>,<calib_id>,<jump_min>), so the host
  * asks the gateway which numbers it should use instead of carrying a
  * second copy that can drift.  DL_Q_CALIB_ID is the version of the
  * calibration set: it lets the host tell whether the numbers it got are
@@ -1090,11 +1091,43 @@ typedef char dl_zone_role_polarity_check[
  * 0 — their TDOAs do not agree), DL_Q_OK = the p50 and DL_Q_GOOD = the
  * p90 of the good fixes.  With these numbers 100% of the bad fixes are
  * rejected and only 9.8% of the good ones (the hand-tuned 700/400/300
- * threw 25.3% of them away). */
+ * threw 25.3% of them away).
+ *
+ * R7-A: DL_Q_OUTLIER and the jump protection are TWO DIFFERENT
+ * questions, and they were sharing one number — which broke both.
+ *
+ *   DL_Q_OUTLIER  "is this fix worthless at all?"  A fix below it is
+ *                 rejected and its position is not taken.  In calibration
+ *                 set 2 every bad fix scores exactly 0 (min = max = p90
+ *                 = 0), so "q < DL_Q_OUTLIER" is "q == 0" there.
+ *
+ *   DL_Q_JUMP_MIN "may this jump be believed?"  This one belongs to the
+ *                 jump protection (a fix that moved further than the tag
+ *                 could physically have moved).  A jump is only an
+ *                 outlier when the quality is this low; a fix with a
+ *                 middling quality may really be a tag that moved, or a
+ *                 zone handover, and rejecting it would throw away good
+ *                 fixes.
+ *
+ * With DL_Q_OUTLIER = 1 the jump protection degenerated into "q == 0",
+ * i.e. into the rejection bar itself, and so it never fired on its own:
+ * a garbage fix that happened to land near the previous position was
+ * smoothed into the trail as if it were good.  DL_Q_JUMP_MIN is the p10
+ * of the good fixes (calibration set 2: 4) — 90% of the good fixes are
+ * above it, so the jump protection only fires on fixes that are
+ * worthless anyway.
+ *
+ * The order the host relies on: outlier < jump_min <= ok <= good.
+ *
+ * Calibration set 3 (R7-A) is set 2's data plus the jump protection's
+ * bar, so the version went from 2 to 3: a host that sees a different
+ * id knows the numbers it got come from a different set and does not
+ * use them blindly (see the host's calib_id gate). */
 #define DL_Q_GOOD                  956
 #define DL_Q_OK                    497
 #define DL_Q_OUTLIER               1
-#define DL_Q_CALIB_ID              2
+#define DL_Q_CALIB_ID              3
+#define DL_Q_JUMP_MIN              4
 
 /* The flags byte of the position report ([20]). */
 #define DL_POS_FLAG_Z_VALID      0x01u  /* the height was measured, not the

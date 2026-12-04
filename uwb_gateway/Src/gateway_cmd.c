@@ -3619,14 +3619,21 @@ void gateway_poll_uart(void)
     {
         /* The quality thresholds — the ONE source of truth (R6/H7).
          *
-         *     +CALIB,<good>,<ok>,<outlier>,<calib_id>
+         *     +CALIB,<good>,<ok>,<outlier>,<calib_id>,<jump_min>
          *
          * The numbers live in downlink_protocol.h and are the same ones
          * the host bands the quality score with; the host asks for them
          * instead of carrying a second copy that can drift.  The
          * calib_id is the version of the calibration set: a host that
          * expects a different one says so instead of silently using the
-         * wrong bands. */
+         * wrong bands.
+         *
+         * jump_min (R7-A) is the jump protection's own bar: "a fix that
+         * moved too far is an outlier only when its quality is below
+         * this".  It is a separate number from the outlier threshold on
+         * purpose — with the outlier threshold at 1 the jump protection
+         * degenerated into "the quality is 0" and never fired on its
+         * own. */
         char out[48];
         int pos = 0;
         out[pos++] = '+'; out[pos++] = 'C'; out[pos++] = 'A'; out[pos++] = 'L';
@@ -3638,6 +3645,8 @@ void gateway_poll_uart(void)
         pos += fmt_dec(&out[pos], (int)DL_Q_OUTLIER);
         out[pos++] = ',';
         pos += fmt_dec(&out[pos], (int)DL_Q_CALIB_ID);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)DL_Q_JUMP_MIN);
         out[pos++] = '\r'; out[pos++] = '\n';
         out[pos] = '\0';
         test_run_info((unsigned char *)out);
