@@ -389,6 +389,20 @@ typedef struct
      * flow, the tag solves, and the answer is quietly wrong. */
     int16_t  cx, cy, cz;
     uint8_t  coord_xyz_valid;
+    /* R7-B: what the anchor's OWN beacon says, next to what the gateway
+     * believes.  The two are usually the same, and when they are not the
+     * anchor has been moved or re-programmed behind the gateway's back
+     * — which is exactly the state in which a network must not be
+     * formed.  The beacon's value is kept separately so that the
+     * gateway's belief is not silently overwritten by it (that would
+     * hide the conflict instead of reporting it). */
+    int16_t  bcx, bcy, bcz;
+    uint8_t  bcoord_valid;
+    uint8_t  coord_conflict;
+    /* How many beacons in a row disagreed with the table.  Two are
+     * needed before it is a conflict (one may still be a beacon that was
+     * in the air when the anchor was written). */
+    uint8_t  coord_conflict_cnt;
 } gw_dev_t;
 
 static gw_dev_t gw_devs[GW_MAX_DEVICES];
@@ -399,6 +413,7 @@ static char     master_uid[9] = "0001";
  * down with the other AT helpers (it needs fmt_coord), but called from
  * the beacon dispatcher far above. */
 static void gw_report_coord_learned(const gw_dev_t *d);
+static void gw_report_coord_pair(const gw_dev_t *d);
 
 /* Network formation roster (P1-1).
  *
@@ -2187,13 +2202,60 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                               ((uint16_t)frame[DL_TS_COORD_IDX + 3] << 8));
                 int16_t nz = (int16_t)((uint16_t)frame[DL_TS_COORD_IDX + 4] |
                               ((uint16_t)frame[DL_TS_COORD_IDX + 5] << 8));
-                int changed = (!d->coord_xyz_valid ||
-                               d->cx != nx || d->cy != ny || d->cz != nz);
-                d->cx = nx; d->cy = ny; d->cz = nz;
-                d->coord_xyz_valid = 1;
-                /* Only on a CHANGE -- a beacon every slot would otherwise
-                 * flood the UART. */
-                if (changed) gw_report_coord_learned(d);
+                /* What the anchor says -- kept apart from what the
+                 * gateway believes, so that a disagreement can be
+                 * REPORTED instead of overwriting the belief (R7-B). */
+                int bchanged = (!d->bcoord_valid ||
+                                d->bcx != nx || d->bcy != ny || d->bcz != nz);
+                d->bcx = nx; d->bcy = ny; d->bcz = nz;
+                d->bcoord_valid = 1;
+
+                if (!d->coord_xyz_valid) {
+                    /* The gateway has no coordinate for this anchor yet:
+                     * learn it from the beacon.  This is how the layout
+                     * reaches the host when nobody wrote it down. */
+                    d->cx = nx; d->cy = ny; d->cz = nz;
+                    d->coord_xyz_valid = 1;
+                    d->coord_conflict = 0;
+                    /* Only on a CHANGE -- a beacon every slot would
+                     * otherwise flood the UART. */
+                    if (bchanged) gw_report_coord_learned(d);
+                }
+                else if (d->cx != nx || d->cy != ny || d->cz != nz) {
+                    /* R7-B: THE GATEWAY AND THE ANCHOR DISAGREE.
+                     *
+                     * The table holds the last value the gateway was told
+                     * (a write the anchor confirmed, or a read-back); the
+                     * beacon holds what the anchor really has now.  The
+                     * anchor has been moved or re-programmed behind the
+                     * gateway's back -- and a network formed on that state
+                     * solves against a coordinate nobody believes.
+                     *
+                     * The table is NOT overwritten: the belief stays, the
+                     * disagreement is reported, and the host refuses to
+                     * form the network.
+                     *
+                     * TWO beacons in a row have to disagree before it is
+                     * called a conflict: a single beacon that was already
+                     * in the air when the anchor was written still carries
+                     * the old value, and that is not a conflict. */
+                    if (d->coord_conflict_cnt < 255u) d->coord_conflict_cnt++;
+                    if (d->coord_conflict_cnt >= 2u &&
+                        (!d->coord_conflict || bchanged)) {
+                        d->coord_conflict = 1;
+                        gw_report_coord_pair(d);
+                    }
+                }
+                else {
+                    /* They agree again -- the conflict is over, and the
+                     * host has to hear that too (otherwise it would keep
+                     * refusing to form the network for ever). */
+                    d->coord_conflict_cnt = 0;
+                    if (d->coord_conflict) {
+                        d->coord_conflict = 0;
+                        gw_report_coord_pair(d);
+                    }
+                }
             }
         }
 
@@ -2756,6 +2818,17 @@ static void gw_store_coord(uint16_t rank, int x, int y, int z)
     d->cy = (int16_t)y;
     d->cz = (int16_t)z;
     d->coord_xyz_valid = 1;
+    /* R7-B: a CONFIRMED value is the anchor's own value (either the
+     * anchor acknowledged the write, or it answered a read-back), so the
+     * beacon side is set to the same number.  Without this the beacon
+     * that is still in flight with the PREVIOUS value would look like a
+     * conflict right after a perfectly good write. */
+    d->bcx = (int16_t)x;
+    d->bcy = (int16_t)y;
+    d->bcz = (int16_t)z;
+    d->bcoord_valid = 1;
+    d->coord_conflict = 0;
+    d->coord_conflict_cnt = 0;
 }
 
 /* Format coordinate (cm) as meters string with 2 fractional digits.
@@ -2813,6 +2886,43 @@ static void gw_report_coord_learned(const gw_dev_t *d)
     pos += fmt_coord(&out[pos], d->cy);
     out[pos++]=',';
     pos += fmt_coord(&out[pos], d->cz);
+    out[pos++]='\r'; out[pos++]='\n'; out[pos]='\0';
+    test_run_info((unsigned char *)out);
+}
+
+/* Report the pair "what the gateway believes" / "what the anchor says"
+ * to the host (R7-B).
+ *
+ * Format: "+COORDCONFLICT,<uid>,<X.XX>,<Y.XX>,<Z.XX>,<X.XX>,<Y.XX>,<Z.XX>"
+ *          (metres; the first triple is the gateway's belief, the second
+ *           the anchor's own)
+ *
+ * The line is sent whenever the PAIR changes -- when the conflict
+ * appears and when it goes away.  The host derives the state from the
+ * two triples: equal means "in agreement", different means "conflict".
+ * (Sending the same line for both states keeps the host's parser
+ * trivial and keeps the "cleared" message from being lost.) */
+static void gw_report_coord_pair(const gw_dev_t *d)
+{
+    char out[96];
+    int pos = 0, i;
+    out[pos++]='+'; out[pos++]='C'; out[pos++]='O'; out[pos++]='O';
+    out[pos++]='R'; out[pos++]='D'; out[pos++]='C'; out[pos++]='O';
+    out[pos++]='N'; out[pos++]='F'; out[pos++]='L'; out[pos++]='I';
+    out[pos++]='C'; out[pos++]='T'; out[pos++]=',';
+    for (i = 0; d->uid[i] && i < 6; i++) out[pos++] = d->uid[i];
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cx);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cy);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->cz);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->bcx);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->bcy);
+    out[pos++]=',';
+    pos += fmt_coord(&out[pos], d->bcz);
     out[pos++]='\r'; out[pos++]='\n'; out[pos]='\0';
     test_run_info((unsigned char *)out);
 }

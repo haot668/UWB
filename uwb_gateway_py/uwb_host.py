@@ -451,6 +451,9 @@ def parse_line(line: str):
     elif head == "+COORDLEARN" and len(parts) >= 5:
         # G4: the gateway learned a coordinate from an anchor's beacon
         handle_coord_learn(parts)
+    elif head == "+COORDCONFLICT" and len(parts) >= 8:
+        # R7-B: the gateway's belief and the anchor's own coordinate differ
+        handle_coord_conflict(parts)
     elif head == "+CALIB" and len(parts) >= 5:
         # R6/H7: the gateway's quality thresholds
         handle_calib(parts)
@@ -969,6 +972,44 @@ def zone_sys_status():
 #  working" never said WHICH half was broken — and the two halves are
 #  fixed in completely different places.
 # ══════════════════════════════════════════════════════════════════════
+def anchor_can_join(d):
+    """Can this anchor take part in the network?  (R7-B)
+
+    Three states, and the worst one wins:
+
+      * a COORDINATE CONFLICT — the gateway's table and the anchor's own
+        coordinate disagree, so the solve would run against a coordinate
+        nobody can vouch for.  NO.
+      * no coordinate at all — the solve would use (0,0) and pull the
+        answer towards the origin.  NO.
+      * a confirmed coordinate — YES.
+    """
+    if d.get("coord_conflict"):
+        return False
+    return bool(d.get("coord_ok")) and d.get("ax") is not None
+
+
+def coord_check_decision(diffs, rewritten=False, answer=None):
+    """What to do after the anchors were asked for their coordinates.
+
+    R7-B: there is NO path that forms the network with coordinates that
+    disagree.  The decision is one of three:
+
+      "form"    — the coordinates agree (or there was nothing to check);
+      "rewrite" — they disagree and the operator may rewrite them once;
+      "reject"  — refuse the network.
+
+    ``rewritten`` says the operator already agreed to a rewrite and it
+    was done: if the coordinates STILL disagree, the answer is "reject" —
+    the old second question ("仍然组网吗？") is gone on purpose.
+    """
+    if not diffs:
+        return "form"
+    if rewritten:
+        return "reject"
+    return "rewrite" if answer else "reject"
+
+
 def param_sync_status():
     """(text, colour) of the parameter-synchronisation indicator.
 
@@ -996,12 +1037,22 @@ def param_sync_status():
         return "", C["muted"]
     ok = 0
     missing = 0
+    conflict = 0
     for d in anchors:
-        if d.get("coord_ok") is False:
+        if d.get("coord_conflict"):
+            # R7-B: a conflict is its own state — neither "synchronised"
+            # nor "no coordinate".  It is the worst of the two: the
+            # anchor HAS a coordinate, and it is not the one everybody
+            # thinks it has.
+            conflict += 1
+        elif d.get("coord_ok") is False:
             missing += 1
         elif d.get("coord_ok") is True or d.get("coord_known"):
             ok += 1
     total = len(anchors)
+    if conflict:
+        return (f"参数同步 {ok}/{total} ⚠ 坐标冲突 {conflict} 个",
+                C["red"])
     if missing:
         return (f"参数同步 {ok}/{total} — {missing} 个基站没有坐标",
                 C["red"] if ok == 0 else C["yellow"])
@@ -2371,7 +2422,15 @@ def handle_coordstat(parts):
         return
     d = S.devices.get(uid)
     if d is not None:
-        d["coord_ok"] = valid
+        # R7-B: "the anchor says it has a coordinate" and "the anchor's
+        # coordinate is the one we think it is" are different questions.
+        # A conflict outranks this flag: an anchor that reports "I have a
+        # coordinate" while the conflict is still open is still NOT
+        # usable, so the flag must not clear the conflict.
+        if valid and d.get("coord_conflict"):
+            pass
+        else:
+            d["coord_ok"] = valid
     if not valid:
         set_status(f"基站 {get_label(uid)} 没有坐标 — 不会被算进 TDOA 解算", "warning")
 
@@ -2436,13 +2495,28 @@ def handle_coord_learn(parts):
             # The same number the operator already has — nothing changed,
             # so nothing is reported and nothing is touched.
             return
-        d["coord_ok"] = True
+        # R7-B: a disagreement is a CONFLICT, not "known and synchronised".
+        #
+        # This used to set coord_ok = True (the anchor says it HAS a
+        # coordinate) and coord_known = True, and only warned.  The
+        # "parameters synchronised" light therefore stayed green while the
+        # two numbers were different — and the light is what the operator
+        # looks at before forming a network.
+        #
+        # coord_known stays True: the host DOES know where the anchor is.
+        # coord_ok goes False: the anchor's own copy has NOT been
+        # confirmed to be the one the host has.
+        d["coord_conflict"] = True
+        d["coord_conflict_exp"] = old
+        d["coord_conflict_act"] = (x, y, z)
+        d["coord_ok"] = False
         d["coord_known"] = True
         S._dirty = True
         set_status(
             f"基站 {get_label(uid)} 信标学到的坐标 ({x:.2f}, {y:.2f}, {z:.2f}) m "
-            f"与上位机记录的 ({old[0]:.2f}, {old[1]:.2f}, {float(old[2] or 0.0):.2f}) m 不一致",
-            "warning")
+            f"与上位机记录的 ({old[0]:.2f}, {old[1]:.2f}, {float(old[2] or 0.0):.2f}) m 不一致 — "
+            "已标记为坐标冲突，不允许组网",
+            "error")
         return
 
     # The host has nothing — adopt the learned coordinate.
@@ -2453,6 +2527,65 @@ def handle_coord_learn(parts):
     S._dirty = True
     set_status(f"基站 {get_label(uid)} 坐标已从信标学到: "
                f"({x:.2f}, {y:.2f}, {z:.2f}) m", "info")
+
+
+def handle_coord_conflict(parts):
+    """+COORDCONFLICT,<uid>,<ex>,<ey>,<ez>,<ax>,<ay>,<az> — the gateway's
+    belief and the anchor's own coordinate differ (R7-B).
+
+    The gateway hears every beacon of the grid, and a beacon carries the
+    anchor's own coordinate — the very bytes the tag solves with.  So
+    the gateway can notice, WITHOUT being asked, that an anchor holds a
+    different coordinate than the gateway believes: the anchor was moved,
+    re-programmed, or written by somebody else.
+
+    The line carries BOTH numbers:
+
+      * the first triple is what the gateway believes (a write the anchor
+        confirmed, or a read-back);
+      * the second triple is what the anchor says.
+
+    The state is derived from them: equal means "in agreement", different
+    means "conflict".  The same line is sent when the conflict goes away,
+    so the host hears both.
+
+    A conflict is not a warning — it is a reason NOT to form a network:
+    the anchors would solve against a coordinate nobody believes, and the
+    result would be quietly wrong.
+    """
+    uid = parts[1].strip()
+    try:
+        ex, ey, ez = float(parts[2]), float(parts[3]), float(parts[4])
+        ax, ay, az = float(parts[5]), float(parts[6]), float(parts[7])
+    except (ValueError, IndexError):
+        return
+
+    d = S.devices.get(uid)
+    if d is None:
+        d = S.devices.setdefault(uid, {"trail": []})
+        d["is_anchor"] = True
+    d["is_anchor"] = True
+
+    same = (abs(ex - ax) < 0.01 and abs(ey - ay) < 0.01 and abs(ez - az) < 0.01)
+    d["coord_conflict_exp"] = (ex, ey, ez)
+    d["coord_conflict_act"] = (ax, ay, az)
+    d["coord_known"] = True
+    if same:
+        # The anchor agrees with the gateway again.
+        if d.get("coord_conflict"):
+            d["coord_conflict"] = False
+            d["coord_ok"] = True
+            S._dirty = True
+            set_status(f"基站 {get_label(uid)} 的坐标冲突已解除 "
+                       f"({ax:.2f}, {ay:.2f}, {az:.2f}) m", "info")
+        return
+
+    d["coord_conflict"] = True
+    d["coord_ok"] = False
+    S._dirty = True
+    set_status(f"基站 {get_label(uid)} 坐标冲突：网关记的是 "
+               f"({ex:.2f}, {ey:.2f}, {ez:.2f}) m，基站自报的是 "
+               f"({ax:.2f}, {ay:.2f}, {az:.2f}) m — 不允许组网", "error")
 
 
 def _load_q_thresholds():
@@ -4921,24 +5054,45 @@ def build_settings():
         for uid, d in S.devices.items():
             if d.get("type") == "ANCHOR" and d.get("online"):
                 label = get_label(uid)
-                has_coord = bool(d.get("coord_ok")) and d.get("ax") is not None
-                if has_coord:
+                # R7-B: a coordinate conflict (the gateway's table and the
+                # beacon's own coordinate disagree) makes the anchor
+                # unusable — the solve would run against a coordinate that
+                # nobody can vouch for.  Such an anchor is greyed out and
+                # cannot be ticked, and it is listed in red at the top.
+                conflict = bool(d.get("coord_conflict"))
+                has_coord = anchor_can_join(d)
+                if conflict:
+                    coord = "坐标冲突"
+                    can_join = False
+                elif has_coord:
                     coord = f"({d['ax']:.2f}, {d['ay']:.2f}, {d['az']:.2f})m"
+                    can_join = True
                 else:
                     coord = "未设坐标"
-                anchors.append((uid, label, coord, int(d.get("rank") or 0), has_coord))
+                    can_join = False
+                anchors.append((uid, label, coord, int(d.get("rank") or 0),
+                                can_join, conflict))
         # Rank 0 is reserved for the gateway — an anchor without a valid rank
         # cannot be designated Root.
         anchors = [a for a in anchors if a[3] > 0]
         anchors.sort(key=lambda x: (x[3], x[0]))
         # Only the anchors that have a coordinate are allowed to take part.
         candidates = [a for a in anchors if a[4]]
+        conflict_anchors = [a for a in anchors if a[5]]
         if anchors and not candidates:
-            messagebox.showwarning("开始组网",
-                "所有在线基站都没有坐标，无法组网。\n\n"
-                "TDOA 解算必须知道每个基站的安装坐标，\n"
-                "请先在基站列表里为它们设置坐标。",
-                parent=root)
+            if conflict_anchors:
+                messagebox.showerror("开始组网",
+                    "所有在线基站的坐标都存在冲突，无法组网。\n\n" +
+                    "\n".join(f"  {a[1]} ({a[0]})" for a in conflict_anchors) +
+                    "\n\n网关记录的坐标与基站自己上报的坐标不一致。\n"
+                    "请先重新写入这些基站的坐标，再核对一次。",
+                    parent=root)
+            else:
+                messagebox.showwarning("开始组网",
+                    "所有在线基站都没有坐标，无法组网。\n\n"
+                    "TDOA 解算必须知道每个基站的安装坐标，\n"
+                    "请先在基站列表里为它们设置坐标。",
+                    parent=root)
             return
 
         dlg = tk.Toplevel(root)
@@ -4969,6 +5123,17 @@ def build_settings():
         tk.Label(hint, text="  没有坐标的基站不能参与组网（灰色行），请先设置坐标。",
                  bg=C["surface"], fg=C["orange"], font=("Segoe UI", 10)).pack(
                      anchor="w", padx=12, pady=(0, 10))
+        # R7-B: the conflicting anchors are named in red at the top of the
+        # dialog — they are the reason the "开始组网" button is blocked.
+        if conflict_anchors:
+            tk.Label(hint, text="  ⚠ 坐标冲突（不能组网）：" +
+                     "、".join(f"{a[1]}({a[0]})" for a in conflict_anchors),
+                     bg=C["surface"], fg=C["red"], font=("Segoe UI", 10, "bold")).pack(
+                         anchor="w", padx=12, pady=(0, 6))
+            tk.Label(hint, text="    网关记录的坐标与基站自己上报的坐标不一致，"
+                                "请先重新写入坐标再核对。",
+                     bg=C["surface"], fg=C["red"], font=("Segoe UI", 9)).pack(
+                         anchor="w", padx=12, pady=(0, 10))
 
         card = tk.Frame(body, bg=C["surface"], highlightthickness=1,
                         highlightbackground=C["border"])
@@ -5006,7 +5171,7 @@ def build_settings():
             tk.Label(card, text="  未发现在线基站 — 请在下方手动输入 Root 的 Rank",
                      bg=C["surface"], fg=C["muted"],
                      font=("Segoe UI", 10)).pack(anchor="w", padx=12, pady=14)
-        for uid, label, coord, rank, has_coord in anchors:
+        for uid, label, coord, rank, has_coord, conflict in anchors:
             row = tk.Frame(card, bg=C["surface"])
             row.pack(fill=tk.X, padx=10, pady=2)
             tk.Label(row, text=label, bg=C["surface"],
@@ -5017,7 +5182,8 @@ def build_settings():
             tk.Label(row, text=str(rank), bg=C["surface"], fg=C["accent"],
                      font=("Consolas", 10, "bold"), width=7, anchor="w").pack(side=tk.LEFT, padx=2)
             tk.Label(row, text=coord, bg=C["surface"],
-                     fg=C["text"] if has_coord else C["orange"],
+                     fg=C["red"] if conflict else
+                        (C["text"] if has_coord else C["orange"]),
                      font=("Consolas", 10), width=16, anchor="w").pack(side=tk.LEFT, padx=2)
             # Coverage = how many anchors this one hears (+NETNBR).
             cov = S.net_nbr_count.get(rank)
@@ -5147,6 +5313,26 @@ def build_settings():
             set_status(f"正在组网 — Root=R{root_rank}，参与基站 {len(roster)} 个"
                        f"（槽位顺序 {'→'.join(f'R{r}' for r in roster)}）...", "info")
 
+        def _reject_netstart(reason_lines, title="坐标核对不一致"):
+            """Hard refusal: the network is NOT formed.
+
+            R7-B: this is the only way out of a coordinate mismatch.  The
+            old code asked a second time ("仍然组网吗？") and then formed
+            the network anyway — the solve would have run against a
+            coordinate that nobody could vouch for.  There is no such
+            path any more: either the coordinates agree, or there is no
+            network.
+            """
+            set_status("组网被拒绝：基站坐标与上位机记录不一致", "error")
+            try:
+                messagebox.showerror(title,
+                    "组网被拒绝。\n\n" + "\n".join(reason_lines) +
+                    "\n\nTDOA 解算用的是基站上保存的坐标，"
+                    "坐标不一致时解算结果不可信，因此不组网。\n"
+                    "请先修正这些基站的坐标，再次组网。", parent=dlg)
+            except Exception:
+                pass
+
         def _after_coord_write(acked, rejected, diffs, roster, root_rank):
             """The re-write of the mismatched coordinates is done.
 
@@ -5166,23 +5352,49 @@ def build_settings():
             for uid in failed:
                 lines.append(f"  {get_label(uid)} ({uid})：没有确认（超时）")
             if lines:
+                # R7-B: the write did not go through, so the anchor still
+                # carries the old coordinate — the network is refused
+                # instead of being formed against it.
                 try:
                     messagebox.showwarning("坐标写入未全部成功",
                         f"{len(acked)} 个成功，{len(rejected)} 个被拒，"
                         f"{len(failed)} 个超时：\n\n" +
-                        "\n".join(lines) +
-                        "\n\n组网继续，但这些基站可能没有坐标。", parent=dlg)
+                        "\n".join(lines), parent=dlg)
                 except Exception:
                     pass
-            elif acked:
+                _reject_netstart(
+                    ["这些基站的坐标没有写入成功：", ""] + lines,
+                    "坐标写入未全部成功")
+                return
+            if acked:
                 set_status(f"坐标已重新写入 {len(acked)} 个基站", "success")
-            _send_netstart(roster, root_rank)
+            # R7-B: the write is not proof — read the coordinates back and
+            # compare again.  This second read-back is the single gate.
+            expected = _expected_coords(roster)
+            if not expected:
+                _reject_netstart(["写入后无法再向基站核对坐标。"], "坐标核对失败")
+                return
+            try:
+                ok_btn.config(state="disabled", text="重新核对中...")
+            except Exception:
+                pass
+            S._coord_check_cb = lambda diffs: _after_coord_check(
+                diffs, roster, root_rank, rewritten=True)
+            set_status("正在重新从基站读回坐标核对…", "info")
+            coord_check_begin(expected)
 
-        def _after_coord_check(diffs, roster, root_rank):
-            """The read-back is done: compare, then decide."""
+        def _after_coord_check(diffs, roster, root_rank, rewritten=False):
+            """The read-back is done: compare, then decide.
+
+            R7-B: one question, one outcome.  "Yes" rewrites the
+            coordinates and reads them back again; if they still disagree
+            the network is refused.  "No" refuses the network right away.
+            There is deliberately no second question and no way to form
+            the network with inconsistent coordinates.
+            """
             if not _dlg_alive():
                 return          # the operator closed the dialog — stop here
-            if not diffs:
+            if coord_check_decision(diffs) == "form":
                 _send_netstart(roster, root_rank)
                 return
             lines = []
@@ -5197,31 +5409,30 @@ def build_settings():
                     lines.append(
                         f"  {name} ({uid})：上位机 ({exp[0]:.2f}, {exp[1]:.2f}, {exp[2]:.2f}) m"
                         f"  /  基站 ({got[0]:.2f}, {got[1]:.2f}, {got[2]:.2f}) m")
+            if rewritten and coord_check_decision(diffs, rewritten=True) == "reject":
+                # We rewrote them once and they still disagree: the anchor
+                # refuses the write, or the read-back itself is broken.
+                _reject_netstart(
+                    ["重新写入并读回后，坐标仍然与上位机记录不一致：", ""] + lines,
+                    "坐标核对仍然不一致")
+                return
             body = ("组网前从基站读回的坐标与上位机记录的不一致：\n\n" +
                     "\n".join(lines) +
                     "\n\nTDOA 解算用的是基站上保存的坐标，不一致时解算结果不可信。\n\n"
-                    "用上位机的坐标重新写入这些基站并继续组网吗？")
+                    "用上位机的坐标重新写入这些基站并重新核对吗？\n\n"
+                    "选择\"否\"将直接拒绝组网 —— 不会带着不一致的坐标组网。")
             try:
                 rewrite = messagebox.askyesno("坐标核对不一致", body, parent=dlg)
             except Exception:
                 rewrite = False
-            if rewrite:
-                pairs = {uid: exp for uid, exp, got in diffs}
-                S._coord_batch_cb = lambda acked, rejected: _after_coord_write(
-                    acked, rejected, diffs, roster, root_rank)
-                set_status(f"正在重新写入 {len(pairs)} 个基站的坐标…", "info")
-                coord_batch_write(pairs)
+            if coord_check_decision(diffs, rewritten=False, answer=rewrite) != "rewrite":
+                _reject_netstart(lines, "坐标核对不一致")
                 return
-            # The operator does not want to rewrite — ask once more, because
-            # this is the difference between a working network and a network
-            # that solves against the wrong coordinates.
-            try:
-                if not messagebox.askyesno("仍然组网？",
-                        "坐标不一致时解算结果不可信。仍然继续组网吗？", parent=dlg):
-                    return
-            except Exception:
-                return
-            _send_netstart(roster, root_rank)
+            pairs = {uid: exp for uid, exp, got in diffs}
+            S._coord_batch_cb = lambda acked, rejected: _after_coord_write(
+                acked, rejected, diffs, roster, root_rank)
+            set_status(f"正在重新写入 {len(pairs)} 个基站的坐标…", "info")
+            coord_batch_write(pairs)
 
         def _do_netstart():
             manual_txt = manual_rank_var.get().strip()
@@ -5327,11 +5538,21 @@ def build_settings():
             S._coord_check_cb = lambda diffs: _after_coord_check(diffs, roster, root_rank)
             set_status("正在从基站读回坐标并核对…", "info")
             coord_check_begin(expected)
-        ok_btn = tk.Button(bf, text="✓ 开始组网", bg=C["green"], fg="#ffffff",
-                           font=("Segoe UI", 11, "bold"), bd=0, relief="flat",
-                           padx=22, pady=7, cursor="hand2",
-                           activebackground="#218b21",
-                           command=_do_netstart)
+        # R7-B: a coordinate conflict blocks the formation altogether.  The
+        # gateway's table and the beacon's own coordinate disagree, so the
+        # solve would run against a coordinate nobody can vouch for — and
+        # there must be no path that forms the network anyway.
+        if conflict_anchors:
+            ok_btn = tk.Button(bf, text="⚠ 存在坐标冲突", bg=C["border"],
+                               fg=C["red"], font=("Segoe UI", 11, "bold"),
+                               bd=0, relief="flat", padx=22, pady=7,
+                               state="disabled")
+        else:
+            ok_btn = tk.Button(bf, text="✓ 开始组网", bg=C["green"], fg="#ffffff",
+                               font=("Segoe UI", 11, "bold"), bd=0, relief="flat",
+                               padx=22, pady=7, cursor="hand2",
+                               activebackground="#218b21",
+                               command=_do_netstart)
         ok_btn.pack(side=tk.RIGHT, padx=6)
 
     netstart_btn = tk.Button(net_row, text="开始组网", bg=C["card"], fg=C["text"],

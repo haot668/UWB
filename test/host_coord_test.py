@@ -324,6 +324,88 @@ H.S.q_thresholds.update({"good": H.Q_GOOD, "ok": H.Q_OK,
                          "outlier": H.Q_OUTLIER, "jump_min": H.Q_JUMP_MIN,
                          "calib_id": H.Q_CALIB_ID, "from_gateway": False})
 
+# ── B: the coordinate-conflict closed loop ────────────────────────────────
+# The gateway hears every beacon and a beacon carries the anchor's own
+# coordinate, so it can notice — without being asked — that an anchor holds
+# a different coordinate than the gateway believes.  The host must turn
+# that into a state that BLOCKS the network formation.
+
+H.S.devices = {
+    "A001": {"type": "ANCHOR", "is_anchor": True, "ax": 1.0, "ay": 2.0,
+             "az": 0.0, "coord_ok": True, "coord_known": True},
+}
+H.S.anchor_coords = {"A001": (1.0, 2.0, 0.0)}
+H.S._dirty = False
+
+# a conflict: the gateway says (1,2,0), the anchor says (5,2,0)
+H.handle_coord_conflict(["+COORDCONFLICT", "A001", "1.00", "2.00", "0.00",
+                         "5.00", "2.00", "0.00"])
+d = H.S.devices["A001"]
+check("B a conflict is recorded", d.get("coord_conflict") is True, f"got {d}")
+check("B a conflict makes the anchor unusable", d.get("coord_ok") is False,
+      f"got {d.get('coord_ok')}")
+check("B a conflict keeps the coordinate known", d.get("coord_known") is True)
+check("B a conflicting anchor cannot join the network",
+      H.anchor_can_join(d) is False)
+
+# the indicator has a red third state
+txt, col = H.param_sync_status()
+check("B the indicator names the conflict",
+      "坐标冲突" in txt and col == H.C["red"], f"got {txt!r} {col}")
+
+# the anchor's own "I have a coordinate" flag must NOT clear the conflict
+H.handle_coordstat(["+COORDSTAT", "A001", "1"])
+d = H.S.devices["A001"]
+check("B 'I have a coordinate' does not clear a conflict",
+      d.get("coord_conflict") is True and d.get("coord_ok") is False,
+      f"got {d}")
+
+# the conflict goes away when the two sides agree again
+H.handle_coord_conflict(["+COORDCONFLICT", "A001", "1.00", "2.00", "0.00",
+                         "1.00", "2.00", "0.00"])
+d = H.S.devices["A001"]
+check("B an agreeing pair clears the conflict",
+      d.get("coord_conflict") is False and d.get("coord_ok") is True,
+      f"got {d}")
+check("B a cleared conflict lets the anchor join again",
+      H.anchor_can_join(d) is True)
+
+# a learned coordinate that differs from the operator's is a conflict too
+H.S.devices = {
+    "A002": {"type": "ANCHOR", "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": True, "coord_known": True},
+}
+H.handle_coord_learn(["+COORDLEARN", "A002", "7.00", "2.00", "0.00"])
+d = H.S.devices["A002"]
+check("B a learned coordinate that differs is a conflict",
+      d.get("coord_conflict") is True and d.get("coord_ok") is False,
+      f"got {d}")
+check("B a conflicting learned anchor cannot join",
+      H.anchor_can_join(d) is False)
+
+# an anchor with no coordinate at all is a different state and is also
+# refused — but it is NOT a conflict
+H.S.devices = {"A003": {"type": "ANCHOR", "ax": None, "ay": None}}
+check("B an anchor without a coordinate cannot join",
+      H.anchor_can_join(H.S.devices["A003"]) is False)
+H.handle_coordstat(["+COORDSTAT", "A003", "0"])
+check("B 'no coordinate' is not a conflict",
+      H.S.devices["A003"].get("coord_conflict") is not True,
+      f"got {H.S.devices['A003']}")
+
+# ── B: the formation is HARD-refused, and only one question is asked ─────
+diffs = [("A001", (1.0, 2.0, 0.0), (5.0, 2.0, 0.0))]
+check("B no difference forms the network",
+      H.coord_check_decision([]) == "form")
+check("B a difference offers the rewrite",
+      H.coord_check_decision(diffs, answer=True) == "rewrite")
+check("B refusing the rewrite rejects the network",
+      H.coord_check_decision(diffs, answer=False) == "reject")
+check("B a difference after the rewrite rejects the network",
+      H.coord_check_decision(diffs, rewritten=True, answer=True) == "reject")
+check("B there is no path that forms the network with a difference",
+      H.coord_check_decision(diffs, rewritten=True, answer=False) == "reject")
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")
