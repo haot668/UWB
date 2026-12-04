@@ -373,6 +373,17 @@ typedef struct {
      * start of zone B -- the iteration started outside B's geometry and a
      * good fix was lost.  One seed per zone removes that coupling. */
     dl_tdoa_seed_t solve_seed;
+    /* R7-M3 / P0-M3: the STATE of the height of this zone.
+     *
+     * The height is not a number that is measured every frame: it is a
+     * number with a memory.  Without that memory the frame where the 3D
+     * fit is refused publishes the plane of the anchors as the height and
+     * the next frame publishes the measured height again -- a jump of up to
+     * 1.4 m at 20 Hz on a tag that did not move.  The state keeps the last
+     * measured height and holds it over the frames that cannot measure
+     * one.  One state per zone, next to the seed: the height belongs to
+     * the network, not to the tag. */
+    dl_tdoa_track_t solve_track;
 } TagZoneBucket;
 
 static TagZoneBucket s_zones[DL_MAX_ZONES];
@@ -1318,14 +1329,23 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * 3D solve was refused" -- two very different things to see in the
      * field. */
     uint8_t solve_mode = DL_SOLVE_MODE_3D;
+    /* R7-M3 / P0-M3: the outcome of the TRACKED solve -- the position as it
+     * is published (the height may be a measured one, a held one or the
+     * plane of the anchors) and the state of the height behind it. */
+    dl_tdoa_result_t res;
     /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed.
      * R3: the solve is the NOISE-WEIGHTED one -- every measurement
-     * carries the weight of its measured quietness. */
-    int ret = tdoa_solve_seeded_w(anchors, toa_dtu, (uint8_t)n_valid,
-                                  &z->solve_seed, prior_w,
-                                  &x_cm, &y_cm, &z_cm, &rms, &n_inlier,
-                                  &solve_mode);
+     * carries the weight of its measured quietness.
+     * R7-M3 / P0-M3: the solve is the TRACKED one -- it also keeps the
+     * state of the height (see TagZoneBucket.solve_track). */
+    int ret = tdoa_solve_tracked(anchors, toa_dtu, (uint8_t)n_valid,
+                                 &z->solve_seed, prior_w,
+                                 &z->solve_track, &res);
     if (ret < 0) return false;
+
+    x_cm = res.x_cm; y_cm = res.y_cm; z_cm = res.z_cm;
+    rms = res.rms_cm; n_inlier = res.n_inlier;
+    solve_mode = res.mode;
 
     /* R7-M: the mode goes into the log, ALWAYS and not only when it is
      * bad.  A 2D fix looks exactly like a 3D one in the report unless the
@@ -1344,8 +1364,23 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         }
         /* (R7-M2 / P1-A) A 3D solve whose height was too uncertain to be
          * published as a measurement: the position is a 3D one, the height
-         * is not a measurement. */
-        if (ret == 0 && solve_mode == DL_SOLVE_MODE_3D) mname = "3D-z?";
+         * is not a measurement.
+         *
+         * (R7-M3 / P0-M3) The height has a state of its own, and the log
+         * says which one this frame is in:
+         *   "3D"      the height was measured in this frame,
+         *   "3D-z?"   the 3D fit ran but its height was too uncertain,
+         *   "3D-z!"   the height is the last MEASURED one (held),
+         *   "2D-z!"   the fit is horizontal and the height is held,
+         *   "2D-z^"   the fit is horizontal and the height is the plane of
+         *             the anchors -- no height has ever been measured. */
+        if (res.z_held) {
+            mname = (solve_mode == DL_SOLVE_MODE_3D) ? "3D-z!" : "2D-z!";
+        } else if (res.z_uncertain) {
+            mname = (solve_mode == DL_SOLVE_MODE_3D) ? "3D-z?" : "2D-z?";
+        } else if (res.z_reference) {
+            mname = "2D-z^";
+        }
         { char dbg[128];
           sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f\r\n",
                   z->zone_id, mname, n_valid, n_inlier, (double)rms,
@@ -1477,19 +1512,37 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * the flag says so.  A FALLBACK means the 3D solve was refused: the
      * geometry was not fit for a 3D fix, which is worth a look. */
     out->flags = DL_POS_FLAG_SOLVE_VALID;
-    if (ret == 1) {
-        /* A 3D solve that carried real vertical information. */
+    /* (R7-M3 / P0-M3) The flags say what the numbers mean.
+     *
+     * The HEIGHT of this frame is one of four things, and the flags say
+     * which:
+     *   Z_VALID      it was measured in THIS frame (a 3D fit whose
+     *                Cramer-Rao bound was small enough),
+     *   Z_HELD       it is the last MEASURED height, kept because this
+     *                frame could not measure one,
+     *   Z_UNCERTAIN  the 3D fit ran but its own height was too uncertain
+     *                to be published (R7-M2 / P1-A),
+     *   Z_REFERENCE  it is the plane of the anchors: no height has ever
+     *                been measured in this network.
+     *
+     * And the MODE of the frame:
+     *   3D_SOLVED    the 3D solve ran (and produced this frame, or the
+     *                state is still inside the 3D world -- the grace
+     *                period of the hysteresis),
+     *   2D_FALLBACK  the 3D solve was refused and the frame is really a
+     *                horizontal one. */
+    if (res.z_valid) {
         out->flags |= DL_POS_FLAG_Z_VALID | DL_POS_FLAG_3D_SOLVED;
-    } else if (solve_mode == DL_SOLVE_MODE_3D) {
-        /* (R7-M2 / P1-A) The 3D solve ran and it is the better fit, but the
-         * height's own uncertainty -- the Cramer-Rao bound of the height at
-         * the published position -- was larger than
-         * DL_TDOA_SIGMA_Z_MAX_CM: the height was NOT observed well enough to
-         * be published as a measurement.  The x/y are still the 3D fit; the
-         * z is not a measured height and Z_VALID says so. */
-        out->flags |= DL_POS_FLAG_3D_SOLVED | DL_POS_FLAG_Z_UNCERTAIN;
-    } else if (solve_mode == DL_SOLVE_MODE_2D_FALLBACK) {
-        out->flags |= DL_POS_FLAG_2D_FALLBACK;
+    } else {
+        if (res.z_held)          out->flags |= DL_POS_FLAG_Z_HELD;
+        if (res.z_uncertain)     out->flags |= DL_POS_FLAG_Z_UNCERTAIN;
+        if (res.z_reference)     out->flags |= DL_POS_FLAG_Z_REFERENCE;
+
+        if (res.raw_mode == DL_SOLVE_MODE_3D || res.grace) {
+            out->flags |= DL_POS_FLAG_3D_SOLVED;
+        } else if (res.raw_mode == DL_SOLVE_MODE_2D_FALLBACK && !res.grace) {
+            out->flags |= DL_POS_FLAG_2D_FALLBACK;
+        }
     }
     out->valid = true;
     (void)now_ms;

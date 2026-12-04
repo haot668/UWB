@@ -482,7 +482,9 @@ class Sim(object):
         if zinfo:
             for k in ("n_valid", "n_inlier", "rms_cm", "ref_rank",
                       "used_2d", "n_distinct", "quality", "mode",
-                      "dz_spread", "sigma_z", "z_valid"):
+                      "dz_spread", "sigma_z", "z_valid",
+                      "raw_mode", "z_held", "z_reference", "z_uncertain",
+                      "grace"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}

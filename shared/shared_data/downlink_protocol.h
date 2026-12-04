@@ -1141,10 +1141,26 @@ typedef char dl_zone_role_polarity_check[
                                          * the height is NOT a measurement:
                                          * it is the anchor plane, or a height
                                          * the geometry could not pin down
-                                         * (see DL_POS_FLAG_Z_UNCERTAIN).  */
+                                         * (see DL_POS_FLAG_Z_UNCERTAIN).
+                                         * (R7-M3 / P0-M3) the bit means
+                                         * "measured in THIS frame": a height
+                                         * that was measured earlier and kept
+                                         * (DL_POS_FLAG_Z_HELD) does NOT set
+                                         * it.  */
 #define DL_POS_FLAG_SOLVE_VALID  0x02u  /* the position is a fresh solution
                                          * (not the "no solution" marker)   */
-#define DL_POS_FLAG_3D_SOLVED    0x04u  /* the solve ran in 3D at all       */
+#define DL_POS_FLAG_3D_SOLVED    0x04u  /* the frame is published as a 3D
+                                         * one: the network's STATE is a 3D
+                                         * one.  (R7-M3 / P0-M3) inside the
+                                         * grace period of the hysteresis the
+                                         * fit of this very frame fell back to
+                                         * the horizontal plane, but the state
+                                         * has not flipped yet -- and a one
+                                         * frame fallback is noise, not
+                                         * geometry.  The x/y of such a frame
+                                         * are the horizontal ones; the height
+                                         * is the last measured one
+                                         * (DL_POS_FLAG_Z_HELD).             */
 #define DL_POS_FLAG_DEGRADED     0x08u  /* the tag is alive but has NO
                                          * network: the Root is down, so
                                          * there is no solve and no TDOA
@@ -1153,16 +1169,22 @@ typedef char dl_zone_role_polarity_check[
                                          * the sequence number are DELIBERATE
                                          * and must not be counted as lost
                                          * frames by the consumer.         */
-#define DL_POS_FLAG_2D_FALLBACK  0x10u  /* the 3D solve was REFUSED (singular
-                                         * or badly conditioned normal
-                                         * matrix) and the fix fell back to
-                                         * the horizontal plane.  Without this
+#define DL_POS_FLAG_2D_FALLBACK  0x10u  /* the network's STATE left the 3D
+                                         * one: the 3D solve was REFUSED
+                                         * (singular or badly conditioned
+                                         * normal matrix) and the fix fell
+                                         * back to the horizontal plane.
+                                         * Without this
                                          * bit a 2D fix is a normal one --
                                          * coplanar anchors, or too few
                                          * anchors for a 3D fit; with it, it
                                          * says the geometry was not fit for
                                          * a 3D fix at all, and waiting will
-                                         * not change that.                    */
+                                         * not change that.
+                                         * (R7-M3 / P0-M3) the state needs
+                                         * DL_TDOA_Z_EXIT_FRAMES consecutive
+                                         * refused frames to flip, so a single
+                                         * refused frame does not set it.     */
 #define DL_POS_FLAG_Z_UNCERTAIN 0x20u  /* the 3D solve RAN and is the better
                                          * fit, but the height's own
                                          * uncertainty (the Cramer-Rao bound
@@ -1173,8 +1195,29 @@ typedef char dl_zone_role_polarity_check[
                                          * to be published as a measurement,
                                          * so Z_VALID is NOT set.  The x/y
                                          * are still the 3D fit and are as
-                                         * good as any.  (R7-M2 / P1-A)     */
-#define DL_POS_FLAG_ALL          0x3Fu
+                                         * good as any.  (R7-M2 / P1-A)
+                                         * (R7-M3 / P0-M3) the PUBLISHED z
+                                         * is then either the fit's own
+                                         * uncertain height (when no height
+                                         * has ever been measured) or the
+                                         * last measured one -- the Z_HELD
+                                         * bit says which of the two it
+                                         * is.                               */
+#define DL_POS_FLAG_Z_HELD      0x40u  /* the published height is the LAST
+                                         * MEASURED height, kept because this
+                                         * frame could not measure one (the
+                                         * 3D fit was refused and the fix
+                                         * fell back to the horizontal
+                                         * plane).  The value is a real
+                                         * measurement, but not of THIS
+                                         * frame -- so Z_VALID is NOT set.
+                                         * (R7-M3 / P0-M3)                  */
+#define DL_POS_FLAG_Z_REFERENCE 0x80u  /* the published height is the PLANE
+                                         * of the anchors: no height has ever
+                                         * been measured in this network, so
+                                         * this is a reference, not a
+                                         * measurement.  (R7-M3 / P0-M3)    */
+#define DL_POS_FLAG_ALL          0xFFu
 
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */
@@ -1295,6 +1338,45 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
  *==========================================================================*/
 #define DL_TDOA_SIGMA_TDOA_CM     5.0f
 #define DL_TDOA_SIGMA_Z_MAX_CM   40.0f
+
+/*============================================================================
+ * The hysteresis of the HEIGHT (R7-M3 / P0-M3)
+ *
+ * The height is not a number that is measured every frame: it is a number
+ * with a STATE.  The state machine is what keeps the published height from
+ * jumping by a metre when the 3D fit is refused for one frame -- the frame
+ * where that happens used to publish the plane of the anchors (245 cm) and
+ * the next frame published the measured height again (100 cm): a 145 cm
+ * jump at 20 Hz on a tag that had not moved.
+ *
+ * DL_TDOA_Z_ENTER_FRAMES -- how many consecutive frames with a MEASURABLE
+ *   height are needed to (re-)enter the measured state.  One good frame
+ *   after a bad one is not enough: the mode would flicker.  The very first
+ *   height that is ever measured is an exception -- it is published at
+ *   once, because there is nothing to hold and the alternative is to
+ *   publish the anchor plane for a frame and then jump.
+ *
+ * DL_TDOA_Z_EXIT_FRAMES -- how many consecutive frames WITHOUT a measurable
+ *   height are needed to leave the measured state.  One bad frame is not
+ *   enough either: the height that was measured a moment ago is still the
+ *   best height there is, and it is kept (DL_POS_FLAG_Z_HELD).
+ *
+ *   The value 6 is 300 ms at the 20 Hz solve rate, and it comes from the
+ *   measurement: in the static scenario "nominal" the noise makes the gain
+ *   test of the 3D fit fail for FIVE frames in a row now and then, and
+ *   with three frames the mode still flipped twice per 142 frames.  Six
+ *   frames swallows those episodes and the mode of a static scenario does
+ *   not flip at all (0 flips per 142 frames, against 2 before).
+ *==========================================================================*/
+#define DL_TDOA_Z_ENTER_FRAMES     2u
+#define DL_TDOA_Z_EXIT_FRAMES      6u
+
+/* The states of the height (R7-M3 / P0-M3). */
+#define DL_TDOA_ZSTATE_NONE       0u  /* no height has ever been measured   */
+#define DL_TDOA_ZSTATE_MEASURED   1u  /* the height is measured, frame after
+                                      * frame                              */
+#define DL_TDOA_ZSTATE_DEGRADED   2u  /* the height cannot be measured right
+                                      * now: the last measured one is kept  */
 
 /*============================================================================
  * The trust region of the 3D step (R7-M)
@@ -1439,6 +1521,93 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
                         float *rms_out,
                         uint8_t *n_inlier_out,
                         uint8_t *mode_out);
+
+/*============================================================================
+ * The STATE of the height, and the solve that keeps it (R7-M3 / P0-M3)
+ *
+ * dl_tdoa_track_t is the memory of the height.  It belongs to the CALLER
+ * (one per zone, next to the seed), because the state is a property of the
+ * network and not of the solver: the solver is called with the state and
+ * updates it.
+ *
+ *   state        DL_TDOA_ZSTATE_* -- see above
+ *   good_run     consecutive frames with a measurable height
+ *   bad_run      consecutive frames without one
+ *   z_hold_cm    the last MEASURED height
+ *   z_hold_valid 1 = z_hold_cm is a measured height
+ *   mode         the mode of the last published frame
+ *==========================================================================*/
+typedef struct {
+    uint8_t  state;
+    uint8_t  good_run;
+    uint8_t  bad_run;
+    float    z_hold_cm;
+    uint8_t  z_hold_valid;
+    uint8_t  mode;
+} dl_tdoa_track_t;
+
+/*============================================================================
+ * dl_tdoa_result_t -- what one tracked solve published
+ *
+ *   x_cm / y_cm / z_cm  the published position.  The height is the MEASURED
+ *                       one when z_valid is set, the HELD one when z_held
+ *                       is set, the anchor plane when z_reference is set,
+ *                       and the (uncertain) height of the 3D fit when
+ *                       z_uncertain is set.
+ *   rms_cm              the residual of the fit
+ *   sigma_z_cm          the Cramer-Rao bound of the height at the published
+ *                       position (R7-M2 / P1-A); 0 for a horizontal fit
+ *   n_inlier            the number of inliers
+ *   mode                the mode of the PUBLISHED frame (with the
+ *                       hysteresis): DL_SOLVE_MODE_*
+ *   raw_mode            the mode of the solve itself, without the
+ *                       hysteresis -- what the frame would have been
+ *   z_valid             the height was measured in THIS frame
+ *   z_held              the height is the last measured one
+ *   z_reference          the height is the plane of the anchors
+ *   z_uncertain         the 3D fit ran but its height was too uncertain to
+ *                       be published as a measurement (R7-M2 / P1-A)
+ *   grace               the frame is inside the hysteresis grace period:
+ *                       the 3D fit was refused, but the state has not
+ *                       flipped yet, so the frame is still reported as a
+ *                       3D one
+ *==========================================================================*/
+typedef struct {
+    float    x_cm;
+    float    y_cm;
+    float    z_cm;
+    float    rms_cm;
+    float    sigma_z_cm;
+    uint8_t  n_inlier;
+    uint8_t  mode;
+    uint8_t  raw_mode;
+    uint8_t  z_valid;
+    uint8_t  z_held;
+    uint8_t  z_reference;
+    uint8_t  z_uncertain;
+    uint8_t  grace;
+} dl_tdoa_result_t;
+
+/*============================================================================
+ * tdoa_solve_tracked -- the solve WITH the state of the height
+ *
+ * The same solve as tdoa_solve_seeded_w(), plus the state machine of the
+ * height: the measured height is kept across the frames that cannot
+ * measure it, and the mode does not flicker on a single bad frame.
+ *
+ *   track  the state (one per zone); it is updated in place
+ *   res    what was published
+ *
+ * Returns 0 on success and the negative codes of the plain solve (-1 =
+ * the geometry failed, -2 = too few anchors).
+ *==========================================================================*/
+int tdoa_solve_tracked(const dl_anchor_entry_t *anchors,
+                       const uint64_t *toa_dtu,
+                       uint8_t num_anchors,
+                       dl_tdoa_seed_t *seed,
+                       const float *prior_weight,
+                       dl_tdoa_track_t *track,
+                       dl_tdoa_result_t *res);
 
 /*============================================================================
  * Anchor runtime state (set via AT+COORD from host, broadcast in TimeSync)

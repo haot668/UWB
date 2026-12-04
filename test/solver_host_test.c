@@ -666,6 +666,145 @@ int main(void)
         expect(ret == 1, "case 21 should publish the height");
     }
 
-    printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);
-    return (g_fail == 0) ? 0 : 1;
+    /* ── Case 22: the state machine of the HEIGHT (R7-M3 / P0-M3) ─────
+     *
+     * The height is not a function of one frame: whether it is published
+     * as a MEASUREMENT, a HELD one (the last measured height), a
+     * REFERENCE one (the plane of the anchors) or an UNCERTAIN one (the
+     * height of the fit, too poorly observed) depends on the frames
+     * before it.  The transitions are hysteretic, and the mode that is
+     * published is the mode of the STATE, not the mode of the solve --
+     * inside the grace period a refused frame is still reported as a 3D
+     * one.
+     *
+     * Network A (case 21): the height is observed well enough to be a
+     * measurement.  Network B (case 18): the 3D fit is refused, so the
+     * frame cannot measure a height -- and that frame used to publish
+     * the plane of the anchors, a jump of 140 cm on a tag that did not
+     * move.
+     *
+     * The seed is reset before every frame on purpose: the state machine
+     * must not depend on the seed, and a seed carried over from the other
+     * network would change the fit (and with it the mode) of the frame. */
+    {
+        dl_anchor_entry_t good[MAXA], bad[MAXA], flat[MAXA];
+        dl_tdoa_seed_t seed = { 0.0f, 0.0f, 0.0f, 0u };
+        dl_tdoa_track_t track;
+        dl_tdoa_result_t res;
+        uint64_t toa_good[MAXA], toa_bad[MAXA], toa_flat[MAXA];
+        float z_meas = 0.0f;
+        int i, ret;
+
+        good[0] = (dl_anchor_entry_t){ 1,    0,   0, 250 };
+        good[1] = (dl_anchor_entry_t){ 2,  400,   0, 200 };
+        good[2] = (dl_anchor_entry_t){ 3,  400, 300, 280 };
+        good[3] = (dl_anchor_entry_t){ 4,    0, 300, 220 };
+        bad[0]  = (dl_anchor_entry_t){ 1,    0,   0, 215 };
+        bad[1]  = (dl_anchor_entry_t){ 2,  400,   0, 200 };
+        bad[2]  = (dl_anchor_entry_t){ 3,  400, 300, 200 };
+        bad[3]  = (dl_anchor_entry_t){ 4,    0, 300, 200 };
+        flat[0] = (dl_anchor_entry_t){ 1,    0,   0, 200 };
+        flat[1] = (dl_anchor_entry_t){ 2,  400,   0, 200 };
+        flat[2] = (dl_anchor_entry_t){ 3,  400, 300, 200 };
+        flat[3] = (dl_anchor_entry_t){ 4,    0, 300, 200 };
+
+        for (i = 0; i < 4; i++) {
+            float d;
+            d = dist_cm(&good[i], 130, 80, 60) - dist_cm(&good[0], 130, 80, 60);
+            toa_good[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+            d = dist_cm(&bad[i], 130, 80, 60) - dist_cm(&bad[0], 130, 80, 60);
+            toa_bad[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+            d = dist_cm(&flat[i], 130, 80, 60) - dist_cm(&flat[0], 130, 80, 60);
+            toa_flat[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+        }
+
+        printf("\n--- case 22: the state machine of the height\n");
+
+        memset(&track, 0, sizeof(track));
+        memset(&res, 0, sizeof(res));
+        memset(&seed, 0, sizeof(seed));
+
+        /* frame 1: the height is measured, and it is published at once */
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(good, toa_good, 4, &seed, NULL, &track, &res);
+        printf("    frame 1: mode=%s raw=%s z=%.1f z_valid=%u z_held=%u\n",
+               mode_name(res.mode), mode_name(res.raw_mode),
+               (double)res.z_cm, (unsigned)res.z_valid, (unsigned)res.z_held);
+        expect(ret >= 0, "case 22: the first frame should solve");
+        expect(res.mode == DL_SOLVE_MODE_3D && res.z_valid == 1
+               && res.z_held == 0,
+               "case 22: the first measured height is published at once");
+        z_meas = res.z_cm;
+
+        /* frame 2: the 3D fit is refused -- the height is HELD, and the
+         * mode stays 3D (the grace period) */
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(bad, toa_bad, 4, &seed, NULL, &track, &res);
+        printf("    frame 2: mode=%s raw=%s z=%.1f z_valid=%u z_held=%u grace=%u\n",
+               mode_name(res.mode), mode_name(res.raw_mode),
+               (double)res.z_cm, (unsigned)res.z_valid, (unsigned)res.z_held,
+               (unsigned)res.grace);
+        expect(res.raw_mode == DL_SOLVE_MODE_2D_FALLBACK,
+               "case 22: the frame is a refused 3D fit");
+        expect(res.mode == DL_SOLVE_MODE_3D && res.grace == 1,
+               "case 22: the mode stays 3D inside the grace period");
+        expect(res.z_held == 1 && res.z_valid == 0
+               && fabsf(res.z_cm - z_meas) < 0.01f,
+               "case 22: the refused frame keeps the measured height");
+
+        /* the state leaves MEASURED only after DL_TDOA_Z_EXIT_FRAMES */
+        for (i = 1; i < (int)DL_TDOA_Z_EXIT_FRAMES - 1; i++) {
+            memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(bad, toa_bad, 4, &seed, NULL, &track, &res);
+            expect(ret >= 0, "case 22: the refused frames should solve");
+        }
+        expect(track.state == DL_TDOA_ZSTATE_MEASURED,
+               "case 22: the state is still MEASURED before the exit count");
+        printf("    after %u bad frames: state=%u (MEASURED=%u)\n",
+               (unsigned)(DL_TDOA_Z_EXIT_FRAMES - 2u),
+               (unsigned)track.state, (unsigned)DL_TDOA_ZSTATE_MEASURED);
+
+        /* the frame that crosses the count: the raw mode is reported */
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(bad, toa_bad, 4, &seed, NULL, &track, &res);
+        printf("    frame %u: mode=%s raw=%s z=%.1f z_held=%u grace=%u\n",
+               (unsigned)DL_TDOA_Z_EXIT_FRAMES, mode_name(res.mode),
+               mode_name(res.raw_mode), (double)res.z_cm,
+               (unsigned)res.z_held, (unsigned)res.grace);
+        expect(track.state == DL_TDOA_ZSTATE_DEGRADED,
+               "case 22: the state leaves MEASURED after the exit count");
+        expect(res.mode == DL_SOLVE_MODE_2D_FALLBACK && res.grace == 0,
+               "case 22: outside the grace the raw mode is reported");
+        expect(res.z_held == 1 && fabsf(res.z_cm - z_meas) < 0.01f,
+               "case 22: the height is still held after the state left");
+
+        /* one good frame is not a confirmation ... */
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(good, toa_good, 4, &seed, NULL, &track, &res);
+        expect(ret >= 0, "case 22: the good frame should solve");
+        expect(res.z_valid == 0 && res.z_held == 1,
+               "case 22: one good frame does not bring the height back");
+
+        /* ... the second one is */
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(good, toa_good, 4, &seed, NULL, &track, &res);
+        expect(ret >= 0, "case 22: the good frame should solve");
+        expect(res.z_valid == 1 && res.z_held == 0,
+               "case 22: the second good frame measures the height again");
+        expect(track.state == DL_TDOA_ZSTATE_MEASURED,
+               "case 22: the state is MEASURED again");
+
+        /* no height was ever measured: the plane of the anchors is the
+         * honest answer, and it is flagged as a reference */
+        memset(&track, 0, sizeof(track));
+        memset(&seed, 0, sizeof(seed));
+        ret = tdoa_solve_tracked(flat, toa_flat, 4, &seed, NULL, &track, &res);
+        printf("    fresh track, coplanar network: z=%.1f z_reference=%u\n",
+               (double)res.z_cm, (unsigned)res.z_reference);
+        expect(res.z_reference == 1 && res.z_valid == 0
+               && fabsf(res.z_cm - 200.0f) < 0.01f,
+               "case 22: with no measured height the plane is the reference");
+    }
+
+    printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
 }

@@ -16,7 +16,8 @@ from proto import (Beacon, CM_PER_DTU_F, DL_MAX_ANCHORS, DL_POS_RMS_ZERO_CM,
                    DL_TS_FLAG_TX_OFFGRID, DL_TS_FLAG_TX_TS_PRECISE,
                    DL_ZONE_ROLE_REF)
 from clkmodel import AnchorClockSync
-from solver import Anchor as SolverAnchor, tdoa_solve_seeded_w
+from solver import Anchor as SolverAnchor
+from solver import Track as SolveTrack, tdoa_solve_tracked
 from sysmodel import GRID_PERIOD_DTU, MASK40, SLOT_DTU, TdoaWindow
 
 # --- constants mirrored from fusion_tag.c ------------------------------
@@ -197,6 +198,14 @@ class TagZone(object):
         self.rate_win_cyc = [0] * TAG_RATE_WINDOW
         self.rate_win_head = 0
         self.rate_win_n = 0
+
+        # R7-M3 / P0-M3: the state of the height of THIS zone.  The height
+        # is a number with a memory: the frame in which the 3D fit is
+        # refused used to publish the plane of the anchors and the next
+        # frame published the measured height again -- a jump of up to
+        # 1.4 m at 20 Hz on a tag that did not move.  One state per zone,
+        # next to the seed: the height belongs to the network.
+        self.solve_track = SolveTrack()
 
     # -- P1-4: zone clock ratio on the reference's grid -------------------
     def rate_update(self, cyc, inst, tx_err_valid, sync_factor,
@@ -574,9 +583,10 @@ class SimTag(object):
             info["reason"] = "TOO_FEW_VALID"
             return None, info
 
-        res, status = tdoa_solve_seeded_w(anchors, toa_dtu, n_valid,
-                                          seed=self.solve_seed,
-                                          prior_weight=prior_w)
+        res, status = tdoa_solve_tracked(anchors, toa_dtu, n_valid,
+                                         seed=self.solve_seed,
+                                         prior_weight=prior_w,
+                                         track=z.solve_track)
         if res is None:
             info["reason"] = "SOLVE_FAIL_%d" % status
             return None, info
@@ -594,6 +604,15 @@ class SimTag(object):
         # published.
         info["sigma_z"] = res.get("sigma_z", 0.0)
         info["z_valid"] = res.get("z_valid", 0)
+        # R7-M3 / P0-M3: the provenance of the published height -- measured
+        # in this frame, HELD from an earlier one, the (uncertain) height of
+        # the 3D fit, or the plane of the anchors -- and whether this frame
+        # is inside the grace period of the hysteresis.
+        info["z_held"] = res.get("z_held", 0)
+        info["z_reference"] = res.get("z_reference", 0)
+        info["z_uncertain"] = res.get("z_uncertain", 0)
+        info["grace"] = res.get("grace", 0)
+        info["raw_mode"] = res.get("raw_mode", res.get("mode", 0))
         info["dz_spread"] = res.get("dz_spread", 0.0)
         # The quality score the tag would report (R6/H7) — the same four
         # factors as the firmware.

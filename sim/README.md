@@ -5,7 +5,7 @@
 > 重要：本模拟器**是一个独立的 Python 工具**，不改固件的运行时行为；它通过**直接解析固件头文件**来保持常量与位置不漂移，并通过 `--selftest` / `--parity` 报警漂移。
 > 但**固件改了算法，模拟器不会自动跟着变**——`sim/solver.py` 等是手工移植，必须同步改（见 §7.4）。R7-M 那次改造就同步了 `solver.py`，并加了两道回归防线。
 >
-> 现在有三道防线：`--parity` 的 **64 个常量比对**、`--parity` 里的 **15 条算法级规则**（读固件 C 源码核对分支与判据）、
+> 现在有三道防线：`--parity` 的 **67 个常量比对**、`--parity` 里的 **15 条算法级规则**（读固件 C 源码核对分支与判据）、
 > 以及 `--regress` 的 **回归基线**（改动前后指标自动对比，见 §7.5）。
 >
 > **求解策略默认 = 固件策略**：模拟器默认跑 `r7m2`（**R7-M2 / P1-A**：3D 解的接受判据是**高度的 CRLB σ_z**，
@@ -23,20 +23,35 @@ cd D:\Work\UWB_project\UWB_V0.0.1\sim
 $env:PYTHONIOENCODING="utf-8"
 
 python run.py --list          # 列出全部场景
-python run.py --selftest      # 118 项一致性自检（推荐先跑这个）
+python run.py --selftest      # 128 项一致性自检（推荐先跑这个）
 python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
 python run.py --scenario nominal --duration 8000
 python run.py --all --duration 8000
 python run.py --shadow --all   # R7-M：旧 2D 降级 vs 新 3D 求解的 RMSE 对比表
 python run.py --baseline --duration 8000   # 建立/刷新回归基线 sim/baseline.json
 python run.py --regress  --duration 8000   # 与基线逐项对比，worse>0 时退出码非零
-python run.py --compare-gates --duration 8000   # 对比固件判据(cond3) 与 P1-A 提案(σ_z)
+python run.py --compare-gates --duration 8000   # 对比 R7-M2 之前的判据(cond3) 与现在的判据(σ_z)
 python run.py --scenario nominal --json > out.json
 ```
 
 Linux / macOS 直接用 `python3` 代替 `python` 即可。
 
 Web UI 双击 `run_ui.bat` 启动（它会依次找 PATH 上的 `python` / `py -3` / `python3`，都找不到就报错退出）。
+
+#### 1.1 Web UI 面板说明
+
+Web UI（`run_ui.bat` / `python ui_server.py --port 8765`）的统计区除了原有的
+「误差均值 / 最大误差 / RMSE / 降级率 / 解算帧数 / 位置模式」外，R7-M3 起新增两个
+**高度质量**指标，用来直接观察 P0-M3（迟滞 + z 保持）是否真的生效：
+
+| 面板 | 含义 | 正常值 | 说明 |
+|---|---|---|---|
+| **高度来源 测/持/参** | 本次运行的每一帧里，高度分别有多少帧是「本帧测到」「保持上一次测到的」「锚点平面参考值」 | 测 100 %（静止场景） | 出现「持」说明这一帧高度不可测，标签保持住了上一次的高度；出现「参」说明这个网络**从未测到过**高度（此时只能是锚点平面参考值） |
+| **帧间 z 跳变** | 相邻两帧发布高度的最大差值（cm），括号内是发布的**位置模式翻转次数** | 静止场景 < 15 cm、翻转 0 次 | 跳变大 = 高度在抖；翻转次数 > 0 = 2D/3D 模式还在来回切（迟滞没起作用）。R7-M3 之前 `nominal` 是 148.6 cm / 翻转 2 次，现在 8.7 cm / 0 次 |
+
+要点：**高度来源里出现「持」是正常的、不是 bug**——它正是 P0-M3 要的行为
+（测不到高度时不要把 z 钉回锚点平面，否则会出现上百厘米的矩形跳变）。
+反倒是**翻转次数不为 0** 才说明迟滞门限或帧数配错了。
 
 只需标准库，**无任何第三方依赖**（无 numpy）。
 
@@ -345,6 +360,40 @@ better: 4   unchanged: 11   worse: 0
 > 固件根本不会做的解。固件是对的、镜像是错的。现在 `selftest.py` 里有两道
 > 防线：`H·x = g` 不变量（200 组随机矩阵）+ 固件 case-14 的数值对表。
 
+### 5.9 高度自己会跳：模式一翻转，z 就被钉回锚点平面　【R7-M3 / P0-M3 已修复】
+
+**旧现象**：降级到 2D 时求解器把 `z` 写成锚点平面的高度（`z = cz`）。
+于是一个挂在 245 cm 的锚点群配一个 100 cm 高的机器人标签，静止不动也会
+**每 20 Hz 跳一次 145 cm**——消费端分不清"标签真的动了"和"求解器降级了"。
+实测（8000 ms，`nominal` 场景）：帧间 z 跳变最大 **148.6 cm**，`one_down`
+**187.6 cm**，`noisy` **134.8 cm**。
+
+**R7-M3 / P0-M3 的做法**：高度**不再是单帧的函数**。每个区（`TagZone.solve_track`）
+保存一个状态机，固件侧是 `dl_tdoa_track_t`：
+
+| 状态 | 发布的 z | 标志位 |
+|---|---|---|
+| `MEASURED` | 本帧测到的高度 | `Z_VALID` |
+| `DEGRADED` | **上一次测到的高度**（保持） | `Z_HELD`（0x40） |
+| 从未测到过 | 锚点平面的高度（参考） | `Z_REFERENCE`（0x80） |
+| 3D 解跑了但 σ_z 超门限 | 3D 解自己的高度（不可信） | `Z_UNCERTAIN`（0x20） |
+
+**迟滞**：连续 `Z_ENTER_FRAMES = 2` 帧可测才进 `MEASURED`，连续
+`Z_EXIT_FRAMES = 6` 帧不可测才出。**6 是量出来的**：静止场景里噪声会让增益
+检验连续失败 5 帧，退出帧数取 3 时模式每 142 帧仍翻转 2 次，取 6 才真正 0 次。
+
+**发布的模式是"状态的模式"**：宽限期内（状态还没翻转）3D 被拒的那一帧仍按 3D
+上报——单帧降级是噪声，不是几何。
+
+**实测（`python run.py --regress --duration 8000`，18 场景）：变好 24 / 不变 67 / 变差 0**。
+帧间 z 跳变：`nominal` 148.6 → **8.7 cm**、`one_down` 187.6 → **12.9 cm**、
+`moving_fast` 82.0 → **19.5 cm**；发布的 mode 翻转：`nominal` **2 → 0 次**。
+
+**两处仍然超标（如实记录）**：`four_mixed` 的 z 跳变仍 **150 cm**（那个场景高度
+**从来就不可测**，没有可保持的高度，发布的一直是"不可信的 3D 高度"，处理办法属
+P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 第一次测到"的
+**语义切换**（参考高 215 → 实测 59），标志位已经区分了两者。
+
 ---
 
 ## 6. 与真实硬件的差异（重要）
@@ -392,7 +441,7 @@ better: 4   unchanged: 11   worse: 0
   [MISSING] sysmodel.TX_DELAY_SAMPLES            C constant TX_DELAY_SAMPLES not found in ...
 ```
 
-当前覆盖 **64 个常量**：
+当前覆盖 **67 个常量**：
 
 | 来源文件 | 常量个数 |
 |---|---|
@@ -401,7 +450,7 @@ better: 4   unchanged: 11   worse: 0
 | `shared/shared_data/clock_sync.h` | 17 |
 | `shared/fusion_tag/fusion_tag.c` | 8 |
 | `shared/fusion_anchor/fusion_anchor.c` | 7 |
-| `shared/shared_data/downlink_protocol.h` | 10 |
+| `shared/shared_data/downlink_protocol.h` | 11 |
 | `shared/shared_data/shared_defines.h` | 4 |
 
 **除了常量，`--parity` 还有 15 条「算法级」规则**（`sim/algo_rules.py`）。它们不做数值比对，而是
@@ -423,7 +472,7 @@ better: 4   unchanged: 11   worse: 0
 >
 > 当前状态：固件用 `σ_z`（`DL_TDOA_SIGMA_Z_MAX_CM`），模拟器默认策略 = `r7m2` —— **一致**。
 
-`run.py --selftest` **已经把 parity 作为其中一项检查**（共 118 项，其中包含 64 个常量 + 15 条算法规则），所以：
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 128 项，其中包含 67 个常量 + 15 条算法规则），所以：
 
 > **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
 > 告诉你哪个常量、从哪个文件、改成了多少。**
@@ -506,61 +555,72 @@ better: 4   unchanged: 11   worse: 0
 
 对比结果分三类：**better**（显著变好）、**unchanged**（落在 `--tol` 容差带内）、**worse**（显著变坏）。
 
-**`--regress` 只要出现 `worse > 0` 就以非零退出码结束**（CI 里可以直接用）。当前基线（对应固件 b2e79b0）下：
+**`--regress` 只要出现 `worse > 0` 就以非零退出码结束**（CI 里可以直接用）。当前基线（**R7-M3：σ_z 判据 + 高度迟滞 / z 保持**落地后重建，
+默认策略 `r7m2`）下：
 
 ```
 better: 0   unchanged: 91   worse: 0
 ```
 
-> 基线是**按固件当前行为（cond3 判据）**重建的。所以「固件改了、模拟器没同步」这种情况一定会被报成 worse ——
+> 基线是**按固件当前行为（R7-M3 的 σ_z 判据 + 高度迟滞 / z 保持）**重建的。所以「固件改了、模拟器没同步」这种情况一定会被报成 worse ——
 > 这正是它要的效果。正确流程是：改固件 → 同步改 `sim/` → `--baseline` 刷新基线 → `--regress` 确认无 worse。
 
-### 7.6 门限对比：`--compare-gates`（提案判据的决策工具）
+### 7.6 判据对比：`--compare-gates`（门限决策工具）
 
-固件当前用**条件数**（`cond3 > DL_TDOA_COND_MAX`）决定是否接受 3D 解；
-整改方案里的 **P1-A** 提议改成 **σ_z 门限**（按 z 方向高度的标准差 CRLB 判断）。
+固件在 **R7-M2 之前**用**条件数**（`cond3 > DL_TDOA_COND_MAX`）决定是否接受 3D 解；
+**R7-M2 / P1-A 已落地**，现在用的是 **σ_z 门限**（高度自己的 Cramer-Rao 下界），
+且语义是**「只标记、不否决」**：σ_z 超阈值时 3D 解照发，只是撤下「高度是测量值」的标志（`Z_VALID = 0`）。
 
 模拟器把两种判据都实现了，用「策略」区分：
 
 | 策略 | 3D 接受判据 | 用途 |
 |---|---|---|
 | `legacy` | R7-M 之前：`n < 5` 强制 2D | 仅用于 `--shadow` 影子对比 |
-| `r7m` | **条件数 `cond3`** —— 与固件一致 | **默认策略**（`solver.FIRMWARE_POLICY`） |
-| `r7m2` | **σ_z** —— P1-A 提案 | 仅预览，`--compare-gates` 内部自动复位 |
+| `r7m` | **条件数 `cond3`** —— R7-M2 之前的固件 | `--compare-gates` 的**对照侧**（内部自动复位） |
+| `r7m2` | **σ_z** —— **当前固件** | **默认策略**（`solver.FIRMWARE_POLICY`） |
 
 ```powershell
 & $py run.py --compare-gates --duration 8000
 & $py run.py --compare-gates --duration 8000 --sigma-z-max 25,40,60,120   # 扫门限
 ```
 
-实测（`--duration 8000`，与固件判据逐指标比较）：
+实测（`--duration 8000`，对照侧 = `r7m`/`cond3`，被对照侧 = `r7m2`/`σ_z`）：
 
-| σ_z 门限 | better | worse | 结论 |
+| σ_z 门限 | better | unchanged | worse |
 |---|---|---|---|
-| 25 cm | 9 | 27 | **净负** |
-| 40 cm | 8 | 22 | **净负** |
-| 60 cm | 8 | 22 | **净负** |
-| 120 cm | 8 | 5 | 接近中性 |
+| 25 cm | 3 | 87 | 1 |
+| 40 cm | 3 | 87 | 1 |
+| 60 cm | 3 | 87 | 1 |
+| 120 cm | 3 | 87 | 1 |
 
-**结论：P1-A 单独上板是净负的**（60 cm 门限下 22 个指标变差、只有 8 个变好）。
-典型受害场景：`four_mixed`（rmse 105.7 → 139.4 cm）、`noisy`（96.0 → 135.8 cm）、`moving_tag`（116.1 → 166.6 cm）。
+**四个门限结果完全相同** —— 因为语义是「标记」不是「否决」，门限只决定哪些解的高度标志被撤下，**不改变解本身**。
+唯一实质变化的场景是 `four_mixed`：err_mean **80.7 → 47.3 cm**、RMSE **105.7 → 68.7 cm**、
+2D 降级占比 **47.9 % → 14.8 %**；其余 17 个场景逐帧相同。
 
-> 这与 `docs/UWB_R7_M2_审查与整改方案.md` 的整改顺序一致：**P1-A 不能单独上板**，
-> 必须先做 P0-M3（改善窗口 / 延迟），再按 `--compare-gates` 的证据重新评估。
+> **代价要知道**：`err_mean_3d_cm` 16.0 → 29.1 cm。这是**分类口径**的副作用
+> （原先记作 2D 降级的帧，现在记作「3D 但高度不可发布」），**不是定位变差** ——
+> 固件用 `Z_VALID = 0` 告诉上位机这个 z 别用。
+
+> **P0-M3（迟滞 + z 保持）已落地**（见 §5.9）：高度按「本帧测到 / 保持上次测到的 /
+> 锚点平面参考值 / 3D 解但不可信」四类发布，降级时**保持**上一次测到的高度，
+> 帧间 z 跳变 `nominal` 148.6 → **8.7 cm**、`one_down` 187.6 → **12.9 cm**。
 >
-> **默认策略不受影响**：`sim/solver.py` 的默认策略恒等于固件策略
-> （`solver.FIRMWARE_POLICY = "r7m"`），σ_z 只在显式指定时启用。
+> **默认策略恒等于固件策略**：`sim/solver.py` 的 `solver.FIRMWARE_POLICY = "r7m2"`，
+> 即 **σ_z 判据始终是默认**；`r7m`（cond3）只是 `--compare-gates` 的对照侧。
+>
+> 下一批待办是 **P0-M1（运动补偿）**：`moving_fast` 的 degraded 率仍是 17.6 %，
+> 迟滞只能吸收短促降级，吸收不了持续的运动模糊。
 
 ## 8. 自检
 
 ```powershell
-& $py run.py --selftest      # 118 项
-& $py run.py --parity        # 64 个常量的固件↔模拟器比对 + 15 条算法级规则
+& $py run.py --selftest      # 128 项
+& $py run.py --parity        # 67 个常量的固件↔模拟器比对 + 15 条算法级规则
 & $py run.py --regress       # 与 sim/baseline.json 对比，worse>0 则退出码非零
 & $py run.py --shadow --all  # 求解器改动的验收：新旧策略的 RMSE 对比
 ```
 
-118 项检查，覆盖：
+128 项检查，覆盖：
 
 1. 头文件常量与模拟器宿主常量的一致性
 2. Python 端硬编码常量与头文件的一致性
@@ -568,13 +628,13 @@ better: 0   unchanged: 91   worse: 0
 4. `dx_time_programmed` / `dx_time_trunc_err` 不变量
 5. 帧编解码 round-trip
 6. 单位自洽（1 m = 100 cm = 213.2 DTU）
-7. **常量 parity（64 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
+7. **常量 parity（65 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
 8. **18 个场景全部存在且可运行**
 9. **移动标签场景：速度、窗口滞后（175 ms）、越界反弹数学正确**
 10. **3×3 求解满足 `H·x = g`（200 组随机矩阵）——防 Cramer 展开抄错下标**
 11. **镜像与固件在同一个 3D 场景上给出同一个答案（固件 case-14 数值对表）**
 12. **算法级 parity（15 条规则）：固件 C 源码里的判定分支 / 门限 / 模式编号与 Python 移植一致**
 13. **baseline 模块自检**：指标提取、better/worse/unchanged 判定、存取往返一致**
-14. **求解策略检查**：默认策略 == 固件策略，提案策略用不同门限，可切换且可恢复**
+14. **求解策略检查**：默认策略 == 固件策略，对照策略（`r7m`/`cond3`）用不同门限，可切换且可恢复**
 
 若修改了固件头文件或 C 里的常量，自检会报出差异（并指出 DRIFT 的具体数值），提示模拟器需同步。

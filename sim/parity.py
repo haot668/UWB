@@ -181,6 +181,11 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_BACKTRACKS", 1),
         ("solver.GAIN_SQ", solver.GAIN_SQ,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_3D_GAIN_SQ", 1),
+        # R7-M3 / P0-M3: the hysteresis of the height state machine.
+        ("solver.Z_ENTER_FRAMES", solver.Z_ENTER_FRAMES,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_ENTER_FRAMES", 1),
+        ("solver.Z_EXIT_FRAMES", solver.Z_EXIT_FRAMES,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_EXIT_FRAMES", 1),
 
         # --- TDOA window (shared/shared_data/tdoa_window.h) ---------------- #
         ("sysmodel.TdoaWindow.N", TW.N,

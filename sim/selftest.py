@@ -249,6 +249,93 @@ def run():
                 res4["z_cm"], 65.63, 0.05)
 
     # --------------------------------------------------------------- #
+    # 3d. the state machine of the HEIGHT (R7-M3 / P0-M3)
+    #
+    # The height is a MEASUREMENT, a HELD one, a REFERENCE one or an
+    # UNCERTAIN one -- and which of them it is depends on the frames
+    # BEFORE it, not on this frame alone.  The transitions are
+    # hysteretic (DL_TDOA_Z_ENTER_FRAMES / DL_TDOA_Z_EXIT_FRAMES), and
+    # the height that was measured a moment ago is kept while the frames
+    # cannot measure one -- that is the frame that used to jump to the
+    # plane of the anchors.
+    #
+    # The two networks below are the same as the firmware's own case 21
+    # (the height is observed) and case 18 (the 3D fit is refused).
+    # --------------------------------------------------------------- #
+    net_good = net                       # 4 anchors, 80 cm of height spread
+    net_bad = [A4(1, 0, 0, 215), A4(2, 400, 0, 200),
+               A4(3, 400, 300, 200), A4(4, 0, 300, 200)]
+
+    def _toa_of(nt, tr):
+        rr0 = _r(nt[0], tr)
+        return [0] + [int((_r(a, tr) - rr0) / solver.CM_PER_DTU)
+                      for a in nt[1:]]
+
+    trk = solver.Track()
+    res_g, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                         4, None, None, trk)
+    ck.check("mirror: the first measured height is published at once",
+             res_g["z_valid"] == 1 and res_g["z_held"] == 0,
+             "z_valid=%s z_held=%s" % (res_g["z_valid"], res_g["z_held"]))
+    z_meas = res_g["z_cm"]
+
+    res_b, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth),
+                                         4, None, None, trk)
+    ck.check("mirror: a refused frame keeps the measured height",
+             res_b["z_held"] == 1 and res_b["z_valid"] == 0
+             and abs(res_b["z_cm"] - z_meas) < 1e-3,
+             "z=%.2f held=%.2f" % (res_b["z_cm"], z_meas))
+    ck.check("mirror: the mode stays 3D inside the grace period",
+             res_b["mode"] == solver.SOLVE_MODE_3D and res_b["grace"] == 1
+             and res_b["raw_mode"] == solver.SOLVE_MODE_2D_FALLBACK,
+             "mode=%s raw=%s grace=%s" % (res_b["mode"], res_b["raw_mode"],
+                                          res_b["grace"]))
+
+    # the state leaves MEASURED only after DL_TDOA_Z_EXIT_FRAMES bad frames
+    trk2 = solver.Track()
+    solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth), 4, None,
+                              None, trk2)
+    for _i in range(solver.Z_EXIT_FRAMES - 1):
+        solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth), 4, None,
+                                  None, trk2)
+    ck.eq("mirror: the state is still MEASURED before the exit count",
+          trk2.state, solver.ZSTATE_MEASURED)
+    res_x, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth),
+                                         4, None, None, trk2)
+    ck.eq("mirror: the state leaves MEASURED after the exit count",
+          trk2.state, solver.ZSTATE_DEGRADED)
+    ck.check("mirror: outside the grace the raw mode is reported",
+             res_x["mode"] == solver.SOLVE_MODE_2D_FALLBACK
+             and res_x["grace"] == 0,
+             "mode=%s grace=%s" % (res_x["mode"], res_x["grace"]))
+    ck.check("mirror: the height is still held after the state left",
+             res_x["z_held"] == 1 and abs(res_x["z_cm"] - z_meas) < 1e-3,
+             "z=%.2f" % res_x["z_cm"])
+
+    # one good frame is not a confirmation: the height stays held
+    res_r1, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                          4, None, None, trk2)
+    ck.check("mirror: one good frame does not bring the height back",
+             res_r1["z_valid"] == 0 and res_r1["z_held"] == 1,
+             "z_valid=%s z_held=%s" % (res_r1["z_valid"], res_r1["z_held"]))
+    res_r2, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                          4, None, None, trk2)
+    ck.check("mirror: the second good frame measures the height again",
+             res_r2["z_valid"] == 1 and res_r2["z_held"] == 0,
+             "z_valid=%s z_held=%s" % (res_r2["z_valid"], res_r2["z_held"]))
+
+    # no height was ever measured: the plane of the anchors is the answer
+    net_flat = [A4(1, 0, 0, 200), A4(2, 400, 0, 200),
+                A4(3, 400, 300, 200), A4(4, 0, 300, 200)]
+    trk3 = solver.Track()
+    res_f, _ = solver.tdoa_solve_tracked(net_flat, _toa_of(net_flat, truth),
+                                         4, None, None, trk3)
+    ck.check("mirror: with no measured height the plane is the reference",
+             res_f["z_reference"] == 1 and res_f["z_valid"] == 0
+             and abs(res_f["z_cm"] - 200.0) < 1e-3,
+             "z=%.2f z_ref=%s" % (res_f["z_cm"], res_f["z_reference"]))
+
+    # --------------------------------------------------------------- #
     # 4. the frame codec must round-trip
     # --------------------------------------------------------------- #
     b = proto.Beacon()

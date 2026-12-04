@@ -39,6 +39,20 @@ GAIN_SQ = 0.6              # DL_TDOA_3D_GAIN_SQ
 SIGMA_TDOA_CM = 5.0        # DL_TDOA_SIGMA_TDOA_CM
 SIGMA_Z_MAX_CM = 40.0      # DL_TDOA_SIGMA_Z_MAX_CM (measured, see the docs)
 
+# R7-M3 / P0-M3: the hysteresis of the height.  The height is a number with
+# a state, not a number that is measured every frame: a single frame in
+# which the 3D fit is refused used to publish the plane of the anchors and
+# the next frame published the measured height again -- a jump of up to
+# 1.4 m at 20 Hz on a tag that did not move.
+Z_ENTER_FRAMES = 2         # DL_TDOA_Z_ENTER_FRAMES
+Z_EXIT_FRAMES = 6          # DL_TDOA_Z_EXIT_FRAMES
+
+# The states of the height (DL_TDOA_ZSTATE_*).
+ZSTATE_NONE = 0            # no height has ever been measured
+ZSTATE_MEASURED = 1        # the height is measured, frame after frame
+ZSTATE_DEGRADED = 2        # it cannot be measured right now: the last
+                            # measured one is kept
+
 # What happens when the height is not determined well enough:
 #   "flag"      the 3D position AND the 3D height are kept -- the 3D fit is
 #               still the better fit -- but the height is NOT published as a
@@ -740,6 +754,116 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
 
 
 _GLOBAL_SEED = {"x_cm": 0.0, "y_cm": 0.0, "z_cm": 0.0, "valid": False}
+
+
+class Track(object):
+    """The state of the height of ONE network -- the mirror of
+    dl_tdoa_track_t.
+
+    It belongs to the caller (one per zone, next to the seed): the height
+    is a property of the network, not of the solver.
+    """
+
+    def __init__(self):
+        self.state = ZSTATE_NONE
+        self.good_run = 0
+        self.bad_run = 0
+        self.z_hold_cm = 0.0
+        self.z_hold_valid = False
+        self.mode = SOLVE_MODE_3D
+
+
+def tdoa_solve_tracked(anchors, toa_dtu, num_anchors, seed=None,
+                       prior_weight=None, track=None):
+    """The solve WITH the state of the height (R7-M3 / P0-M3).
+
+    The plain solve is a function of one frame.  This one keeps the last
+    MEASURED height and holds it over the frames that cannot measure one,
+    so the published height does not jump when the 3D fit is refused for a
+    frame -- and the mode of the frame does not flicker either (the grace
+    period of the hysteresis).
+
+    Returns (result_dict, status) like tdoa_solve_seeded_w; the status is
+    0 on success (the tracked solve always succeeds when the plain one
+    does) and the negative codes of the plain solve otherwise.
+    """
+    res, status = tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors,
+                                      seed, prior_weight)
+    if res is None:
+        return None, status
+    if track is None:
+        track = Track()
+
+    mode = res["mode"]
+    sigma_z = res.get("sigma_z", 0.0)
+    three_d = (mode == SOLVE_MODE_3D)
+    measurable = bool(three_d and sigma_z <= SIGMA_Z_MAX_CM)
+
+    if measurable:
+        track.good_run = min(track.good_run + 1, 255)
+        track.bad_run = 0
+    else:
+        track.bad_run = min(track.bad_run + 1, 255)
+        track.good_run = 0
+
+    out = dict(res)
+    out["raw_mode"] = mode
+    out["z_held"] = 0
+    out["z_reference"] = 0
+    out["z_uncertain"] = 0
+    out["grace"] = 0
+
+    if measurable:
+        if (track.z_hold_valid
+                and track.state != ZSTATE_MEASURED
+                and track.good_run < Z_ENTER_FRAMES):
+            # DEGRADED and this is the first good frame: one good frame is
+            # not a confirmation, so the height measured before is kept.
+            out["z_cm"] = track.z_hold_cm
+            out["z_valid"] = 0
+            out["z_held"] = 1
+        else:
+            track.state = ZSTATE_MEASURED
+            track.z_hold_cm = res["z_cm"]
+            track.z_hold_valid = True
+            out["z_cm"] = res["z_cm"]
+            out["z_valid"] = 1
+    else:
+        if (track.state == ZSTATE_MEASURED
+                and track.bad_run >= Z_EXIT_FRAMES):
+            track.state = ZSTATE_DEGRADED
+        if track.z_hold_valid:
+            # The height was measured a moment ago and this frame cannot
+            # measure it: keep the measured height.  This is the frame that
+            # used to jump to the plane of the anchors.
+            out["z_cm"] = track.z_hold_cm
+            out["z_valid"] = 0
+            out["z_held"] = 1
+            if three_d:
+                # The 3D fit DID run, but its own height was too uncertain
+                # to be published.
+                out["z_uncertain"] = 1
+        elif three_d:
+            # (R7-M2 / P1-A) the 3D fit ran and its height is too
+            # uncertain: there is no measured height to hold.
+            out["z_valid"] = 0
+            out["z_uncertain"] = 1
+        else:
+            # No height has ever been measured: the plane of the anchors is
+            # the honest answer.
+            out["z_valid"] = 0
+            out["z_reference"] = 1
+
+        # The grace period: the 3D fit was refused (the gain test), but the
+        # state has not flipped yet, so the frame is still reported as a 3D
+        # one -- with the height flagged as HELD.
+        if (mode == SOLVE_MODE_2D_FALLBACK
+                and track.state == ZSTATE_MEASURED):
+            out["mode"] = SOLVE_MODE_3D
+            out["grace"] = 1
+
+    track.mode = out["mode"]
+    return out, 0
 
 
 def tdoa_solve(anchors, toa_dtu, num_anchors):

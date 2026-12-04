@@ -925,15 +925,27 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
     return have ? 0 : -1;
 }
 
-int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
-                        const uint64_t *toa_dtu,
-                        uint8_t num_anchors,
-                        dl_tdoa_seed_t *seed,
-                        const float *prior_weight,
-                        float *x_cm_out, float *y_cm_out, float *z_cm_out,
-                        float *rms_out,
-                        uint8_t *n_inlier_out,
-                        uint8_t *mode_out)
+/*============================================================================
+ * solve_core -- the solve of ONE frame
+ *
+ * It is the body of tdoa_solve_seeded_w(), split out so that the tracked
+ * solve (tdoa_solve_tracked, R7-M3 / P0-M3) can ask it for the Cramer-Rao
+ * bound of the height as well: the state machine of the height needs the
+ * number, not only the verdict.
+ *
+ *   sigma_z_out receives the bound of the height at the published position
+ *   (0 for a horizontal fit, where the height is not observed at all).
+ *==========================================================================*/
+static int solve_core(const dl_anchor_entry_t *anchors,
+                      const uint64_t *toa_dtu,
+                      uint8_t num_anchors,
+                      dl_tdoa_seed_t *seed,
+                      const float *prior_weight,
+                      float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                      float *rms_out,
+                      uint8_t *n_inlier_out,
+                      uint8_t *mode_out,
+                      float *sigma_z_out)
 {
     float tdoa_cm[DL_MAX_ANCHORS];
     /* The normalised prior weights.  NULL means "no noise information" and
@@ -1329,6 +1341,9 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
 
         *rms_out = br;
         if (n_inlier_out) *n_inlier_out = bn;
+        /* (R7-M3 / P0-M3) The bound of the height at the published
+         * position: the state machine of the height needs the number. */
+        if (sigma_z_out) *sigma_z_out = bsz;
     }
 
     *x_cm_out = x;
@@ -1343,6 +1358,185 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
      * tell the two apart).  The caller must NOT read a height in the
      * second case as a measured one. */
     return z_valid ? 1 : 0;
+}
+
+/*============================================================================
+ * tdoa_solve_seeded_w -- the noise-weighted solve of ONE frame
+ *
+ * The stateless solve: it knows the geometry and the measurements and
+ * nothing else.  The tag uses tdoa_solve_tracked() (below), which is this
+ * solve plus the state of the height; this entry point is kept for the
+ * callers that do not care about the history (the host-side solver test)
+ * and for the code that wants the plain, per-frame answer.
+ *==========================================================================*/
+int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
+                        const uint64_t *toa_dtu,
+                        uint8_t num_anchors,
+                        dl_tdoa_seed_t *seed,
+                        const float *prior_weight,
+                        float *x_cm_out, float *y_cm_out, float *z_cm_out,
+                        float *rms_out,
+                        uint8_t *n_inlier_out,
+                        uint8_t *mode_out)
+{
+    return solve_core(anchors, toa_dtu, num_anchors, seed, prior_weight,
+                      x_cm_out, y_cm_out, z_cm_out, rms_out,
+                      n_inlier_out, mode_out, NULL);
+}
+
+/*============================================================================
+ * tdoa_solve_tracked -- the solve WITH the state of the height
+ *
+ * The plain solve is a function of ONE frame, and that is enough to answer
+ * "where is the tag" -- but not "what does the height MEAN".  The
+ * difference shows up as a jump: on the frame where the 3D fit is refused
+ * the plain solve publishes the plane of the anchors as the height, and on
+ * the next frame it publishes the measured height again.  In a warehouse
+ * whose anchors hang at 245 cm and whose robot's tag is at 100 cm that is a
+ * 145 cm jump at 20 Hz, on a tag that did not move at all, and the
+ * consumer cannot tell it from the tag really moving.
+ *
+ * So the height gets a state of its own (dl_tdoa_track_t), owned by the
+ * caller -- one per zone, next to the seed:
+ *
+ *   MEASURED   the height is measured, frame after frame,
+ *   HELD       the height is the last MEASURED one: this frame could not
+ *              measure it, and the last good height is much better than
+ *              the plane of the anchors,
+ *   REFERENCE  the height is the plane of the anchors: the honest answer
+ *              when no height has ever been measured.
+ *
+ * The transitions are HYSTERETIC:
+ *
+ *   DL_TDOA_Z_ENTER_FRAMES good frames  ->  MEASURED
+ *   DL_TDOA_Z_EXIT_FRAMES  bad frames   ->  out of MEASURED
+ *
+ * A single bad frame therefore does not throw the measured height away
+ * (that is what made the jump), and a single good frame does not bring it
+ * back (that is what made the mode flicker).
+ *
+ * The very first height that is ever measured is published at once: there
+ * is nothing to hold, and the alternative is to publish the anchor plane
+ * for a frame and then jump to the measurement.
+ *
+ * The MODE of the published frame is the mode of the state, not the mode of
+ * the solve: inside the grace period (the 3D fit refused, but the state has
+ * not flipped yet) the frame is still reported as a 3D one, with the height
+ * flagged as HELD.  A single refused frame does not make the consumer see
+ * a fallback that is not there.
+ *==========================================================================*/
+int tdoa_solve_tracked(const dl_anchor_entry_t *anchors,
+                       const uint64_t *toa_dtu,
+                       uint8_t num_anchors,
+                       dl_tdoa_seed_t *seed,
+                       const float *prior_weight,
+                       dl_tdoa_track_t *track,
+                       dl_tdoa_result_t *res)
+{
+    float x = 0.0f, y = 0.0f, z = 0.0f, rms = 0.0f, sigma_z = 0.0f;
+    uint8_t n_inl = 0;
+    uint8_t mode = DL_SOLVE_MODE_3D;
+    int ret;
+
+    if (!track || !res) return -1;
+
+    ret = solve_core(anchors, toa_dtu, num_anchors, seed, prior_weight,
+                     &x, &y, &z, &rms, &n_inl, &mode, &sigma_z);
+    if (ret < 0) return ret;
+
+    res->x_cm = x;
+    res->y_cm = y;
+    res->rms_cm = rms;
+    res->n_inlier = n_inl;
+    res->sigma_z_cm = sigma_z;
+    res->raw_mode = mode;
+    res->mode = mode;
+    res->z_valid = 0;
+    res->z_held = 0;
+    res->z_reference = 0;
+    res->z_uncertain = 0;
+    res->grace = 0;
+
+    {
+        /* Is the height of THIS frame a measurement?
+         *
+         * (R7-M2 / P1-A) The 3D fit has to have run AND its Cramer-Rao
+         * bound has to be small enough: a height that was observed badly is
+         * not a measurement, however good the fit was. */
+        int three_d    = (mode == DL_SOLVE_MODE_3D);
+        int measurable = (three_d && sigma_z <= DL_TDOA_SIGMA_Z_MAX_CM);
+
+        if (measurable) {
+            if (track->good_run < 255u) track->good_run++;
+            track->bad_run = 0;
+        } else {
+            if (track->bad_run < 255u) track->bad_run++;
+            track->good_run = 0;
+        }
+
+        if (measurable) {
+            if (track->z_hold_valid &&
+                track->state != DL_TDOA_ZSTATE_MEASURED &&
+                track->good_run < DL_TDOA_Z_ENTER_FRAMES) {
+                /* The state is DEGRADED and this is the first good frame:
+                 * one good frame is not a confirmation, so the height that
+                 * was measured before is kept. */
+                res->z_cm = track->z_hold_cm;
+                res->z_held = 1;
+            } else {
+                /* A measured height: publish it and remember it. */
+                track->state = DL_TDOA_ZSTATE_MEASURED;
+                track->z_hold_cm = z;
+                track->z_hold_valid = 1;
+                res->z_cm = z;
+                res->z_valid = 1;
+            }
+        } else {
+            if (track->state == DL_TDOA_ZSTATE_MEASURED &&
+                track->bad_run >= DL_TDOA_Z_EXIT_FRAMES) {
+                track->state = DL_TDOA_ZSTATE_DEGRADED;
+            }
+            if (track->z_hold_valid) {
+                /* (R7-M3 / P0-M3) The height was measured a moment ago and
+                 * this frame cannot measure it: keep the measured height.
+                 * This is the frame that used to jump to the plane of the
+                 * anchors. */
+                res->z_cm = track->z_hold_cm;
+                res->z_held = 1;
+                if (three_d) {
+                    /* The 3D fit DID run, but its own height was too
+                     * uncertain to be published: the flag says so next to
+                     * the one that says what was published instead. */
+                    res->z_uncertain = 1;
+                }
+            } else if (three_d) {
+                /* (R7-M2 / P1-A) The 3D fit ran and its height is too
+                 * uncertain to be published as a measurement.  There is no
+                 * measured height to hold, so the height of the fit is
+                 * published and the flag says what it is. */
+                res->z_cm = z;
+                res->z_uncertain = 1;
+            } else {
+                /* No height has ever been measured: the plane of the
+                 * anchors is the honest answer. */
+                res->z_cm = z;
+                res->z_reference = 1;
+            }
+
+            /* The grace period: the 3D fit was refused (the gain test),
+             * but the state has not flipped yet, so the frame is still
+             * reported as a 3D one -- with the height flagged as HELD.
+             * A fallback that lasts one frame is noise, not geometry. */
+            if (mode == DL_SOLVE_MODE_2D_FALLBACK &&
+                track->state == DL_TDOA_ZSTATE_MEASURED) {
+                res->mode = DL_SOLVE_MODE_3D;
+                res->grace = 1;
+            }
+        }
+    }
+
+    track->mode = res->mode;
+    return 0;
 }
 
 /*============================================================================
