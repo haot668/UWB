@@ -167,6 +167,26 @@ void port_rf_switch_disable(void);
 
 #define WAIT_500uSEC    Sleep(1)
 
+/* =====================================================================
+ *   R7-C: the STM32L4 flash primitives (the config store)
+ *
+ *   The L4 flash is programmed in 64-bit DOUBLE WORDS and the smallest
+ *   erasable unit is a 2 KB page.  Everything that has to survive a
+ *   power cycle goes through these three functions, so the register
+ *   fiddling (and the "write it twice and check" discipline) exists
+ *   exactly once in the project.
+ *
+ *   port_flash_erase_page()  erase one 2 KB page
+ *   port_flash_write_block() write len bytes (a multiple of 8) and
+ *                            READ THEM BACK to prove they landed
+ *   port_crc16_ccitt()       CRC-16/CCITT (the same one the OTA uses)
+ * ===================================================================== */
+#define PORT_FLASH_PAGE_SIZE   2048u
+
+int      port_flash_erase_page(uint32_t page_addr);
+int      port_flash_write_block(uint32_t addr, const uint8_t *data, uint32_t len);
+uint16_t port_crc16_ccitt(const uint8_t *data, int len);
+
 /* LCD functions disabled */
 #define writetoLCD(x)
 #define lcd_display_str(x) ((void)0)

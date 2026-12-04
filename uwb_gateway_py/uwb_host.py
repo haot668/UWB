@@ -370,6 +370,10 @@ def parse_line(line: str):
         handle_posmiss(parts)
     elif head == "+COORDSTAT" and len(parts) >= 3:
         handle_coordstat(parts)
+    elif head == "+CFG" and len(parts) >= 2:
+        handle_cfg(parts)
+    elif head == "+CFGERR" and len(parts) >= 2:
+        handle_cfgerr(parts)
     elif head == "+NOCOORD" and len(parts) >= 2:
         handle_nocoord(parts)
     elif head == "+COORDAck" and len(parts) >= 5:
@@ -1010,6 +1014,62 @@ def coord_check_decision(diffs, rewritten=False, answer=None):
     return "rewrite" if answer else "reject"
 
 
+def coord_needs_fill(d):
+    """R7-C: this anchor has no coordinate of its own, but the host knows
+    one — so the coordinate can be written back before the network is
+    formed.
+
+    That is the case of an anchor whose flash store is empty (a
+    factory-fresh anchor), whose write failed, or whose page was
+    corrupted.  The anchor says "I have no coordinate"; the host still
+    knows where it stands, so the coordinate is simply written again and
+    the read-back that follows proves that it landed.
+    """
+    if d.get("coord_conflict"):
+        return False
+    if d.get("coord_ok"):
+        return False
+    return d.get("ax") is not None and d.get("ay") is not None
+
+
+def coord_fill_targets(devices, roster=None, attempted=None):
+    """The anchors whose coordinate has to be put back before forming.
+
+    R7-C: the anchor keeps its coordinate in its own flash, so in the
+    normal case it still has it after a power cycle.  But the flash can
+    be empty (a factory-fresh anchor), the write can have failed, or the
+    page can be corrupted — and then the anchor says "I have no
+    coordinate" while the HOST still knows where it stands.
+
+    That is the case this function picks out: the anchor's OWN copy is
+    missing, the host's copy is there, and the coordinate can simply be
+    written again.  It is the SECOND LAYER behind the anchor's own flash:
+    the flash keeps the coordinate, the host's copy puts it back when the
+    flash does not have it.
+
+    ``roster`` limits the answer to the ranks taking part in the network
+    (None = every anchor).  ``attempted`` is the set of uids that were
+    already written in this round — an anchor that was written and still
+    has no coordinate is NOT written again, so this can never loop.
+
+    Returns {uid: (x_m, y_m, z_m)}.
+    """
+    out = {}
+    for uid, d in devices.items():
+        if not is_anchor_device(d):
+            continue
+        if roster is not None:
+            if int(d.get("rank") or 0) not in roster:
+                continue
+        if not coord_needs_fill(d):
+            continue
+        if attempted and uid in attempted:
+            continue            # already tried once in this round
+        out[uid] = (float(d["ax"]), float(d["ay"]),
+                    float(d.get("az") or 0.0))
+    return out
+
+
 def param_sync_status():
     """(text, colour) of the parameter-synchronisation indicator.
 
@@ -1449,10 +1509,12 @@ def handle_online(parts):
         d["ax"], d["ay"], d["az"] = S.anchor_coords[uid]
         # The host KNOWS the coordinate (it is in anchor_cfg.json), so the
         # anchor counts as "configured" here.  Whether the ANCHOR still has
-        # it is a different question -- the anchor loses it on reboot (the
-        # flash save is a stub) -- and that is what the read-back before
-        # every network formation verifies, using the anchor's own
-        # "do I have a coordinate" flag.
+        # it is a different question -- the anchor keeps it in its own
+        # flash (R7-C), but that store can be empty or broken -- and that
+        # is what the read-back before every network formation verifies,
+        # using the anchor's own "do I have a coordinate" flag.  An anchor
+        # that says it has none is written back from this copy before the
+        # network is formed (coord_fill_targets).
         #
         # Without this the flag was only ever set by a live +COORD answer,
         # so after a restart of the host every anchor showed "未设坐标" and
@@ -2407,6 +2469,37 @@ def coord_batch_finish():
         cb(acked, rejected)
 
 
+def handle_cfg(parts):
+    """R7-C: +CFG,<n> — the gateway reports how many anchor coordinates
+    it has in its flash page.
+
+    The number is the gateway's BELIEF table (what it was told), not the
+    anchors' own state.  It is worth showing at boot: a gateway that
+    comes up with 0 has no memory, and every coordinate it uses from then
+    on is one it learned from a beacon.
+    """
+    try:
+        n = int(parts[1].strip())
+    except (ValueError, IndexError):
+        return
+    S.cfg_anchors = n
+    if n > 0:
+        set_status(f"网关已保存 {n} 个基站坐标（flash）", "info")
+
+
+def handle_cfgerr(parts):
+    """R7-C: +CFGERR,<reason> — the gateway could not write its
+    coordinate table to the flash.
+
+    The gateway keeps working (the table stays in RAM), but the
+    coordinates are gone at the next power cycle and the conflict check
+    starts blind.  Say so.
+    """
+    reason = parts[1].strip() if len(parts) > 1 else "?"
+    set_status(f"网关坐标表写入 flash 失败（{reason}）"
+               "—— 断电后网关会忘记基站坐标", "error")
+
+
 def handle_coordstat(parts):
     """The gateway learned from an anchor's beacon whether it has a
     coordinate: +COORDSTAT,<uid>,<0|1>.
@@ -2729,9 +2822,9 @@ def handle_coord(parts):
 
     # P0-2: the gateway appends the anchor's "do I have a coordinate" flag.
     # Without it a (0,0,0) answer is ambiguous -- a real coordinate at the
-    # origin, or an anchor that lost its coordinate on reboot (the flash
-    # save is still a stub).  An anchor without a coordinate is NOT in the
-    # TDOA solve set, so it must not look configured here either.
+    # origin, or an anchor whose coordinate store is empty (a fresh
+    # anchor, or a failed write).  An anchor without a coordinate is NOT
+    # in the TDOA solve set, so it must not look configured here either.
     coord_valid = True
     if len(parts) >= 6:
         try:
@@ -2772,6 +2865,14 @@ def handle_coord(parts):
     if bat and uid in bat["want"]:
         bat["ok"][uid] = (x, y, z)
         bat["want"].pop(uid, None)
+        # R7-C: the anchor acknowledged a coordinate, so it HAS one now.
+        # The flag used to stay as it was, which left the anchor looking
+        # "no coordinate" after a successful write — and an anchor that
+        # looks like that is left out of the read-back check that is
+        # supposed to prove that the write landed.
+        if uid in S.devices:
+            S.devices[uid]["coord_ok"] = True
+            S.devices[uid]["coord_known"] = True
         if not bat["want"]:
             root.after(0, coord_batch_finish)
         else:
@@ -5061,11 +5162,20 @@ def build_settings():
                 # cannot be ticked, and it is listed in red at the top.
                 conflict = bool(d.get("coord_conflict"))
                 has_coord = anchor_can_join(d)
+                needs_fill = coord_needs_fill(d)
                 if conflict:
                     coord = "坐标冲突"
                     can_join = False
                 elif has_coord:
                     coord = f"({d['ax']:.2f}, {d['ay']:.2f}, {d['az']:.2f})m"
+                    can_join = True
+                elif needs_fill:
+                    # R7-C: the anchor has no coordinate of its own (its
+                    # flash store is empty or broken), but the host knows
+                    # where it stands.  The coordinate is written back
+                    # before the network is formed and the read-back
+                    # proves that it landed — so the anchor may take part.
+                    coord = f"待补写 ({d['ax']:.2f}, {d['ay']:.2f}, {d['az']:.2f})m"
                     can_join = True
                 else:
                     coord = "未设坐标"
@@ -5383,6 +5493,55 @@ def build_settings():
             set_status("正在重新从基站读回坐标核对…", "info")
             coord_check_begin(expected)
 
+        def _run_coord_check(roster, root_rank):
+            """Read the coordinates back FROM THE ANCHORS and compare.
+
+            R7-C: this is also where the anchors that LOST their
+            coordinate are put back — see _after_coord_fill.
+            """
+            expected = _expected_coords(roster)
+            if not expected:
+                _send_netstart(roster, root_rank)
+                return
+            ok_btn.config(state="disabled", text="核对坐标中...")
+            S._coord_check_cb = lambda diffs: _after_coord_check(diffs, roster, root_rank)
+            set_status("正在从基站读回坐标并核对…", "info")
+            coord_check_begin(expected)
+
+        def _after_coord_fill(acked, rejected, fill, roster, root_rank):
+            """The missing coordinates were written again.
+
+            R7-C: the anchor had no coordinate of its own, the host's
+            copy was written back.  If that did not work the network is
+            refused — an anchor without a coordinate would be solved
+            against (0,0) and would drag the whole solution towards the
+            origin.
+            """
+            if not _dlg_alive():
+                return
+            rejected = rejected or {}
+            failed = [uid for uid in fill if uid not in acked and uid not in rejected]
+            lines = []
+            for uid, reason in rejected.items():
+                lines.append(f"  {get_label(uid)} ({uid})：被拒绝（"
+                             f"{_coord_reason_text(reason)}）")
+            for uid in failed:
+                lines.append(f"  {get_label(uid)} ({uid})：没有确认（超时）")
+            if lines:
+                try:
+                    messagebox.showwarning("坐标补写未全部成功",
+                        f"{len(acked)} 个成功，{len(rejected)} 个被拒，"
+                        f"{len(failed)} 个超时：\n\n" +
+                        "\n".join(lines), parent=dlg)
+                except Exception:
+                    pass
+                _reject_netstart(
+                    ["这些基站没有坐标，而且补写没有成功：", ""] + lines,
+                    "坐标补写未全部成功")
+                return
+            set_status(f"已向 {len(acked)} 个基站补写坐标，正在读回核对…", "success")
+            _run_coord_check(roster, root_rank)
+
         def _after_coord_check(diffs, roster, root_rank, rewritten=False):
             """The read-back is done: compare, then decide.
 
@@ -5530,14 +5689,26 @@ def build_settings():
             # it is gone after a reboot.  The host's own copy may therefore
             # be stale, and the solve would quietly use the wrong (or zero)
             # coordinate.  Ask the anchors themselves before starting.
-            expected = _expected_coords(roster)
-            if not expected:
-                _send_netstart(roster, root_rank)
+            #
+            # R7-C: the anchor now keeps its coordinate in its own flash,
+            # so this is the normal case again — but an anchor whose flash
+            # store is empty (or broken) still says "I have no
+            # coordinate", and the host's copy is the second layer that
+            # puts it back.  That happens BEFORE the read-back, so the
+            # read-back then proves that the write landed.
+            fill = coord_fill_targets(S.devices, roster,
+                                       getattr(S, "_coord_fill_done", None))
+            if fill:
+                done = set(getattr(S, "_coord_fill_done", set()))
+                done |= set(fill.keys())
+                S._coord_fill_done = done
+                ok_btn.config(state="disabled", text="补写坐标中...")
+                S._coord_batch_cb = lambda acked, rejected: _after_coord_fill(
+                    acked, rejected, fill, roster, root_rank)
+                set_status(f"正在向 {len(fill)} 个没有坐标的基站补写坐标…", "info")
+                coord_batch_write(fill)
                 return
-            ok_btn.config(state="disabled", text="核对坐标中...")
-            S._coord_check_cb = lambda diffs: _after_coord_check(diffs, roster, root_rank)
-            set_status("正在从基站读回坐标并核对…", "info")
-            coord_check_begin(expected)
+            _run_coord_check(roster, root_rank)
         # R7-B: a coordinate conflict blocks the formation altogether.  The
         # gateway's table and the beacon's own coordinate disagree, so the
         # solve would run against a coordinate nobody can vouch for — and

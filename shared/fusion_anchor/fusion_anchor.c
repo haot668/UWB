@@ -58,10 +58,12 @@ static void twtt_init(void);
 #if ENABLE_GATEWAY
 #include "gateway_cmd.h"
 #else
-static int gateway_flash_save_coord(int16_t x, int16_t y, int16_t z)
-{
-    (void)x; (void)y; (void)z; return 0;
-}
+/* R7-C: the anchor's coordinate goes into the flash.  Until now this was
+ * a stub that threw the value away, so the anchor came back at (0,0,0)
+ * after every power cycle and the tag had to be told to exclude it.
+ * The real store is further down, next to s_coord_valid. */
+static int gateway_flash_save_coord(int16_t x, int16_t y, int16_t z);
+static int gateway_flash_load_coord(int16_t *x, int16_t *y, int16_t *z);
 #endif
 
 #if defined(TEST_FUSION_ANCHOR)
@@ -311,13 +313,99 @@ static uint8_t  s_roster_member = 0;
 
 /* Does this anchor have a CONFIGURED coordinate?
  *
- * The coordinate comes from the host (AT+COORD) and is NOT persisted in
- * flash — the flash save is a stub (the 32 KB Keil limit), so after a
- * reboot the anchor is back at (0,0,0).  The Tag has to be able to tell
+ * The coordinate comes from the host (AT+COORD) and is persisted in the
+ * flash (R7-C) — before that it lived in RAM only, so after a reboot the
+ * anchor was back at (0,0,0).  The Tag has to be able to tell
  * that apart from a real coordinate, because the TDOA solve is a DIFFERENCE
  * of distances: an anchor without one contributes the distance to the
  * ORIGIN and drags the whole solution towards (0,0). */
 static uint8_t  s_coord_valid = 0;
+
+/* ── R7-C: the coordinate store in the flash ──────────────────────────────
+ *
+ * The coordinate is the ONE number the whole system hangs on: the tag
+ * solves against the coordinate the ANCHOR holds, not the one the host
+ * remembers.  Keeping it in RAM only meant that every power cycle wiped
+ * it, and the network had to be re-configured from scratch every time.
+ *
+ * The page: the project's flash map (shared/gw_ota/gw_ota.c) reserves
+ * page 63 @ 0x0801F800 as the "Config" page — the OTA flag page is page
+ * 62 and the OTA staging area ends at 0x0801F000, so the config page is
+ * the one piece of flash that NOTHING else touches.  The anchor's code
+ * region stops below it (see DWS3000_Anchor.sct).
+ * It is a 2 KB page and the record is 24 bytes.
+ *
+ *   [0..3]   magic  AA 55 AA 55
+ *   [4..5]   x, cm   (int16, little endian)
+ *   [6..7]   y, cm
+ *   [8..9]   z, cm
+ *   [10..11] CRC-16/CCITT over bytes [0..9]
+ *   [12..23] reserved (0xFF)
+ *
+ * The CRC is not decoration: a flash page that was erased reads as
+ * 0xFF everywhere, and a half-written page must not be mistaken for a
+ * real coordinate.  The magic says "this page was written", the CRC says
+ * "and it was written WHOLE".
+ */
+#define ANCHOR_CFG_PAGE_ADDR  0x0801F800UL
+#define ANCHOR_CFG_SIZE       24u
+
+static void anchor_cfg_pack(uint8_t *buf, int16_t x, int16_t y, int16_t z)
+{
+    uint16_t crc;
+    memset(buf, 0xFF, ANCHOR_CFG_SIZE);
+    buf[0] = 0xAA; buf[1] = 0x55; buf[2] = 0xAA; buf[3] = 0x55;
+    buf[4] = (uint8_t)((uint16_t)x & 0xFF);
+    buf[5] = (uint8_t)(((uint16_t)x >> 8) & 0xFF);
+    buf[6] = (uint8_t)((uint16_t)y & 0xFF);
+    buf[7] = (uint8_t)(((uint16_t)y >> 8) & 0xFF);
+    buf[8] = (uint8_t)((uint16_t)z & 0xFF);
+    buf[9] = (uint8_t)(((uint16_t)z >> 8) & 0xFF);
+    crc = port_crc16_ccitt(buf, 10);
+    buf[10] = (uint8_t)(crc & 0xFF);
+    buf[11] = (uint8_t)((crc >> 8) & 0xFF);
+}
+
+static int anchor_cfg_unpack(const uint8_t *buf, int16_t *x, int16_t *y, int16_t *z)
+{
+    uint16_t crc_calc, crc_stored;
+    if (buf[0] != 0xAA || buf[1] != 0x55 || buf[2] != 0xAA || buf[3] != 0x55)
+        return -1;                       /* never written (erased page) */
+    crc_stored = (uint16_t)(buf[10] | ((uint16_t)buf[11] << 8));
+    crc_calc   = port_crc16_ccitt(buf, 10);
+    if (crc_calc != crc_stored)
+        return -1;                       /* half-written / corrupted */
+    *x = (int16_t)((uint16_t)buf[4] | ((uint16_t)buf[5] << 8));
+    *y = (int16_t)((uint16_t)buf[6] | ((uint16_t)buf[7] << 8));
+    *z = (int16_t)((uint16_t)buf[8] | ((uint16_t)buf[9] << 8));
+    return 0;
+}
+
+/* Save the coordinate into the flash page.  The page is erased and
+ * rewritten whole — there is no room for a wear-levelling scheme on a
+ * page that is written a handful of times in the life of a device. */
+static int gateway_flash_save_coord(int16_t x, int16_t y, int16_t z)
+{
+    uint8_t buf[ANCHOR_CFG_SIZE];
+
+    anchor_cfg_pack(buf, x, y, z);
+    if (port_flash_erase_page(ANCHOR_CFG_PAGE_ADDR) != 0)
+        return -1;
+    if (port_flash_write_block(ANCHOR_CFG_PAGE_ADDR, buf, ANCHOR_CFG_SIZE) != 0)
+        return -1;
+    return 0;
+}
+
+/* Read the coordinate back.  Returns 0 when there is a valid one. */
+static int gateway_flash_load_coord(int16_t *x, int16_t *y, int16_t *z)
+{
+    uint8_t buf[ANCHOR_CFG_SIZE];
+    uint32_t i;
+
+    for (i = 0; i < ANCHOR_CFG_SIZE; i++)
+        buf[i] = *(volatile const uint8_t *)(ANCHOR_CFG_PAGE_ADDR + i);
+    return anchor_cfg_unpack(buf, x, y, z);
+}
 
 /* ── Zone mesh (M2) ─────────────────────────────────────────────────────
  * The zone's slot table, handed down by the GATEWAY in NETWORK_START.
@@ -3165,10 +3253,16 @@ static void anchor_handle_coord_write(uint16_t src_uid, const uint8_t *payload, 
     };
     /* The coordinate is now a CONFIGURED one — from here on the beacon may
      * claim it (COORD_VALID), and the Tag may use this anchor in its
-     * solve.  The flash save may still fail (it is a stub), so the flag is
-     * NOT derived from it. */
+     * solve.  The flag is NOT derived from the flash save: the RAM copy
+     * IS valid for this session even if the flash write fails.  A failed
+     * save is reported, because it means the coordinate is lost again at
+     * the next power cycle. */
     s_coord_valid = 1;
-    gateway_flash_save_coord(x_cm, y_cm, z_cm);
+    if (gateway_flash_save_coord(x_cm, y_cm, z_cm) != 0) {
+        char dbg[40];
+        sprintf(dbg, "COORD FLASH SAVE FAILED\r\n");
+        DBG_PRINT(dbg);
+    }
 
     /* ACK to gateway */
     uint8_t ack[13];
@@ -4786,6 +4880,24 @@ static int anchor_init(void)
     g_anchor.my_pos = (dl_anchor_entry_t){
         .id = g_anchor.rank, .x_cm = 0, .y_cm = 0, .z_cm = 0
     };
+
+    /* R7-C: restore the coordinate from the flash.  Without it the
+     * anchor comes up at (0,0,0) and has to be re-configured after
+     * every power cycle — and an anchor that is (0,0,0) without the
+     * COORD_VALID flag drags the tag's solution towards the origin. */
+    {
+        int16_t fx = 0, fy = 0, fz = 0;
+        if (gateway_flash_load_coord(&fx, &fy, &fz) == 0) {
+            g_anchor.my_pos.x_cm = fx;
+            g_anchor.my_pos.y_cm = fy;
+            g_anchor.my_pos.z_cm = fz;
+            s_coord_valid = 1;
+            { char dbg[48];
+              sprintf(dbg, "COORD FLASH x=%d y=%d z=%d\r\n",
+                      (int)fx, (int)fy, (int)fz);
+              DBG_PRINT(dbg); }
+        }
+    }
 
     /* Clear neighbor slots */
     int i;

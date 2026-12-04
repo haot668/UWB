@@ -9,8 +9,12 @@
 ; *** Revert to 0x08002000 when the bootloader is restored. ***
 ; *************************************************************
 
-LR_IROM1 0x08000000 0x0001E000  {    ; standalone build, no bootloader
-  ER_IROM1 0x08000000 0x0001E000  {  ; all code
+; *** The last two pages are reserved: page 62 @ 0x0801F000 is ***
+; *** the OTA flag page and page 63 @ 0x0801F800 is the CONFIG  ***
+; *** page — the anchor's coordinate store (R7-C).  The code    ***
+; *** region therefore stops below them.                        ***
+LR_IROM1 0x08000000 0x0001F000  {    ; standalone build, no bootloader
+  ER_IROM1 0x08000000 0x0001F000  {  ; all code
     *.o (RESET, +First)
     *(InRoot$$Sections)
     .ANY (+RO)

@@ -415,6 +415,65 @@ static char     master_uid[9] = "0001";
 static void gw_report_coord_learned(const gw_dev_t *d);
 static void gw_report_coord_pair(const gw_dev_t *d);
 
+/* R7-C: the gateway's coordinate table in the flash.  The implementation
+ * sits at the bottom of the file, with the other flash helpers; these
+ * prototypes are here because the device table and the beacon dispatcher
+ * — far above — need them. */
+static void gw_cfg_set(const char *uid, int16_t x, int16_t y, int16_t z);
+static void gw_cfg_flush(void);
+static int  gw_cfg_lookup(const char *uid, int16_t *x, int16_t *y, int16_t *z);
+static void gw_cfg_load(void);
+
+/* The table itself.  The layout is described at the bottom of the file,
+ * where the code that reads and writes the page lives. */
+#define GW_CFG_HDR_SIZE     16u
+#define GW_CFG_REC_SIZE     16u
+#define GW_CFG_MAX_RECS     GW_MAX_DEVICES
+
+typedef struct {
+    char    uid[4];
+    int16_t x, y, z;
+    uint8_t valid;
+} gw_cfg_rec_t;
+
+static gw_cfg_rec_t gw_cfg[GW_CFG_MAX_RECS];
+static int          gw_cfg_count = 0;
+static uint8_t      gw_cfg_dirty = 0;
+static uint8_t      gw_cfg_fail = 0;
+static uint8_t      gw_cfg_buf[GW_CFG_HDR_SIZE + GW_CFG_MAX_RECS * GW_CFG_REC_SIZE];
+
+/* R7-C: a device slot that is (re)used starts with NO coordinate belief.
+ *
+ * The old code never touched cx/cy/cz/coord_xyz_valid when a slot was
+ * taken, so an EVICTED device's coordinate stayed in the slot and leaked
+ * into the device that took its place.  The R7-B conflict check would
+ * then compare the new anchor's beacon against the OLD anchor's
+ * coordinate and call it a conflict — a false one, caused by the table.
+ *
+ * Nothing is believed until it is learned again: either from the flash
+ * (this anchor was here before the reboot) or from its own beacon. */
+static void gw_dev_reset_coord(gw_dev_t *d)
+{
+    d->cx = 0; d->cy = 0; d->cz = 0;
+    d->coord_xyz_valid = 0;
+    d->bcx = 0; d->bcy = 0; d->bcz = 0;
+    d->bcoord_valid = 0;
+    d->coord_conflict = 0;
+    d->coord_conflict_cnt = 0;
+}
+
+/* Put the stored belief back, if this anchor has one.  The beacon side
+ * stays empty on purpose: the gateway must not "agree" with itself
+ * before the anchor has said anything.  The first beacon then either
+ * confirms the belief or starts the conflict count. */
+static void gw_dev_restore_coord(gw_dev_t *d)
+{
+    int16_t x = 0, y = 0, z = 0;
+    if (gw_cfg_lookup(d->uid, &x, &y, &z) != 0) return;
+    d->cx = x; d->cy = y; d->cz = z;
+    d->coord_xyz_valid = 1;
+}
+
 /* Network formation roster (P1-1).
  *
  * The gateway sends the participant list inside NETWORK_START, so every
@@ -1326,6 +1385,11 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
         d->beacon_rate = 0;
         d->comm_ok   = 0;
         d->state     = GW_STATE_OFFLINE;
+        /* R7-C: this slot may have held another device before (the table
+         * is reused), so the coordinate belief is cleared and then
+         * restored from the flash if this anchor has one. */
+        gw_dev_reset_coord(d);
+        gw_dev_restore_coord(d);
         /* Do NOT send +ONLINE yet — wait for 2nd sighting */
         return;
     }
@@ -1373,6 +1437,11 @@ void gateway_device_seen(const char *uid, const char *type, uint16_t rank)
             d->beacon_rate = 0;
             d->comm_ok   = 0;
             d->state     = GW_STATE_OFFLINE;
+            /* R7-C: the evicted device's coordinate must not stay in
+             * the slot -- the new device would inherit it and the
+             * conflict check would fire against the wrong anchor. */
+            gw_dev_reset_coord(d);
+            gw_dev_restore_coord(d);
         }
         /* Like a fresh registration: no +ONLINE until the 2nd sighting. */
         return;
@@ -2217,6 +2286,15 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
                     d->cx = nx; d->cy = ny; d->cz = nz;
                     d->coord_xyz_valid = 1;
                     d->coord_conflict = 0;
+                    /* R7-C: the learned coordinate becomes the gateway's
+                     * belief and goes into the flash — otherwise the
+                     * belief would be gone at the next power cycle and
+                     * the conflict check would have nothing to compare
+                     * the beacon against.  Only the flag is set here: the
+                     * write itself happens in the main loop, because
+                     * erasing a flash page takes the flash bus away for
+                     * ~20 ms and the radio must keep running. */
+                    gw_cfg_set(d->uid, nx, ny, nz);
                     /* Only on a CHANGE -- a beacon every slot would
                      * otherwise flood the UART. */
                     if (bchanged) gw_report_coord_learned(d);
@@ -2829,6 +2907,13 @@ static void gw_store_coord(uint16_t rank, int x, int y, int z)
     d->bcoord_valid = 1;
     d->coord_conflict = 0;
     d->coord_conflict_cnt = 0;
+    /* R7-C: this is a CONFIRMED coordinate — the anchor acknowledged the
+     * write or answered the read-back.  It is the gateway's belief from
+     * now on, and it goes into the flash straight away: after a power
+     * cycle the gateway must still know what it believes, otherwise the
+     * conflict check (R7-B) has nothing to compare the beacon against. */
+    gw_cfg_set(d->uid, (int16_t)x, (int16_t)y, (int16_t)z);
+    gw_cfg_flush();
 }
 
 /* Format coordinate (cm) as meters string with 2 fractional digits.
@@ -4851,6 +4936,23 @@ int fusion_gateway(void)
 
     test_run_info((unsigned char *)"CONFIG OK\r\n");
 
+    /* R7-C: read the coordinate table back from the flash.  Without it the
+     * gateway starts with an empty belief, learns every coordinate from
+     * the first beacon and can therefore never see a conflict — the very
+     * check that says "this anchor was moved behind the gateway's back"
+     * would be blind after every power cycle. */
+    gw_cfg_load();
+    {
+        char e[32]; int p = 0;
+        char tmp[8]; int n = 0, m = 0, v = gw_cfg_count;
+        e[p++]='+'; e[p++]='C'; e[p++]='F'; e[p++]='G';
+        e[p++]=',';
+        do { tmp[m++] = (char)('0' + (v % 10)); v /= 10; } while (v > 0 && m < 6);
+        while (m > 0) e[p++] = tmp[--m];
+        e[p++]='\r'; e[p++]='\n'; e[p]='\0';
+        test_run_info((unsigned char *)e);
+    }
+
     /* Heartbeat: toggle LED every second to confirm main loop is running */
     int led_state = 0;
     uint32_t loop_ctr = 0;
@@ -4899,6 +5001,11 @@ int fusion_gateway(void)
         gateway_netstart_poll();
         /* M5: the per-anchor link diagnostic (beacons per second). */
         gateway_link_poll();
+        /* R7-C: write the coordinate table out if it changed.  This is
+         * done here, and not in the radio handler, because erasing a
+         * flash page takes the flash bus away for ~20 ms.  The function
+         * itself skips the write while the grid is running. */
+        gw_cfg_flush();
 
         /* Heartbeat: LED toggle every ~5s */
         if (++loop_ctr >= 5000) {
@@ -4913,22 +5020,243 @@ int fusion_gateway(void)
 }
 
 /*============================================================================
- * Flash config storage — STM32L412 last page (page 63 @ 0x0801F800, 2 KB)
- *============================================================================*/
-#define FLASH_CONFIG_ADDR  0x0801F800UL
-#define FLASH_CONFIG_MAGIC 0x55AA55AAUL
+ * R7-C: the gateway's coordinate table in the flash
+ *
+ * STM32L412 page 63 @ 0x0801F800, 2 KB.  This is the page the project's
+ * own flash map (shared/gw_ota/gw_ota.c) reserves as "Config"; the code
+ * region stops below it (see DWS3000_Gateway.sct).
+ *
+ * WHAT IS STORED: the gateway's BELIEF about each anchor's coordinate.
+ *
+ * WHY: the conflict check (R7-B) compares "what the gateway believes"
+ * with "what the anchor says in its own beacon".  Without a stored
+ * belief the gateway starts every boot with an empty table, learns the
+ * coordinate from the first beacon and can therefore NEVER see a
+ * conflict — an anchor that was moved, or re-programmed, behind the
+ * gateway's back would look perfectly normal.  The stored belief is
+ * what makes the check work after a power cycle.
+ *
+ * LAYOUT (2 KB page):
+ *   header, 16 bytes
+ *     [0..3]   magic  AA 55 AA 55
+ *     [4..5]   record count
+ *     [6..7]   CRC-16/CCITT over bytes [0..5]
+ *     [8..15]  reserved (0xFF)
+ *   record, 16 bytes each, up to GW_MAX_DEVICES (48) of them
+ *     [0..3]   uid, 4 ASCII hex digits
+ *     [4]      flags: bit0 = the coordinate is valid
+ *     [5..7]   reserved (0xFF)
+ *     [8..9]   x, cm
+ *     [10..11] y, cm
+ *     [12..13] z, cm
+ *     [14..15] CRC-16/CCITT over bytes [0..13]
+ *
+ * The page is erased and rewritten WHOLE.  A coordinate table is written
+ * a handful of times in the life of a device, so there is nothing to gain
+ * from wear levelling, and a whole-page write is the only way to keep the
+ * "half-written page" case simple: the magic and the count carry their own
+ * CRC, so a torn write is thrown away instead of being half-believed.
+ * ==========================================================================*/
+#define FLASH_CONFIG_ADDR   0x0801F800UL
 
-int gateway_flash_save_coord(int16_t x, int16_t y, int16_t z)
+
+/* A uid is exactly four hex digits.  Anything else is not stored — the
+ * table is keyed by the uid, and a short one could collide with a
+ * different anchor. */
+static int gw_cfg_uid_ok(const char *uid)
 {
-    /* TODO: Enable HAL_FLASH_MODULE_ENABLED when code size budget allows */
-    (void)x; (void)y; (void)z;
+    int i;
+    if (!uid) return 0;
+    for (i = 0; i < 4; i++) {
+        if (uid[i] == '\0' || uid[i] == ' ') return 0;
+    }
+    return 1;
+}
+
+static int gw_cfg_find(const char *uid)
+{
+    int i;
+    for (i = 0; i < gw_cfg_count; i++) {
+        if (memcmp(gw_cfg[i].uid, uid, 4) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* Remember the gateway's belief about one anchor.  The table is only
+ * marked dirty when something really changed, so a beacon that repeats
+ * the same coordinate does not cause a flash write. */
+static void gw_cfg_set(const char *uid, int16_t x, int16_t y, int16_t z)
+{
+    int idx;
+
+    if (!gw_cfg_uid_ok(uid)) return;
+
+    idx = gw_cfg_find(uid);
+    if (idx < 0) {
+        if (gw_cfg_count >= GW_CFG_MAX_RECS) return;   /* table full */
+        idx = gw_cfg_count++;
+        memcpy(gw_cfg[idx].uid, uid, 4);
+    }
+    if (gw_cfg[idx].valid && gw_cfg[idx].x == x &&
+        gw_cfg[idx].y == y && gw_cfg[idx].z == z)
+        return;                       /* nothing changed */
+
+    gw_cfg[idx].x = x;
+    gw_cfg[idx].y = y;
+    gw_cfg[idx].z = z;
+    gw_cfg[idx].valid = 1;
+    gw_cfg_dirty = 1;
+}
+
+/* Look up the stored belief.  Returns 0 when there is one. */
+static int gw_cfg_lookup(const char *uid, int16_t *x, int16_t *y, int16_t *z)
+{
+    int idx = gw_cfg_find(uid);
+    if (idx < 0) return -1;
+    if (!gw_cfg[idx].valid) return -1;
+    if (x) *x = gw_cfg[idx].x;
+    if (y) *y = gw_cfg[idx].y;
+    if (z) *z = gw_cfg[idx].z;
     return 0;
 }
 
-int gateway_flash_load_coord(int16_t *x, int16_t *y, int16_t *z)
+/* Write the table out.  The flash is erased and rewritten whole, and the
+ * write is read back and compared by port_flash_write_block(). */
+static int gw_cfg_save(void)
 {
-    /* TODO: Enable HAL_FLASH_MODULE_ENABLED when code size budget allows */
-    (void)x; (void)y; (void)z;
-    return -1;  /* never written */
+    uint32_t len;
+    int i;
+
+    memset(gw_cfg_buf, 0xFF, sizeof(gw_cfg_buf));
+
+    gw_cfg_buf[0] = 0xAA; gw_cfg_buf[1] = 0x55;
+    gw_cfg_buf[2] = 0xAA; gw_cfg_buf[3] = 0x55;
+    gw_cfg_buf[4] = (uint8_t)(gw_cfg_count & 0xFF);
+    gw_cfg_buf[5] = (uint8_t)((gw_cfg_count >> 8) & 0xFF);
+    {
+        uint16_t crc = port_crc16_ccitt(gw_cfg_buf, 6);
+        gw_cfg_buf[6] = (uint8_t)(crc & 0xFF);
+        gw_cfg_buf[7] = (uint8_t)((crc >> 8) & 0xFF);
+    }
+
+    for (i = 0; i < gw_cfg_count; i++) {
+        uint8_t *r = &gw_cfg_buf[GW_CFG_HDR_SIZE + i * GW_CFG_REC_SIZE];
+        uint16_t crc;
+        r[0] = (uint8_t)gw_cfg[i].uid[0];
+        r[1] = (uint8_t)gw_cfg[i].uid[1];
+        r[2] = (uint8_t)gw_cfg[i].uid[2];
+        r[3] = (uint8_t)gw_cfg[i].uid[3];
+        r[4] = (uint8_t)(gw_cfg[i].valid ? 1 : 0);
+        r[5] = 0xFF; r[6] = 0xFF; r[7] = 0xFF;
+        r[8]  = (uint8_t)((uint16_t)gw_cfg[i].x & 0xFF);
+        r[9]  = (uint8_t)(((uint16_t)gw_cfg[i].x >> 8) & 0xFF);
+        r[10] = (uint8_t)((uint16_t)gw_cfg[i].y & 0xFF);
+        r[11] = (uint8_t)(((uint16_t)gw_cfg[i].y >> 8) & 0xFF);
+        r[12] = (uint8_t)((uint16_t)gw_cfg[i].z & 0xFF);
+        r[13] = (uint8_t)(((uint16_t)gw_cfg[i].z >> 8) & 0xFF);
+        crc = port_crc16_ccitt(r, 14);
+        r[14] = (uint8_t)(crc & 0xFF);
+        r[15] = (uint8_t)((crc >> 8) & 0xFF);
+    }
+
+    /* 16 + 16*n — always a whole number of double words. */
+    len = GW_CFG_HDR_SIZE + (uint32_t)gw_cfg_count * GW_CFG_REC_SIZE;
+
+    if (port_flash_erase_page(FLASH_CONFIG_ADDR) != 0)
+        return -1;
+    if (port_flash_write_block(FLASH_CONFIG_ADDR, gw_cfg_buf, len) != 0)
+        return -1;
+
+    gw_cfg_dirty = 0;
+    gw_cfg_fail = 0;
+    return 0;
+}
+
+/* Read the table back at boot.  A page that was never written, or that
+ * was torn by a power failure, is simply an empty table — the gateway
+ * then learns the coordinates from the beacons as before. */
+static void gw_cfg_load(void)
+{
+    const uint8_t *h = (const uint8_t *)FLASH_CONFIG_ADDR;
+    uint16_t crc_calc, crc_stored, count;
+    int i;
+
+    gw_cfg_count = 0;
+    gw_cfg_dirty = 0;
+
+    if (h[0] != 0xAA || h[1] != 0x55 || h[2] != 0xAA || h[3] != 0x55)
+        return;                        /* never written (erased page) */
+
+    crc_stored = (uint16_t)(h[6] | ((uint16_t)h[7] << 8));
+    crc_calc   = port_crc16_ccitt(h, 6);
+    if (crc_calc != crc_stored) return;    /* half-written */
+
+    count = (uint16_t)(h[4] | ((uint16_t)h[5] << 8));
+    if (count > GW_CFG_MAX_RECS) return;
+
+    for (i = 0; i < (int)count; i++) {
+        const uint8_t *r = h + GW_CFG_HDR_SIZE + i * GW_CFG_REC_SIZE;
+        crc_stored = (uint16_t)(r[14] | ((uint16_t)r[15] << 8));
+        crc_calc   = port_crc16_ccitt(r, 14);
+        if (crc_calc != crc_stored)
+            break;                     /* the rest of the table is unusable */
+        memcpy(gw_cfg[gw_cfg_count].uid, r, 4);
+        gw_cfg[gw_cfg_count].x = (int16_t)((uint16_t)r[8] | ((uint16_t)r[9] << 8));
+        gw_cfg[gw_cfg_count].y = (int16_t)((uint16_t)r[10] | ((uint16_t)r[11] << 8));
+        gw_cfg[gw_cfg_count].z = (int16_t)((uint16_t)r[12] | ((uint16_t)r[13] << 8));
+        gw_cfg[gw_cfg_count].valid = (uint8_t)((r[4] & 0x01) ? 1 : 0);
+        gw_cfg_count++;
+    }
+}
+
+/* Write the table out, if it changed.
+ *
+ * The write is done from the MAIN LOOP and not from the radio handler:
+ * erasing a page takes the flash bus away for ~20 ms, and the gateway
+ * must keep serving the radio.  The beacon handler only sets the dirty
+ * flag; the loop does the writing.
+ *
+ * THE NETWORK MUST BE DOWN.  The gateway serves the radio from its main
+ * loop, so a 20 ms flash erase means 20 ms in which the frames that
+ * arrive are lost.  While the grid is running that is not acceptable,
+ * and it is not needed either: the host refuses to change a coordinate
+ * while the network runs, and a belief that is only learned from the
+ * beacons is learned again after the next power cycle.  The change stays
+ * in RAM and is written when the network goes down.
+ *
+ * A failing flash is not fatal — the gateway keeps working with the
+ * table in RAM — but it must not be silent, and it must not be retried
+ * for ever: after three failures the gateway gives up on this change and
+ * says so on the link. */
+static void gw_cfg_flush(void)
+{
+    int i;
+
+    if (!gw_cfg_dirty) return;
+
+    for (i = 0; i < gw_dev_count; i++) {
+        if (gw_devs[i].net_state == GW_NETSTATE_RUNNING ||
+            gw_devs[i].net_state == GW_NETSTATE_STARTING)
+            return;                   /* the grid is up — write later */
+    }
+
+    if (gw_cfg_save() == 0) return;
+
+    if (gw_cfg_fail < 3u) {
+        gw_cfg_fail++;
+        return;                       /* try again on the next loop */
+    }
+
+    /* Three failures: stop trying, and say so. */
+    gw_cfg_dirty = 0;
+    {
+        char e[24]; int p = 0;
+        e[p++]='+'; e[p++]='C'; e[p++]='F'; e[p++]='G'; e[p++]='E';
+        e[p++]='R'; e[p++]='R'; e[p++]=',';
+        e[p++]='F'; e[p++]='L'; e[p++]='A'; e[p++]='S'; e[p++]='H';
+        e[p++]='\r'; e[p++]='\n'; e[p]='\0';
+        test_run_info((unsigned char *)e);
+    }
 }
 

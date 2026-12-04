@@ -406,6 +406,92 @@ check("B a difference after the rewrite rejects the network",
 check("B there is no path that forms the network with a difference",
       H.coord_check_decision(diffs, rewritten=True, answer=False) == "reject")
 
+# ── C: the coordinate survives the power cycle ───────────────────────────
+# The anchor keeps its coordinate in its own flash (R7-C) and the gateway
+# keeps its BELIEF about the anchors in its own flash page.  The host's
+# copy is the SECOND LAYER: an anchor whose flash store is empty or
+# broken says "I have no coordinate", and the host writes its copy back
+# before the network is formed.
+
+# an anchor that has its own coordinate is not written again
+H.S.devices = {
+    "A010": {"type": "ANCHOR", "rank": 10, "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": True, "coord_known": True},
+}
+check("C an anchor with its own coordinate is not written again",
+      H.coord_fill_targets(H.S.devices) == {}, f"got {H.coord_fill_targets(H.S.devices)}")
+
+# an anchor whose flash store is empty: the host knows the coordinate
+H.S.devices = {
+    "A011": {"type": "ANCHOR", "rank": 11, "ax": 1.0, "ay": 2.0, "az": 0.5,
+             "coord_ok": False, "coord_known": True},
+}
+check("C an anchor without its own coordinate is written again",
+      H.coord_fill_targets(H.S.devices) == {"A011": (1.0, 2.0, 0.5)},
+      f"got {H.coord_fill_targets(H.S.devices)}")
+check("C the anchor that needs a fill is recognised",
+      H.coord_needs_fill(H.S.devices["A011"]) is True)
+check("C an anchor with a coordinate does not need a fill",
+      H.coord_needs_fill({"coord_ok": True, "ax": 1.0, "ay": 2.0}) is False)
+
+# an anchor the host knows nothing about cannot be filled
+H.S.devices = {
+    "A012": {"type": "ANCHOR", "rank": 12, "ax": None, "ay": None,
+             "coord_ok": False},
+}
+check("C an anchor the host does not know is not written",
+      H.coord_fill_targets(H.S.devices) == {})
+
+# a conflict is never "fixed" by writing
+H.S.devices = {
+    "A013": {"type": "ANCHOR", "rank": 13, "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": False, "coord_conflict": True},
+}
+check("C a conflict is not written away",
+      H.coord_fill_targets(H.S.devices) == {})
+check("C a conflicting anchor does not need a fill",
+      H.coord_needs_fill(H.S.devices["A013"]) is False)
+
+# a tag is never written
+H.S.devices = {
+    "T010": {"type": "TAG", "rank": 14, "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": False},
+}
+check("C a tag is not written",
+      H.coord_fill_targets(H.S.devices) == {})
+
+# only the roster is filled
+H.S.devices = {
+    "A014": {"type": "ANCHOR", "rank": 20, "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": False},
+    "A015": {"type": "ANCHOR", "rank": 21, "ax": 3.0, "ay": 4.0, "az": 0.0,
+             "coord_ok": False},
+}
+check("C only the roster is filled",
+      set(H.coord_fill_targets(H.S.devices, roster={20}).keys()) == {"A014"},
+      f"got {H.coord_fill_targets(H.S.devices, roster={20})}")
+
+# an anchor that was already written in this round is not written again —
+# this is what stops the fill from looping
+check("C an anchor that was already tried is not written again",
+      H.coord_fill_targets(H.S.devices, roster={20, 21},
+                           attempted={"A014", "A015"}) == {})
+
+# after a successful write the anchor HAS a coordinate, so it is not
+# written again and it takes part in the read-back check
+H.S.devices = {
+    "A016": {"type": "ANCHOR", "rank": 22, "ax": 1.0, "ay": 2.0, "az": 0.0,
+             "coord_ok": False},
+}
+H.S._coord_batch = {"want": {"A016": (1.0, 2.0, 0.0), "A017": (0.0, 0.0, 0.0)},
+                    "ok": {}, "rejected": {}, "timer": None, "warnings": []}
+H.handle_coord(["+COORDAck", "A016", "1.00", "2.00", "0.00", "1"])
+check("C a written anchor has a coordinate afterwards",
+      H.S.devices["A016"].get("coord_ok") is True,
+      f"got {H.S.devices['A016']}")
+check("C a written anchor is not written again",
+      H.coord_fill_targets(H.S.devices) == {})
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")

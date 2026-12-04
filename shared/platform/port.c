@@ -481,3 +481,135 @@ void port_set_dwic_isr(port_dwic_isr_t dwic_isr)
         port_EnableEXT_IRQ();
     }
 }
+
+
+/*! ----------------------------------------------------------------------------
+ * @file    port.c
+ * @brief   R7-C: the STM32L4 flash primitives (the config store)
+ *
+ * The L4 programs the flash in 64-bit DOUBLE WORDS and the smallest
+ * erasable unit is a 2 KB page.  The HAL is used rather than raw
+ * registers because it already handles the three things that are easy
+ * to get wrong:
+ *
+ *   - the DATA CACHE: the flash has to be re-read after a write, and a
+ *     stale cache would hand back the OLD bytes and make a failed write
+ *     look like a successful one;
+ *   - the ERROR FLAGS (PGSERR / SIZERR / PGAERR / WRPERR), which stay
+ *     set until they are cleared and would poison the next operation;
+ *   - the 64-bit programming sequence itself.
+ *
+ * On top of that every write is READ BACK and compared.  A flash write
+ * that "succeeded" but did not land is exactly the kind of failure that
+ * must not be silent here: the coordinate store is what tells the tag
+ * where the anchor is.
+ * ---------------------------------------------------------------------------*/
+
+/*! ------------------------------------------------------------------------------------------------------------------
+ * @fn port_flash_erase_page()
+ *
+ * @brief Erase one flash page (2 KB).
+ *
+ * @param page_addr the address of the page to erase; it must be the
+ *                  START of a page (page-aligned).
+ *
+ * @return 0 on success, -1 on failure.
+ */
+int port_flash_erase_page(uint32_t page_addr)
+{
+    FLASH_EraseInitTypeDef er;
+    uint32_t page_error = 0;
+    HAL_StatusTypeDef st;
+
+    if ((page_addr & (PORT_FLASH_PAGE_SIZE - 1u)) != 0u)
+        return -1;                      /* not page-aligned */
+
+    if (HAL_FLASH_Unlock() != HAL_OK)
+        return -1;
+
+    er.Type    = FLASH_TYPEERASE_PAGES;
+    er.Banks   = FLASH_BANK_1;
+    er.Page    = (page_addr - FLASH_BASE) / PORT_FLASH_PAGE_SIZE;
+    er.NbPages = 1;
+
+    st = HAL_FLASHEx_Erase(&er, &page_error);
+    HAL_FLASH_Lock();
+
+    if (st != HAL_OK)
+        return -1;
+    return 0;
+}
+
+/*! ------------------------------------------------------------------------------------------------------------------
+ * @fn port_flash_write_block()
+ *
+ * @brief Write a block into the flash and read it back.
+ *
+ * @param addr the destination; it must be 8-byte aligned (the L4 only
+ *             programs double words).
+ * @param data the bytes to write.
+ * @param len  how many bytes; it must be a multiple of 8.
+ *
+ * @return 0 on success (and verified), -1 on failure.
+ */
+int port_flash_write_block(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    uint32_t i;
+
+    if ((addr & 7u) != 0u)
+        return -1;                      /* not double-word aligned */
+    if ((len & 7u) != 0u)
+        return -1;                      /* not a whole number of double words */
+
+    if (HAL_FLASH_Unlock() != HAL_OK)
+        return -1;
+
+    for (i = 0; i < len; i += 8u) {
+        uint64_t dw;
+        uint32_t lo = (uint32_t)data[i];
+        uint32_t hi = (uint32_t)data[i + 4u];
+        dw = ((uint64_t)hi << 32) | (uint64_t)lo;
+        if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_DOUBLEWORD, addr + i, dw) != HAL_OK) {
+            HAL_FLASH_Lock();
+            return -1;
+        }
+    }
+    HAL_FLASH_Lock();
+
+    /* Read back.  The write invalidated the data cache, so this read
+     * comes from the physical cells — which is exactly what has to be
+     * checked. */
+    for (i = 0; i < len; i++) {
+        if (*(volatile const uint8_t *)(addr + i) != data[i])
+            return -1;
+    }
+    return 0;
+}
+
+/*! ------------------------------------------------------------------------------------------------------------------
+ * @fn port_crc16_ccitt()
+ *
+ * @brief CRC-16/CCITT (poly 0x1021, init 0xFFFF) — the same one the
+ *        OTA uses, so there is one CRC in the project.
+ *
+ * @param data the bytes.
+ * @param len  how many.
+ *
+ * @return the CRC.
+ */
+uint16_t port_crc16_ccitt(const uint8_t *data, int len)
+{
+    uint16_t crc = 0xFFFF;
+    int i, j;
+
+    for (i = 0; i < len; i++) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (j = 0; j < 8; j++) {
+            if (crc & 0x8000)
+                crc = (uint16_t)((uint16_t)(crc << 1) ^ 0x1021);
+            else
+                crc = (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
