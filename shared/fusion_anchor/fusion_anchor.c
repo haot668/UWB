@@ -770,36 +770,20 @@ static int match_header(uint8_t *rx, uint8_t *pattern, uint8_t len,
     return 1;
 }
 
-/* Stub: rank → coordinate write — full table lives in master/maintainer.
- * Phase 1.1: each anchor only writes its own row. */
-static dl_anchor_entry_t s_anchor_table[DL_MAX_ANCHORS];  /* indexed by rank via linear search */
-
-void dl_set_anchor_coord(uint16_t rank, int16_t x_cm, int16_t y_cm, int16_t z_cm)
-{
-    int i;
-    /* Find existing slot or empty slot */
-    for (i = 0; i < (int)DL_MAX_ANCHORS; i++) {
-        if (s_anchor_table[i].id == rank || s_anchor_table[i].id == 0) {
-            s_anchor_table[i].id   = rank;
-            s_anchor_table[i].x_cm = x_cm;
-            s_anchor_table[i].y_cm = y_cm;
-            s_anchor_table[i].z_cm = z_cm;
-            return;
-        }
-    }
-}
-
-void dl_get_anchor_coord(uint16_t rank, dl_anchor_entry_t *out)
-{
-    int i;
-    for (i = 0; i < (int)DL_MAX_ANCHORS; i++) {
-        if (s_anchor_table[i].id == rank) {
-            *out = s_anchor_table[i];
-            return;
-        }
-    }
-    out->id = rank; out->x_cm = 0; out->y_cm = 0; out->z_cm = 0;
-}
+/* R7 / G: the rank → coordinate TABLE is gone.
+ *
+ * It was a write-only store: dl_set_anchor_coord() wrote a row, and the
+ * only reader (dl_get_anchor_coord()) had been dead for a long time —
+ * the tag builds its own anchor array out of the coordinates the
+ * beacons carry, and the anchor's own coordinate goes out in its own
+ * beacon (g_anchor.my_pos).  So the table was a second copy of a
+ * coordinate that already had a home, and its only "user" was the
+ * gateway calling a NO-OP stub (see uwb_gateway/Src/gateway_cmd.c).
+ *
+ * The anchor's own coordinate now lives in exactly two places:
+ *   g_anchor.my_pos  — the RAM copy that goes out in the TimeSync beacon
+ *   the flash page    — so it survives the power cycle (R7 / C)
+ * Both are written in the same place (anchor_handle_coord_write). */
 
 static int find_or_alloc_neighbor_slot(uint16_t rank)
 {
@@ -3247,7 +3231,9 @@ static void anchor_handle_coord_write(uint16_t src_uid, const uint8_t *payload, 
         return;
     }
 
-    dl_set_anchor_coord(g_anchor.rank, x_cm, y_cm, z_cm);
+    /* R7 / G: the rank → coordinate table is gone; the anchor's own
+     * coordinate lives in g_anchor.my_pos (and, from R7 / C, in the
+     * flash page below).  One copy, not two. */
     g_anchor.my_pos = (dl_anchor_entry_t){
         .id = g_anchor.rank, .x_cm = x_cm, .y_cm = y_cm, .z_cm = z_cm
     };

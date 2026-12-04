@@ -1285,8 +1285,19 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
 /*============================================================================
  * Anchor runtime state (set via AT+COORD from host, broadcast in TimeSync)
  *============================================================================*/
-void dl_set_anchor_coord(uint16_t rank, int16_t x_cm, int16_t y_cm, int16_t z_cm);
-void dl_get_anchor_coord(uint16_t rank, dl_anchor_entry_t *out);
+/* R7 / G: dl_set_anchor_coord() / dl_get_anchor_coord() are GONE.  The
+ * rank → coordinate TABLE they kept was write-only: the writer wrote a
+ * row, and the only reader had been dead for a long time (the tag builds
+ * its own anchor array out of the coordinates the beacons carry, and the
+ * anchor broadcasts its own from g_anchor.my_pos).  The gateway's copy
+ * of the same thing is its belief table (gw_store_coord), and the one
+ * the gateway really used to call was a NO-OP stub.  Two copies of one
+ * coordinate, one of them imaginary.
+ *
+ * The anchor's coordinate now lives in exactly two places:
+ *   g_anchor.my_pos  — the RAM copy that goes out in the TimeSync beacon
+ *   the flash page    — so it survives the power cycle (R7 / C)
+ * Both are written in the same place (anchor_handle_coord_write). */
 /* Change the beacon interval (AT+RATE).  The anchor implements it, the
  * gateway only provides the linkage stub — the prototype has to be HERE,
  * because the gateway calls it from the command handler long before the

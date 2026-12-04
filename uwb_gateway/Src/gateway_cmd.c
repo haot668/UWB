@@ -3238,16 +3238,19 @@ static void gateway_coord_write(const char *cmd)
         }
         else if (ack_ok) {
             send_coord_ack(dst, x, y, z);
-            gw_store_coord(dst, x, y, z);
-#ifdef FUSION_DOWNLINK_MODE
             /* G2: the rank is a 16-bit short address — the cast to
              * uint8_t that used to sit here truncated every rank above
-             * 255 to the wrong slot, silently.  The call also moves to
+             * 255 to the wrong slot, silently.  The store also happens
              * AFTER the ACK: the gateway's own table must only learn a
-             * coordinate the anchor has confirmed. */
-            dl_set_anchor_coord((uint16_t)dst,
-                                (int16_t)x, (int16_t)y, (int16_t)z);
-#endif
+             * coordinate the anchor has confirmed.
+             *
+             * R7 / F: this used to be a second call into
+             * dl_set_anchor_coord() — the anchor-side coordinate TABLE.
+             * That table is gone (R7 / G): it was write-only, every
+             * reader had been deleted, and the gateway's own belief
+             * table is gw_store_coord() (plus the flash copy, R7 / C).
+             * Two tables of the same thing was one too many. */
+            gw_store_coord(dst, x, y, z);
         }
         else { char err[24]; int pos = 0;
             err[pos++]='+'; err[pos++]='C'; err[pos++]='O'; err[pos++]='O'; err[pos++]='R'; err[pos++]='D';
@@ -4888,11 +4891,10 @@ static dwt_config_t gw_config = {
     (129 + 8 - 8), DWT_STS_MODE_OFF, DWT_STS_LEN_64, DWT_PDOA_M0
 };
 
-/* Stub implementations for linkage — Gateway receives coords via AT commands */
-void dl_set_anchor_coord(uint16_t rank, int16_t x_cm, int16_t y_cm, int16_t z_cm)
-{
-    (void)rank; (void)x_cm; (void)y_cm; (void)z_cm;
-}
+/* Stub implementation for linkage — the gateway changes nothing here.
+ * R7 / F/G: dl_set_anchor_coord() is gone with the rank → coordinate
+ * table it used to feed (a no-op stub that was called from a block that
+ * had already been replaced by gw_store_coord()). */
 void dl_set_beacon_interval(uint16_t ms)
 {
     (void)ms;
