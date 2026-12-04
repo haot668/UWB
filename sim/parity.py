@@ -1,0 +1,328 @@
+"""Firmware <-> simulator constant parity check.
+
+The simulator ports a chunk of the firmware's *behaviour* into Python.
+The protocol constants are parsed straight out of the C headers at import
+time (see proto.py), but the behavioural constants of the solver, the
+TDOA window, the tag and the clock model are hand-written Python copies.
+Those copies are exactly where a firmware optimisation silently drifts
+away from the simulation.
+
+This module scrapes every `#define` out of the mirrored C sources and
+compares it, one by one, with the corresponding Python constant.  The
+result is a table of
+
+    OK      the Python port still matches the firmware
+    DRIFT   both sides have the constant but the values differ
+    MISSING the constant only exists on one side
+
+Run it with
+
+    python run.py --parity
+    python run.py --selftest        (parity is part of the self-test)
+
+Exit code 0 = no drift.
+"""
+
+import io
+import os
+import re
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
+sys.path.insert(0, _HERE)
+
+import proto                      # noqa: E402
+import solver                     # noqa: E402
+import sysmodel                   # noqa: E402
+import tagmodel                   # noqa: E402
+import clkmodel                   # noqa: E402
+
+# --------------------------------------------------------------------------- #
+#  C sources that the simulator mirrors
+# --------------------------------------------------------------------------- #
+C_FILES = (
+    "shared/shared_data/downlink_protocol.h",
+    "shared/shared_data/shared_defines.h",
+    "shared/shared_data/tdoa_window.h",
+    "shared/shared_data/clock_sync.h",
+    "shared/downlink/tdoa_solver.c",
+    "shared/fusion_tag/fusion_tag.c",
+    "shared/fusion_anchor/fusion_anchor.c",
+)
+
+_DEFINE_RE = re.compile(r"^\s*#define\s+([A-Za-z_]\w*)\s+(.*?)\s*$")
+
+
+# --------------------------------------------------------------------------- #
+#  scraping
+# --------------------------------------------------------------------------- #
+def _parse_number(raw):
+    """Return the numeric value of a C constant literal, or None."""
+    raw = raw.strip()
+    # strip a trailing block comment / line comment
+    raw = re.sub(r"/\*.*?\*/", "", raw)
+    raw = re.sub(r"//.*$", "", raw).strip()
+    if not raw:
+        return None
+    # a bare identifier is an alias -> resolve it later
+    if re.match(r"^[A-Za-z_]\w*$", raw):
+        return ("alias", raw)
+    # cut at the first whitespace-separated comment remnant
+    raw = raw.split("/*")[0].strip()
+    m = re.match(r"^([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)"
+                 r"([uUlLfF]*)", raw)
+    if not m:
+        return None
+    body = m.group(1)
+    suffix = m.group(2).lower()
+    try:
+        if "." in body or "e" in body.lower():
+            return float(body)
+        return int(body)
+    except ValueError:
+        return None
+
+
+def scrape_defines(paths=None):
+    """Return {constant_name: value} for every simple `#define` we can read."""
+    paths = paths or C_FILES
+    raw = {}
+    for rel in paths:
+        full = os.path.join(_ROOT, rel)
+        if not os.path.exists(full):
+            continue
+        with io.open(full, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = _DEFINE_RE.match(line)
+                if not m:
+                    continue
+                name, body = m.group(1), m.group(2)
+                raw.setdefault(name, body)
+
+    resolved = {}
+    pending = dict(raw)
+
+    def resolve(name, seen):
+        if name in resolved:
+            return resolved[name]
+        if name in seen or name not in pending:
+            return None
+        seen = seen | {name}
+        val = _parse_number(pending[name])
+        if isinstance(val, tuple) and val[0] == "alias":
+            val = resolve(val[1], seen)
+        resolved[name] = val
+        return val
+
+    for name in list(pending):
+        resolve(name, frozenset())
+    return resolved, pending
+
+
+# --------------------------------------------------------------------------- #
+#  the parity table
+# --------------------------------------------------------------------------- #
+#  (label, python value, C file, C constant, scale)
+#  the scale converts the C value into the Python unit, e.g. us -> DTU.
+# --------------------------------------------------------------------------- #
+def _checks():
+    U = proto.UUS_TO_DWT_TIME
+    TW = sysmodel.TdoaWindow
+    return [
+        # --- solver ------------------------------------------------------- #
+        ("solver.MAX_ITER", solver.MAX_ITER,
+         "shared/downlink/tdoa_solver.c", "MAX_ITER", 1),
+        ("solver.CONV_THRESH", solver.CONV_THRESH,
+         "shared/downlink/tdoa_solver.c", "CONV_THRESH", 1),
+        ("solver.CONV_DIFF_THRESH", solver.CONV_DIFF_THRESH,
+         "shared/downlink/tdoa_solver.c", "CONV_DIFF_THRESH", 1),
+        ("solver.SING_THRESH", solver.SING_THRESH,
+         "shared/downlink/tdoa_solver.c", "SING_THRESH", 1),
+        ("solver.DAMP_FACTOR", solver.DAMP_FACTOR,
+         "shared/downlink/tdoa_solver.c", "DAMP_FACTOR", 1),
+        ("solver.DAMP_DIVERGING", solver.DAMP_DIVERGING,
+         "shared/downlink/tdoa_solver.c", "DAMP_DIVERGING", 1),
+        ("solver.OUTLIER_THRESH", solver.OUTLIER_THRESH,
+         "shared/downlink/tdoa_solver.c", "OUTLIER_THRESH", 1),
+        ("solver.MIN_WEIGHT_KEEP", solver.MIN_WEIGHT_KEEP,
+         "shared/downlink/tdoa_solver.c", "MIN_WEIGHT_KEEP", 1),
+        ("solver.COINCIDENT_CM", solver.COINCIDENT_CM,
+         "shared/downlink/tdoa_solver.c", "COINCIDENT_CM", 1),
+        ("solver.COND_MIN_RATIO", solver.COND_MIN_RATIO,
+         "shared/downlink/tdoa_solver.c", "COND_MIN_RATIO", 1),
+        ("solver.Z_INFO_MIN", solver.Z_INFO_MIN,
+         "shared/downlink/tdoa_solver.c", "Z_INFO_MIN", 1),
+        ("solver.PRIOR_W_MIN", solver.PRIOR_W_MIN,
+         "shared/downlink/tdoa_solver.c", "PRIOR_W_MIN", 1),
+        ("solver.PRIOR_W_MAX", solver.PRIOR_W_MAX,
+         "shared/downlink/tdoa_solver.c", "PRIOR_W_MAX", 1),
+        ("solver.CM_PER_DTU", solver.CM_PER_DTU,
+         "shared/shared_data/shared_defines.h", "CM_PER_DTU_F", 1),
+
+        # --- TDOA window (shared/shared_data/tdoa_window.h) ---------------- #
+        ("sysmodel.TdoaWindow.N", TW.N,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_WIN_N", 1),
+        ("sysmodel.TdoaWindow.SIGMA_FLOOR_CM", TW.SIGMA_FLOOR_CM,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_SIGMA_FLOOR_CM", 1),
+        ("sysmodel.TdoaWindow.SIGMA_MAX_CM", TW.SIGMA_MAX_CM,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_SIGMA_MAX_CM", 1),
+        ("sysmodel.TdoaWindow.REJ_K", TW.REJ_K,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_REJ_K", 1),
+        ("sysmodel.TdoaWindow.SIGMA_MIN_SAMPLES", TW.SIGMA_MIN_SAMPLES,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_SIGMA_MIN_SAMPLES", 1),
+
+        # --- clock model (shared/shared_data/clock_sync.h) ----------------- #
+        ("clkmodel.CS_DEFAULT_FACTOR_PROC_VAR",
+         clkmodel.CS_DEFAULT_FACTOR_PROC_VAR,
+         "shared/shared_data/clock_sync.h", "CS_DEFAULT_FACTOR_PROC_VAR", 1),
+        ("clkmodel.CS_DEFAULT_FACTOR_MEAS_VAR",
+         clkmodel.CS_DEFAULT_FACTOR_MEAS_VAR,
+         "shared/shared_data/clock_sync.h", "CS_DEFAULT_FACTOR_MEAS_VAR", 1),
+        ("clkmodel.CS_DEFAULT_FACTOR_MEAS_VAR_TS",
+         clkmodel.CS_DEFAULT_FACTOR_MEAS_VAR_TS,
+         "shared/shared_data/clock_sync.h", "CS_DEFAULT_FACTOR_MEAS_VAR_TS", 1),
+        ("clkmodel.CS_DEFAULT_RC_ALPHA", clkmodel.CS_DEFAULT_RC_ALPHA,
+         "shared/shared_data/clock_sync.h", "CS_DEFAULT_RC_ALPHA", 1),
+        ("clkmodel.CS_RATE_WINDOW_SAMPLES", clkmodel.CS_RATE_WINDOW_SAMPLES,
+         "shared/shared_data/clock_sync.h", "CS_RATE_WINDOW_SAMPLES", 1),
+        ("clkmodel.CS_RATE_MIN_SAMPLES", clkmodel.CS_RATE_MIN_SAMPLES,
+         "shared/shared_data/clock_sync.h", "CS_RATE_MIN_SAMPLES", 1),
+        ("clkmodel.CS_FACTOR_OUTLIER_CFO", clkmodel.CS_FACTOR_OUTLIER_CFO,
+         "shared/shared_data/clock_sync.h", "CS_FACTOR_OUTLIER_CFO", 1),
+        ("clkmodel.CS_FACTOR_OUTLIER_TS", clkmodel.CS_FACTOR_OUTLIER_TS,
+         "shared/shared_data/clock_sync.h", "CS_FACTOR_OUTLIER_TS", 1),
+        ("clkmodel.CS_FACTOR_CLAMP", clkmodel.CS_FACTOR_CLAMP,
+         "shared/shared_data/clock_sync.h", "CS_FACTOR_CLAMP", 1),
+        ("clkmodel.CS_FACTOR_CLAMP_WARMUP", clkmodel.CS_FACTOR_CLAMP_WARMUP,
+         "shared/shared_data/clock_sync.h", "CS_FACTOR_CLAMP_WARMUP", 1),
+        ("clkmodel.CS_WARMUP_UPDATES", clkmodel.CS_WARMUP_UPDATES,
+         "shared/shared_data/clock_sync.h", "CS_WARMUP_UPDATES", 1),
+        ("clkmodel.CS_FACTOR_REANCHOR", clkmodel.CS_FACTOR_REANCHOR,
+         "shared/shared_data/clock_sync.h", "CS_FACTOR_REANCHOR", 1),
+        ("clkmodel.CS_REF_MAX_AGE_DTU", clkmodel.CS_REF_MAX_AGE_DTU,
+         "shared/shared_data/clock_sync.h", "CS_REF_MAX_AGE_DTU", 1),
+        ("clkmodel.CS_SAMPLE_MIN_DTU", clkmodel.CS_SAMPLE_MIN_DTU,
+         "shared/shared_data/clock_sync.h", "CS_SAMPLE_MIN_DTU", 1),
+        ("clkmodel.CS_GATE_MIN_INTERVALS", clkmodel.CS_GATE_MIN_INTERVALS,
+         "shared/shared_data/clock_sync.h", "CS_GATE_MIN_INTERVALS", 1),
+        ("clkmodel.CS_GATE_MAX_REJECT", clkmodel.CS_GATE_MAX_REJECT,
+         "shared/shared_data/clock_sync.h", "CS_GATE_MAX_REJECT", 1),
+        ("clkmodel.CS_CFO_TO_FACTOR_DIVISOR",
+         clkmodel.CS_CFO_TO_FACTOR_DIVISOR,
+         "shared/shared_data/clock_sync.h", "CS_CFO_TO_FACTOR_DIVISOR", 1),
+
+        # --- tag side (shared/fusion_tag/fusion_tag.c) -------------------- #
+        ("tagmodel.TAG_RATE_WINDOW", tagmodel.TAG_RATE_WINDOW,
+         "shared/fusion_tag/fusion_tag.c", "TAG_RATE_WINDOW", 1),
+        ("tagmodel.TAG_RATE_SAMPLES", tagmodel.TAG_RATE_SAMPLES,
+         "shared/fusion_tag/fusion_tag.c", "TAG_RATE_SAMPLES", 1),
+        ("tagmodel.TAG_RATE_MIN_ROUNDS", tagmodel.TAG_RATE_MIN_ROUNDS,
+         "shared/fusion_tag/fusion_tag.c", "TAG_RATE_MIN_ROUNDS", 1),
+        ("tagmodel.TAG_RATE_MAX_ROUNDS", tagmodel.TAG_RATE_MAX_ROUNDS,
+         "shared/fusion_tag/fusion_tag.c", "TAG_RATE_MAX_ROUNDS", 1),
+        ("tagmodel.TAG_NET_READY_ANCHORS", tagmodel.TAG_NET_READY_ANCHORS,
+         "shared/fusion_tag/fusion_tag.c", "TAG_NET_READY_ANCHORS", 1),
+        ("tagmodel.TAG_TRACKER_FRESH_MS", tagmodel.TAG_TRACKER_FRESH_MS,
+         "shared/fusion_tag/fusion_tag.c", "TAG_TRACKER_FRESH_MS", 1),
+        ("tagmodel.TAG_ROOT_TIMEOUT_MS", tagmodel.TAG_ROOT_TIMEOUT_MS,
+         "shared/fusion_tag/fusion_tag.c", "TAG_ROOT_TIMEOUT_MS", 1),
+        ("tagmodel.TDOA_MAX_PATH_M", tagmodel.TDOA_MAX_PATH_M,
+         "shared/fusion_tag/fusion_tag.c", "TDOA_MAX_PATH_M", 1),
+
+        # --- anchor side (shared/fusion_anchor/fusion_anchor.c) ------------ #
+        ("sysmodel.TX_DELAY_SAMPLES", sysmodel.TX_DELAY_SAMPLES,
+         "shared/fusion_anchor/fusion_anchor.c", "TX_DELAY_SAMPLES", 1),
+        ("sysmodel.TX_DELAY_MIN", sysmodel.TX_DELAY_MIN,
+         "shared/fusion_anchor/fusion_anchor.c", "TX_DELAY_MIN", 1),
+        ("sysmodel.TX_DELAY_MAX_DTU", sysmodel.TX_DELAY_MAX_DTU,
+         "shared/fusion_anchor/fusion_anchor.c", "TX_DELAY_MAX_DTU", 1),
+        ("sysmodel.ZONE_REF_TX_HIST", sysmodel.ZONE_REF_TX_HIST,
+         "shared/fusion_anchor/fusion_anchor.c", "ZONE_REF_TX_HIST", 1),
+        ("sysmodel.TX_PROGRAM_LEAD_DTU", sysmodel.TX_PROGRAM_LEAD_DTU,
+         "shared/fusion_anchor/fusion_anchor.c", "ANCHOR_TX_PROGRAM_US", U),
+        ("sysmodel.GRID_PERIOD_DTU", sysmodel.GRID_PERIOD_DTU,
+         "shared/fusion_anchor/fusion_anchor.c", "ANCHOR_PERIOD_MS",
+         1000 * U),
+        ("sysmodel.SLOT_DTU", sysmodel.SLOT_DTU,
+         "shared/fusion_anchor/fusion_anchor.c", "ANCHOR_SLOT_DTU_US", U),
+
+        # --- protocol (parsed from the header at import time) ------------- #
+        ("proto.DL_TIMESYNC_PERIOD_MS", proto.DL_TIMESYNC_PERIOD_MS,
+         "shared/shared_data/downlink_protocol.h", "DL_TIMESYNC_PERIOD_MS", 1),
+        ("proto.DL_SLOT_DTU_US", proto.DL_SLOT_DTU_US,
+         "shared/shared_data/downlink_protocol.h", "DL_SLOT_DTU_US", 1),
+        ("proto.DL_ROUNDS_PER_CYCLE", proto.DL_ROUNDS_PER_CYCLE,
+         "shared/shared_data/downlink_protocol.h", "DL_ROUNDS_PER_CYCLE", 1),
+        ("proto.DL_MAX_ANCHORS", proto.DL_MAX_ANCHORS,
+         "shared/shared_data/downlink_protocol.h", "DL_MAX_ANCHORS", 1),
+        ("proto.DL_TIMESYNC_LEN", proto.DL_TIMESYNC_LEN,
+         "shared/shared_data/downlink_protocol.h", "DL_TIMESYNC_LEN", 1),
+        ("proto.UUS_TO_DWT_TIME", proto.UUS_TO_DWT_TIME,
+         "shared/shared_data/shared_defines.h", "UUS_TO_DWT_TIME", 1),
+        ("proto.CM_PER_DTU_F", proto.CM_PER_DTU_F,
+         "shared/shared_data/shared_defines.h", "CM_PER_DTU_F", 1),
+        ("proto.DTU_PER_CM_MILLI", proto.DTU_PER_CM_MILLI,
+         "shared/shared_data/shared_defines.h", "DTU_PER_CM_MILLI", 1),
+    ]
+
+
+def _close(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, int) and isinstance(b, int):
+        return a == b
+    try:
+        fa, fb = float(a), float(b)
+    except (TypeError, ValueError):
+        return a == b
+    if fa == fb:
+        return True
+    return abs(fa - fb) <= 1e-6 * max(1.0, abs(fa), abs(fb))
+
+
+def run():
+    """Return (rows, drift_count) where rows are (label, status, detail)."""
+    defines, _raw = scrape_defines()
+    rows = []
+    drift = 0
+    for label, py_val, c_file, c_name, scale in _checks():
+        c_val = defines.get(c_name)
+        if c_val is None:
+            rows.append((label, "MISSING", "C constant %s not found in %s"
+                         % (c_name, c_file)))
+            drift += 1
+            continue
+        expect = c_val * scale
+        if _close(py_val, expect):
+            rows.append((label, "OK", "py=%s  C %s=%s"
+                         % (py_val, c_name, c_val)))
+        else:
+            rows.append((label, "DRIFT", "py=%s  C %s=%s (expected %s)"
+                         % (py_val, c_name, c_val, expect)))
+            drift += 1
+    return rows, drift
+
+
+def format_report(rows):
+    out = []
+    width = max(len(r[0]) for r in rows) + 2
+    for label, status, detail in rows:
+        out.append("  [%-7s] %-*s %s" % (status, width, label, detail))
+    out.append("-" * 72)
+    bad = len([r for r in rows if r[1] != "OK"])
+    out.append("  %d constants checked, %d drifted" % (len(rows), bad))
+    return "\n".join(out)
+
+
+def main():
+    rows, drift = run()
+    print("=" * 72)
+    print("firmware <-> simulator constant parity")
+    print("=" * 72)
+    print(format_report(rows))
+    return 1 if drift else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,350 @@
+"""Protocol constants + beacon frame codec.
+
+The constants are PARSED OUT OF THE FIRMWARE HEADERS at import time, so the
+simulator cannot silently drift away from the C code: if a byte index or a
+DTU factor is changed in downlink_protocol.h / shared_defines.h, the
+simulator changes with it (and the self-test reports the change).
+
+Mirrors:
+  shared/shared_data/downlink_protocol.h   (frame layout, grid constants)
+  shared/shared_data/shared_defines.h       (DTU <-> cm conversions)
+"""
+
+import os
+import re
+
+_HDR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "..", "shared", "shared_data")
+
+_DEFINE_RE = re.compile(r"#define\s+([A-Za-z_]\w*)\s+([^\s/]+)")
+_IGNORE_SUFFIX = ("u", "U", "l", "L")
+
+
+def _parse_value(raw):
+    raw = raw.strip()
+    if raw.endswith("f") or raw.endswith("F"):
+        body = raw[:-1]
+        try:
+            return float(body)
+        except ValueError:
+            return None
+    if raw.endswith("u") or raw.endswith("U"):
+        raw = raw[:-1]
+    try:
+        return int(raw, 0)
+    except ValueError:
+        return None
+
+
+def _parse_headers():
+    consts = {}
+    for fname in ("downlink_protocol.h", "shared_defines.h"):
+        path = os.path.join(_HDR_DIR, fname)
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        for name, raw in _DEFINE_RE.findall(text):
+            if "(" in raw or ")" in raw:
+                continue
+            val = _parse_value(raw)
+            if val is None:
+                continue
+            consts.setdefault(name, val)
+    return consts
+
+
+C = _parse_headers()
+
+
+def _c(name, default=None):
+    if name not in C:
+        if default is None:
+            raise KeyError("constant %s not found in the firmware headers" % name)
+        return default
+    return C[name]
+
+
+# ── grid / timing ───────────────────────────────────────────────────────────
+DL_TIMESYNC_PERIOD_MS = _c("DL_TIMESYNC_PERIOD_MS", 50)
+DL_TIMESYNC_PERIOD_UUS = _c("DL_TIMESYNC_PERIOD_UUS", 50000)
+DL_SLOT_DTU_US = _c("DL_SLOT_DTU_US", 6250)
+DL_ROUNDS_PER_CYCLE = _c("DL_ROUNDS_PER_CYCLE", 2)
+ANCHOR_MAX_SLOTS = _c("ANCHOR_MAX_SLOTS", 8)
+DL_MAX_ANCHORS = _c("DL_MAX_ANCHORS", 8)
+DL_MAX_ZONES = _c("DL_MAX_ZONES", 4)
+DL_ZONE_MAX_MEMBERS = _c("DL_ZONE_MAX_MEMBERS", 8)
+
+UUS_TO_DWT_TIME = _c("UUS_TO_DWT_TIME", 63898)
+CM_PER_DTU_F = _c("CM_PER_DTU_F", 0.46907)
+DTU_PER_CM_F = _c("DTU_PER_CM_F", 2.1320)
+DTU_PER_CM_MILLI = _c("DTU_PER_CM_MILLI", 2132)
+CM_PER_DTU_MILLI = _c("CM_PER_DTU_MILLI", 469)
+
+#: length of one TDMA slot in device time units (DTU)
+DTU_PER_SLOT = DL_SLOT_DTU_US * UUS_TO_DWT_TIME
+#: length of one round (8 slots) in DTU
+DTU_PER_ROUND = DTU_PER_SLOT * ANCHOR_MAX_SLOTS
+#: length of one cycle (DL_ROUNDS_PER_CYCLE rounds) in DTU
+DTU_PER_CYCLE = DTU_PER_ROUND * DL_ROUNDS_PER_CYCLE
+
+# ── frame layout ───────────────────────────────────────────────────────────
+DL_TIMESYNC_LEN = _c("DL_TIMESYNC_LEN", 75)
+DL_TIMESYNC_V2_LEN = _c("DL_TIMESYNC_V2_LEN", 67)
+DL_TIMESYNC_MIN_LEN = _c("DL_TIMESYNC_MIN_LEN", 63)
+DL_TS_TAIL_PAD_IDX = _c("DL_TS_TAIL_PAD_IDX", 73)
+DL_TS_TX_TS_IDX = _c("DL_TS_TX_TS_IDX", 10)
+DL_TS_FLAGS_IDX = _c("DL_TS_FLAGS_IDX", 15)
+DL_TS_TX_ERR_IDX = _c("DL_TS_TX_ERR_IDX", 63)
+DL_TS_SLOT_IDX = _c("DL_TS_SLOT_IDX", 18)
+DL_TS_TWTT_NRSP_IDX = _c("DL_TS_TWTT_NRSP_IDX", 16)
+DL_TS_TWTT_NREQ_IDX = _c("DL_TS_TWTT_NREQ_IDX", 17)
+DL_TS_TWTT_PEER_IDX = _c("DL_TS_TWTT_PEER_IDX", 19)
+DL_TS_TWTT_OFFSET_IDX = _c("DL_TS_TWTT_OFFSET_IDX", 21)
+DL_TS_TWTT_DELAY_IDX = _c("DL_TS_TWTT_DELAY_IDX", 25)
+DL_TS_ROLE_IDX = _c("DL_TS_ROLE_IDX", 27)
+DL_TS_SLOT_TABLE_IDX = _c("DL_TS_SLOT_TABLE_IDX", 28)
+DL_TS_COORD_IDX = _c("DL_TS_COORD_IDX", 44)
+DL_TS_CYCLE_IDX = _c("DL_TS_CYCLE_IDX", 52)
+DL_TS_PRESENT_IDX = _c("DL_TS_PRESENT_IDX", 54)
+DL_TS_ZONE_IDX = _c("DL_TS_ZONE_IDX", 65)
+DL_TS_LINK_QUALITY_IDX = _c("DL_TS_LINK_QUALITY_IDX", 66)
+DL_TS_ZONE_ROLE_IDX = _c("DL_TS_ZONE_ROLE_IDX", 67)
+DL_TS_ZONE_REF_TS_IDX = _c("DL_TS_ZONE_REF_TS_IDX", 68)
+DL_TS_RX_REF_TS_IDX = _c("DL_TS_RX_REF_TS_IDX", 56)
+DL_TS_RX_REF_CYCLE_IDX = _c("DL_TS_RX_REF_CYCLE_IDX", 61)
+
+# ── flags ──────────────────────────────────────────────────────────────────
+DL_TS_FLAG_TX_TS_PRECISE = _c("DL_TS_FLAG_TX_TS_PRECISE", 0x01)
+DL_TS_FLAG_TX_ERR_VALID = _c("DL_TS_FLAG_TX_ERR_VALID", 0x02)
+DL_TS_FLAG_TX_OFFGRID = _c("DL_TS_FLAG_TX_OFFGRID", 0x04)
+DL_TS_FLAG_COORD_VALID = _c("DL_TS_FLAG_COORD_VALID", 0x08)
+DL_TS_FLAG_ZONE_REF_VALID = _c("DL_TS_FLAG_ZONE_REF_VALID", 0x10)
+DL_TS_FLAG_ROLE_V2 = _c("DL_TS_FLAG_ROLE_V2", 0x20)
+DL_TS_FLAG_TWTT_VALID = _c("DL_TS_FLAG_TWTT_VALID", 0x40)
+DL_TS_FLAG_TWTT_REF_BAD = _c("DL_TS_FLAG_TWTT_REF_BAD", 0x80)
+
+# ── zone roles ─────────────────────────────────────────────────────────────
+DL_ZONE_ROLE_MEMBER = _c("DL_ZONE_ROLE_MEMBER", 0)
+DL_ZONE_ROLE_REF = _c("DL_ZONE_ROLE_REF", 1)
+DL_ZONE_ID_NONE = _c("DL_ZONE_ID_NONE", 0xFF)
+
+# ── the quality scale (R6/H7) ──────────────────────────────────────────────
+# The residual at which the "fit" factor of the quality score reaches 0.
+DL_POS_RMS_ZERO_CM = _c("DL_POS_RMS_ZERO_CM", 50)
+# The thresholds the host uses to band the quality score.  ONE source of
+# truth: the header, the gateway (AT+CALIB?) and the simulator all read
+# them from here.
+#
+# The fallbacks below MUST be the same numbers as the header's.  When
+# they were not (700/400/300 against the header's 956/497/1) the drift
+# was silent — the simulator banded the score with one scale and the
+# host with another, and nobody noticed.  So a missing macro is now
+# LOUD: the fallback is used and a warning is printed.
+#
+# R7-A: DL_Q_JUMP_MIN is the jump protection's bar, a different question
+# from DL_Q_OUTLIER ("is this fix worthless?").
+def _q(name, default):
+    v = C.get(name)
+    if v is None:
+        print("WARNING: %s not found in the firmware headers — using the "
+              "fallback %d.  The simulator and the firmware may band the "
+              "quality score differently." % (name, default))
+        return default
+    return v
+
+
+DL_Q_GOOD = _q("DL_Q_GOOD", 956)
+DL_Q_OK = _q("DL_Q_OK", 497)
+DL_Q_OUTLIER = _q("DL_Q_OUTLIER", 1)
+DL_Q_CALIB_ID = _q("DL_Q_CALIB_ID", 3)
+DL_Q_JUMP_MIN = _q("DL_Q_JUMP_MIN", 4)
+
+FUNC_DOWNLINK_BEACON = _c("FUNC_DOWNLINK_BEACON", 0xEE)
+
+FUNC_TWR_CORR = _c("FUNC_TWR_CORR", 0xE7)
+DL_TWR_CORR_HDR_LEN = _c("DL_TWR_CORR_HDR_LEN", 12)
+DL_TWR_CORR_COUNT_IDX = _c("DL_TWR_CORR_COUNT_IDX", 10)
+DL_TWR_CORR_QUAL_IDX = _c("DL_TWR_CORR_QUAL_IDX", 11)
+DL_TWR_CORR_ENTRY_IDX = _c("DL_TWR_CORR_ENTRY_IDX", 12)
+DL_TWR_CORR_ENTRY_LEN = _c("DL_TWR_CORR_ENTRY_LEN", 4)
+DL_TWR_CORR_MAX_ENTRIES = _c("DL_TWR_CORR_MAX_ENTRIES", 8)
+DL_TWR_CORR_MIN_DTU = _c("DL_TWR_CORR_MIN_DTU", 40)
+DL_TWR_CORR_MAX_DTU = _c("DL_TWR_CORR_MAX_DTU", 22000)
+DL_TWR_CORR_MAX_AGE_CYCLES = _c("DL_TWR_CORR_MAX_AGE_CYCLES", 2)
+
+#: DX_TIME can only express multiples of this many DTU
+DX_TIME_GRANULARITY_DTU = 256
+
+
+def pack_40bit_ts(buf, offset, value):
+    """Mirror of pack_40bit_ts() in the firmware."""
+    value &= 0xFFFFFFFFFF
+    for i in range(5):
+        buf[offset + i] = (value >> (8 * i)) & 0xFF
+
+
+def unpack_40bit_ts(buf, offset):
+    value = 0
+    for i in range(5):
+        value |= buf[offset + i] << (8 * i)
+    return value & 0xFFFFFFFFFF
+
+
+def dx_time_programmed(grid_dtu):
+    """The instant the DW3210 can actually be programmed for."""
+    return (grid_dtu // DX_TIME_GRANULARITY_DTU) * DX_TIME_GRANULARITY_DTU
+
+
+def dx_time_trunc_err(grid_dtu):
+    """How much EARLY the beacon leaves (grid instant floored to 256 DTU).
+
+    Mirrors dx_time_trunc_err() in fusion_anchor.c:504 -> a NEGATIVE
+    number in [-255, 0]: the programmed instant is the grid instant
+    floored to 256 DTU, so the beacon leaves that much too early.
+    """
+    return -(grid_dtu & 0xFF)
+
+
+class Beacon(object):
+    """The 75-byte TimeSync frame (FUNC_DOWNLINK_BEACON)."""
+
+    __slots__ = ("seq", "src_rank", "tx_ts", "flags", "slot", "role", "zone_id",
+                 "zone_role", "cycle_id", "present", "slot_table", "coord",
+                 "tx_err", "tx_err_valid", "n_rsp", "n_req", "twtt_peer",
+                 "twtt_offset", "twtt_delay", "link_quality", "zone_ref_ts",
+                 "rx_ref_ts", "rx_ref_cycle")
+
+    def __init__(self, src_rank=0, seq=0, tx_ts=0, flags=0, slot=255,
+                 role=DL_ZONE_ROLE_MEMBER, zone_id=DL_ZONE_ID_NONE,
+                 zone_role=DL_ZONE_ROLE_MEMBER, cycle_id=0, present=0,
+                 slot_table=None, coord=(0, 0, 0), tx_err=0, n_rsp=0,
+                 n_req=0, twtt_peer=0, twtt_offset=0, twtt_delay=0,
+                 link_quality=0, zone_ref_ts=0, rx_ref_ts=0,
+                 rx_ref_cycle=0):
+        self.src_rank = src_rank
+        self.seq = seq & 0xFF
+        self.tx_ts = tx_ts
+        self.flags = flags
+        self.slot = slot
+        self.role = role
+        self.zone_id = zone_id
+        self.zone_role = zone_role
+        self.cycle_id = cycle_id
+        self.present = present
+        self.slot_table = list(slot_table) if slot_table else [0] * ANCHOR_MAX_SLOTS
+        self.coord = coord
+        self.tx_err = tx_err
+        self.tx_err_valid = 0
+        self.n_rsp = n_rsp
+        self.n_req = n_req
+        self.twtt_peer = twtt_peer
+        self.twtt_offset = twtt_offset
+        self.twtt_delay = twtt_delay
+        self.link_quality = link_quality
+        self.zone_ref_ts = zone_ref_ts
+        self.rx_ref_ts = rx_ref_ts
+        self.rx_ref_cycle = rx_ref_cycle
+
+    # -- codec ------------------------------------------------------------
+    def pack(self):
+        pkt = bytearray(DL_TIMESYNC_LEN)
+        # IEEE 802.15.4 header, exactly as the firmware builds it in
+        # anchor_tx_timesync() (fusion_anchor.c:1270).
+        pkt[0] = 0x41; pkt[1] = 0x88
+        pkt[2] = self.seq & 0xFF
+        pkt[3] = 0xCA; pkt[4] = 0xDE
+        pkt[5] = 0xFF; pkt[6] = 0xFF
+        pkt[7] = self.src_rank & 0xFF
+        pkt[8] = (self.src_rank >> 8) & 0xFF
+        pack_40bit_ts(pkt, DL_TS_TX_TS_IDX, self.tx_ts)
+        pkt[DL_TS_FLAGS_IDX] = self.flags
+        pkt[DL_TS_TWTT_NRSP_IDX] = self.n_rsp & 0xFF
+        pkt[DL_TS_TWTT_NREQ_IDX] = self.n_req & 0xFF
+        pkt[DL_TS_SLOT_IDX] = self.slot & 0xFF
+        pkt[DL_TS_TWTT_PEER_IDX] = self.twtt_peer & 0xFF
+        pkt[DL_TS_TWTT_PEER_IDX + 1] = (self.twtt_peer >> 8) & 0xFF
+        pkt[DL_TS_TWTT_OFFSET_IDX] = self.twtt_offset & 0xFF
+        pkt[DL_TS_TWTT_OFFSET_IDX + 1] = (self.twtt_offset >> 8) & 0xFF
+        pkt[DL_TS_TWTT_OFFSET_IDX + 2] = (self.twtt_offset >> 16) & 0xFF
+        pkt[DL_TS_TWTT_OFFSET_IDX + 3] = (self.twtt_offset >> 24) & 0xFF
+        pkt[DL_TS_TWTT_DELAY_IDX] = self.twtt_delay & 0xFF
+        pkt[DL_TS_TWTT_DELAY_IDX + 1] = (self.twtt_delay >> 8) & 0xFF
+        pkt[DL_TS_ROLE_IDX] = self.role
+        for si in range(ANCHOR_MAX_SLOTS):
+            r = self.slot_table[si] if si < len(self.slot_table) else 0
+            pkt[DL_TS_SLOT_TABLE_IDX + si * 2] = r & 0xFF
+            pkt[DL_TS_SLOT_TABLE_IDX + si * 2 + 1] = (r >> 8) & 0xFF
+        for k in range(3):
+            v = self.coord[k] & 0xFFFF
+            pkt[DL_TS_COORD_IDX + k * 2] = v & 0xFF
+            pkt[DL_TS_COORD_IDX + k * 2 + 1] = (v >> 8) & 0xFF
+        pkt[DL_TS_CYCLE_IDX] = self.cycle_id & 0xFF
+        pkt[DL_TS_CYCLE_IDX + 1] = (self.cycle_id >> 8) & 0xFF
+        pkt[DL_TS_PRESENT_IDX] = self.present & 0xFF
+        pkt[DL_TS_PRESENT_IDX + 1] = (self.present >> 8) & 0xFF
+        pack_40bit_ts(pkt, DL_TS_RX_REF_TS_IDX, self.rx_ref_ts)
+        pkt[DL_TS_RX_REF_CYCLE_IDX] = self.rx_ref_cycle & 0xFF
+        pkt[DL_TS_RX_REF_CYCLE_IDX + 1] = (self.rx_ref_cycle >> 8) & 0xFF
+        u = self.tx_err & 0xFFFF
+        self.tx_err_valid = 1 if (self.flags & DL_TS_FLAG_TX_ERR_VALID) else 0
+        pkt[DL_TS_TX_ERR_IDX] = u & 0xFF
+        pkt[DL_TS_TX_ERR_IDX + 1] = (u >> 8) & 0xFF
+        pkt[DL_TS_ZONE_IDX] = self.zone_id & 0xFF
+        pkt[DL_TS_LINK_QUALITY_IDX] = self.link_quality & 0xFF
+        pkt[DL_TS_ZONE_ROLE_IDX] = self.zone_role & 0xFF
+        pack_40bit_ts(pkt, DL_TS_ZONE_REF_TS_IDX, self.zone_ref_ts)
+        pkt[DL_TS_TAIL_PAD_IDX] = 0xCC
+        pkt[DL_TS_TAIL_PAD_IDX + 1] = 0xDD
+        return bytes(pkt)
+
+    @staticmethod
+    def unpack(buf):
+        b = Beacon()
+        b.seq = buf[2]
+        b.src_rank = buf[7] | (buf[8] << 8)
+        b.tx_ts = unpack_40bit_ts(buf, DL_TS_TX_TS_IDX)
+        b.flags = buf[DL_TS_FLAGS_IDX]
+        b.n_rsp = buf[DL_TS_TWTT_NRSP_IDX]
+        b.n_req = buf[DL_TS_TWTT_NREQ_IDX]
+        b.slot = buf[DL_TS_SLOT_IDX]
+        b.twtt_peer = buf[DL_TS_TWTT_PEER_IDX] | (buf[DL_TS_TWTT_PEER_IDX + 1] << 8)
+        b.twtt_offset = int.from_bytes(
+            buf[DL_TS_TWTT_OFFSET_IDX:DL_TS_TWTT_OFFSET_IDX + 4], "little", signed=True)
+        b.twtt_delay = buf[DL_TS_TWTT_DELAY_IDX] | (buf[DL_TS_TWTT_DELAY_IDX + 1] << 8)
+        b.role = buf[DL_TS_ROLE_IDX]
+        b.slot_table = []
+        for si in range(ANCHOR_MAX_SLOTS):
+            off = DL_TS_SLOT_TABLE_IDX + si * 2
+            b.slot_table.append(buf[off] | (buf[off + 1] << 8))
+        # The firmware writes the coordinates as uint16_t (cm), so they
+        # are decoded unsigned here as well.
+        b.coord = tuple(
+            int.from_bytes(buf[DL_TS_COORD_IDX + k * 2:DL_TS_COORD_IDX + k * 2 + 2],
+                           "little", signed=False) for k in range(3))
+        b.cycle_id = buf[DL_TS_CYCLE_IDX] | (buf[DL_TS_CYCLE_IDX + 1] << 8)
+        b.present = buf[DL_TS_PRESENT_IDX] | (buf[DL_TS_PRESENT_IDX + 1] << 8)
+        b.rx_ref_ts = unpack_40bit_ts(buf, DL_TS_RX_REF_TS_IDX)
+        b.rx_ref_cycle = buf[DL_TS_RX_REF_CYCLE_IDX] | (buf[DL_TS_RX_REF_CYCLE_IDX + 1] << 8)
+        b.tx_err = int.from_bytes(buf[DL_TS_TX_ERR_IDX:DL_TS_TX_ERR_IDX + 2],
+                                  "little", signed=True)
+        b.tx_err_valid = 1 if (b.flags & DL_TS_FLAG_TX_ERR_VALID) else 0
+        b.zone_id = buf[DL_TS_ZONE_IDX]
+        b.link_quality = buf[DL_TS_LINK_QUALITY_IDX]
+        b.zone_role = buf[DL_TS_ZONE_ROLE_IDX]
+        b.zone_ref_ts = unpack_40bit_ts(buf, DL_TS_ZONE_REF_TS_IDX)
+        return b
+
+    # -- helpers ----------------------------------------------------------
+    @property
+    def tx_precise(self):
+        return bool(self.flags & DL_TS_FLAG_TX_TS_PRECISE)
+
+    @property
+    def offgrid(self):
+        return bool(self.flags & DL_TS_FLAG_TX_OFFGRID)
+
+    @property
+    def coord_valid(self):
+        return bool(self.flags & DL_TS_FLAG_COORD_VALID)
+
+
+

@@ -1,0 +1,378 @@
+# UWB TDOA 下行定位系统 — 离散事件模拟器
+
+本目录下的代码用于在**不连接真实硬件**的情况下跑一遍 UWB TDOA 下行定位系统的整条链路，用以验证、定位与微调。
+
+> 重要：本模拟器**不改动一行固件源码**。`shared/`、`uwb_anchor/`、`uwb_tag/`、`uwb_gateway/`均保持原样。模拟器是一个独立的 Python 工具，通过**直接解析固件头文件**来保持常量与位置不漂移。
+
+---
+
+## 1. 快速开始
+
+Windows 下（把 `python` 换成 PATH 上的解释器；若 PATH 上没有，直接用完整路径）：
+
+```powershell
+cd D:\Work\UWB_project\UWB_V0.0.1\sim
+$env:PYTHONIOENCODING="utf-8"
+
+python run.py --list          # 列出全部场景
+python run.py --selftest      # 87 项一致性自检（推荐先跑这个）
+python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
+python run.py --scenario nominal --duration 8000
+python run.py --all --duration 8000
+python run.py --scenario nominal --json > out.json
+```
+
+Linux / macOS 直接用 `python3` 代替 `python` 即可。
+
+Web UI 双击 `run_ui.bat` 启动（它会依次找 PATH 上的 `python` / `py -3` / `python3`，都找不到就报错退出）。
+
+只需标准库，**无任何第三方依赖**（无 numpy）。
+
+---
+
+## 2. 模块与固件对应关系
+
+模拟器分为两层：
+
+* **上层 = 固件行为模型**（从 C 代码逐行端移）——决定“谁能发送、谁能收、解算出什么坐标”。
+* **下层 = 无线电环境模型**（原创）——表现真实硬件才会出现的噪声、时钟偏差、延迟、挡死、丢弧。
+
+| 模拟器文件 | 对应固件代码 | 职责 |
+|---|---|---|
+| `proto.py` | `shared/shared_data/downlink_protocol.h:537`、`shared/shared_data/shared_defines.h` | 帧字节布局、时间单位、编解码。**常量在 import 时从头文件里拉** |
+| `clkmodel.py` | `shared/shared_data/clock_sync.c` | 每锚点时钟模型（factor/offset、MAD 门控、Kalman） |
+| `solver.py` | `shared/downlink/tdoa_solver.c` | TDOA 几何求解（**逐行等价端移**，多起点、野值处理、2D/3D 降级阈值全部一致） |
+| `sysmodel.py` | `shared/fusion_anchor/fusion_anchor.c:492`、`:504`、`:1294`、`shared/shared_data/tdoa_window.h` | 基站行为：调度网格对齐、DX_TIME 截断、slot 分配、tx_err、DS-TWR |
+| `tagmodel.py` | `shared/fusion_tag/fusion_tag.c:954`、`:1072`、`:2335` | 标签行为：接收判定、slot 补偿 TDOA（`n_sel >= 3`）、原始回退解算 |
+| `engine.py` | （无对应，原创） | 离散事件引擎：独立时钟基准、时滞、传播延迟、链路遮挡、噪声 |
+| `scenarios.py` | （无对应） | 17 个部署场景（含 NLOS 遮挡与移动标签） |
+| `decompose.py` | （无对应） | TDOA 误差预算分解（闭合性验证） |
+| `parity.py` | （无对应） | 自动扫描固件 C 源码的 `#define`，逐项比对 Python 端手写常量，输出 OK / DRIFT / MISSING |
+| `run.py` / `selftest.py` | （无对应） | CLI 入口 / 一致性自检 |
+
+### 关键行号对照
+
+* `fusion_anchor.c:492` `dx_time_programmed(s) = s & ~0xFF` —— 定时发送时间被截到 256 DTU 粒度
+* `fusion_anchor.c:504` `dx_time_trunc_err(s) = -(s & 0xFF)` —— 截断误差，由 Root 写入帧的 `tx_err` 字段传给 Tag
+* `fusion_anchor.c:1294-1358` —— 真实 TX 时刻与帧内时刻的差分传递
+* `fusion_tag.c:954` `use_slot_compensation = (n_sel >= 3)` —— 不足 3 个有效 slot 时退回原始 RX 时间差
+* `fusion_tag.c:2335-2375` `toa_eq = rx_local - slot * slot_eff` （再减 `tx_err`）—— 将不同 slot 对齐到 slot=0
+* `tdoa_solver.c:743` `n_distinct < 4` → 2D；`tdoa_solver.c:773` `n < 5` → 2D —— **本项目最关键的精度决定位置**
+* `downlink_protocol.h:537` `DL_TIMESYNC_LEN 86`；`:552` `DL_TS_TAIL_PAD_IDX 84`；`:563` `DL_TS_TX_ERR_IDX 63`；`:646-654` 坐标/周期/在场位
+
+---
+
+## 3. 模拟器运行流程
+
+```
+scenarios.py  构建场景（锚点布局、ppm、噪声、遮挡）
+      |
+      v
+engine.py     离散事件循环：
+      |          • 每个设备独立时钟基准（电源上电时刻、ppm 偏差）
+      |          • 真实 TX 管线延迟 + 抖动
+      |          • 传播延迟、链路损失、遮挡、测量噪声
+      |          • 帧的打包 -> 上线 -> 打包
+      v
+sysmodel.py   基站行为（实现于确认到格网格、slot、tx_err、DS-TWR）
+tagmodel.py   标签行为（接收、slot 补偿、解算）
+clkmodel.py   时钟同步（与固件一致）
+solver.py     TDOA 求解（与固件一致）
+      |
+      v
+decompose.py  误差预算分解 + 闭合性验证
+```
+
+**闭合性验证是模拟器的核心信任机制**：把实测 TDOA 误差拆成
+
+```
+meas = A + B
+A = rate·(D_m - D_r) - slot_m·slot_eff_m + slot_r·slot_eff_r     → 时钟/网格项
+B = tx_err_r - tx_err_m                                                     → 发送时刻项
+```
+
+并且必须满足 `meas - (A+B) ≈ 0`。当前全部 14 个场景的残差均在 **±0.4 DTU** 以内，拟合 slope ≈ 1.0000，说明模型自洽，不是“凑出来的”。
+
+---
+
+## 4. 场景覆盖范围
+
+| 场景 | 说明 | 实测结果（`--duration 8000`） |
+|---|---|---|
+| `nominal` | 4 基站、不同高度、正常 | err_mean **12.7 cm**（纯 3D 7.2 cm），2D 降级 3.5% |
+| `nominal8` | 8 基站满载 | err_mean 40.0 cm（纯 3D 7.5 cm），2D 降级 21.8% |
+| `flat4` | 4 基站共面 | 100% 2D（z 不可观测），err 141 cm |
+| `drift` | 各基站 ppm 不同 | 100% 2D，err 160 cm |
+| `noisy` | 噪声增大（20 cm 高斯） | err 87.4 cm（纯 3D 77.4 cm），2D 12.0% |
+| `txjitter` | TX 抖动 step=120（真实 ±600 DTU ≈ 28 cm，病态） | err 351 cm，err_max 8938 cm，60.1% 2D，**远支解被接受** |
+| `txjitter_mid` | TX 抖动 step=12 | err 83.9 cm（纯 3D 49.0 cm），2D 29.6% |
+| `one_down` | 1 个基站下线 | 100% 2D，err 172 cm |
+| `two_down` | 2 个基站下线 | 100% 2D，err 182 cm |
+| `net_not_ready` | 网络未建成 | solved=0（正确拒绝解算） |
+| `unidirectional` | 单向链路 | 100% 2D，err 163 cm |
+| `no_twr_corr` | 无 TWR 时钟校正 | solved=0（无法 slot 补偿） |
+| `wrong_coords` | 基站坐标配错 | solved=0（不发布坐标） |
+| `tag_out_of_reach` | 标签超出基站区域 | 100% 2D，err 143 cm |
+| `nlos_bias` | NLOS：tag0→321 附加 45 cm、→633 附加 30 cm | err 125.1 cm（纯 3D 122.6 cm），2D 4.2% —— **多径是"有偏"而非"抖动"，无法被窗口平均掉** |
+| `moving_tag` | 标签以 1.06 m/s 走动 | err 101.2 cm，2D 0% —— **TDOA 窗口滞后 175 ms + 3σ 门限锁死** |
+| `moving_fast` | 标签以 2.57 m/s 快走 | err 178.8 cm，2D 0.7% —— 窗口彻底锁死，解算卡在旧位置 |
+
+> 三个新场景（`nlos_bias` / `moving_tag` / `moving_fast`）在第 5.5、5.6 节展开。
+| `nominal` | 4 基站、不同高度、正常 | err_mean **12.7 cm**，2D 降级 4% |
+| `nominal8` | 8 基站满载 | err_mean 40.0 cm，2D 降级 22% |
+| `flat4` | 4 基站共面 | 100% 2D（z 不可观测），err 141 cm |
+| `drift` | 各基站 ppm 不同 | 100% 2D，err 160 cm |
+| `noisy` | 噪声增大 | err 87 cm，2D 12% |
+| `txjitter` | TX 抖动 step=120（真实±±600 DTU ≈ 28 cm，病态） | err 351 cm，err_max 8938 cm，60% 2D，**29 次远支解** |
+| `txjitter_mid` | TX 抖动 step=12 | err 84 cm，2D 30% |
+| `one_down` | 1 个基站下线 | 100% 2D，err 172 cm |
+| `two_down` | 2 个基站下线 | 100% 2D，err 182 cm |
+| `net_not_ready` | 网络未建成 | solved=0（正确拒绝解算） |
+| `unidirectional` | 单向链路 | 100% 2D，err 163 cm |
+| `no_twr_corr` | 无 TWR 时钟校正 | solved=0（无法 slot 补偿） |
+| `wrong_coords` | 基站坐标配错 | solved=0（不发布坐标） |
+| `tag_out_of_reach` | 标签超出基站区域 | 100% 2D，err 143 cm |
+
+---
+
+## 5. 模拟器揭示的固件真实缺陷
+
+这是模拟器最有价值的输出。
+
+### 5.1 主导失效模式：`< 5` 有效锚点 → 强制 2D
+
+`tdoa_solver.c:773` 有 `if (n < 5) use_2d = 1;`。一旦任一锚点 TDOA 被判为野值而被过滤，有效锚点就会降到 5 个以下，z 被钉在锚点质心平面上，误差约 **160 cm**。
+
+实测数据：
+
+* 3D 解的 err_mean 恒定在 **约 7 cm**
+* 2D 解的 err_mean 恒定在 **约 160 cm**
+
+两者相差 20 倍。**所以“解算不准”的问题中，绝大多数不是 TDOA 不准，而是锚点数量不够导致的 2D 降级。**
+
+改进建议：不要盲目地强制 2D，而应在 2D 解下报出的坐标上带一个“z 不可观测”的标志，由上位机决定是否使用。
+
+### 5.2 抖动传导级联效应
+
+TX 抖动增大 → TDOA 野值 → 冠实过滤 → `n_valid < 5` → 强制 2D。这是一条完整的失效链。
+
+### 5.3 远支解被接受
+
+`txjitter` 场景下 GN 收敛到 TDOA 远支（z = 8995 cm），而 `rms <= spread` 的判据过松，将误解作为有效解发布出去。建议收紧该阈值或加上几何 sanity check。
+
+### 5.5 NLOS：多径是「有偏」，不是「抖动」
+
+`noisy` 场景给传播路径叠加的是**零均值高斯噪声**，所以 TDOA 窗口（8 样本均值）能把它平均掉。
+但真实 NLOS（人体、货架、金属遮挡）引入的是**固定方向的正向时延偏置**：多径绕行路径比直达路径长。
+
+`nlos_bias` 场景给 tag0→321 附加 45 cm、tag0→633 附加 30 cm。结果：
+
+* err_mean **125.1 cm**，其中纯 3D 解就有 122.6 cm —— 误差**不是**降级造成的
+* 2D 降级只有 4.2%，说明这是"干净的错答案"，比 2D 降级更危险
+* 窗口平均**无法**消除偏置：8 个样本全都带同一个 +45 cm 偏置，均值还是 +45 cm
+
+**结论**：均值型滤波（窗口）只能压随机抖动，压不掉确定性偏置。要处理 NLOS 必须引入
+**按锚点对（anchor pair）** 的偏差建模或 NLOS 检出（残差一致性检验），而不是靠加窗口长度。
+
+### 5.6 移动标签：TDOA 窗口的 3σ 门限会「永久锁死」
+
+固件 `shared/shared_data/tdoa_window.h` 的 `dl_tdoa_win_push()` 是这样写的：
+
+```
+pred = hist[head-1] + inc
+if |x - pred| > 3σ:   →  拒绝（rej++），不更新 hist
+else:                  →  hist[head] = x, mean/inc 更新
+```
+
+`inc` 是**相邻两次采样的增量估计**。当标签以恒定速度 v 移动时，ΔTDOA 本身是常量 `v·Δt`，
+所以门限在"跟随"这个常量——**只要 v 恒定，理论上应该能跟上**。
+
+问题出在**恢复机制缺失**上：
+
+1. 标签加速/减速/拐弯的瞬间，ΔTDOA 突变 → 连续几个样本被拒
+2. 窗口被拒满后，`inc` **不再更新**，于是 `pred` 冻结在旧的均值上
+3. 后续每一个样本都与冻结的 `pred` 相差越来越多 → **永远超过门限，永远被拒**
+4. 没有任何"重置窗口"的逻辑
+
+实测（`moving_tag`，v = 100 cm/s）：
+
+* t = 2550 ms 起，R321 / R488 / R512 三个 tracker 的窗口 mean **分别冻结在
+  -342 / -197 / -432 DTU**，再也不更新
+* 每个 tracker 的 rej 计数每轮 +1，一直持续到 7500 ms
+* 解算位置因此**卡死在旧位置**，误差 101 cm（1 m/s 时约等于滞后 1 s 的位移）
+
+> 附带说明：固件该头文件的注释里本来就写了 *"the tag does move (it rides on a robot)"*，
+> 说明厂商考虑过移动标签，但 3σ 门限的恢复路径没做。
+
+**改进建议**（三选一或组合）：
+
+* `inc` 超过一个门限时间窗未更新时，**强制重置窗口**（清空 hist，重新起样本）
+* 门限用 `σ` 的**上包络**而非瞬时值，或对 `inc` 单独做限幅/EMA
+* 检测到连续拒绝达 `SIGMA_MIN_SAMPLES` 次时，把该 anchor 标记为"跟踪丢失"，降权而非死等
+
+### 5.7 2D 降级的真正触发条件是 `z_info < 0.02`，不是 `n < 5`
+
+`tdoa_solver.c:773` 的 `if (n < 5) use_2d = 1;` 只是**强制**降级；
+但即使 `n >= 5`，求解器仍会因为 `z_info`（z 方向的可观测性信息量）低于
+`Z_INFO_MIN = 0.02` 而**自发**降级。
+
+实测：标签只移动 5 cm/s 时，2D 解占比从 3.5% 跳到 **31.7%**。
+逐次采样 `z_info`：
+
+| 速度 | z_info 最小值 | z_info 中位数 |
+|---|---|---|
+| 0 cm/s | 0.0092 | 0.0275 |
+| 5 cm/s | 0.0091 | 0.0209 |
+
+中位数从 0.0275 掉到 0.0209 —— **只差一点点就跨过 0.02 阈值**。
+这说明 2D/3D 的切换是"刀锋"式的：锚点几何或权重的微小变化就能翻转结论，
+导致 err_mean 在 12.7 cm（nominal）和 55 cm 之间跳变，而**误差来源并不是 TDOA 变差**。
+
+**改进建议**：不要用硬阈值切换 2D/3D。可以始终解 3D，同时输出 `z_info`，
+让上位机自己决定采信 z 还是把 z 标记为不可信。
+
+### 5.4 其他
+
+* `wrong_coords`、`no_twr_corr`、`net_not_ready` 三个场景正确地不发布坐标——说明这些保护分支是生效的。
+* 共面布局下 z 本身不可观测，必须通过高度差布局获得 z。
+
+---
+
+## 6. 与真实硬件的差异（重要）
+
+模拟器是**行为级**模型，不是周期级确定模型。以下未建模：
+
+* DW3210 内部行为：SPI 延迟、IRQ 延迟、真实 CFO 估计器、无线前后后纯网路时延
+* 真实 RF 链路：无线力、多路径反射、多路径抽风、防护网超分距离
+* 严格时钟误差模型：代表性用 ppm 偏差拟合，不是真实噪声时序
+* TX 延迟按“常数 + 抖动”建模，不是尤其是端到端分布
+* 理想 TDOA 使用**真实物理坐标**作为基准（而不是配置坐标），因此 `wrong_coords` 场景才会显示错误归因
+
+---
+
+## 7. 保真度边界：模拟器到底「跟不跟得上」我的固件改动
+
+这是最容易被误解的一点，所以单独说明。
+
+### 7.1 结论先说
+
+| 我改了固件的哪一部分 | 模拟器会自动跟着变吗 | 原因 |
+|---|---|---|
+| **协议头文件常量**（`downlink_protocol.h` / `shared_defines.h`）：帧长度、字段偏移、DTU 换算、栅格周期、槽长 | ✅ **会自动跟** | `proto.py` 在 import 时**直接解析 C 头文件**，不硬编码 |
+| **求解器/窗口/标签/时钟的行为常量**（阈值、窗口长度、门限 K 等） | ⚠️ **需要同步一次** | 这些是 Python 手工移植，但 `run.py --parity` 会**自动比对并报 DRIFT** |
+| **求解器/标签/时钟的算法逻辑**（改判定分支、改迭代、改流程） | ❌ **不会自动跟** | Python 是**手工逐行移植**，C 改了 Python 不会变 |
+| **无线物理层**（CFO 估计器、SPI 延迟、多径自相关） | ❌ 本来就没建模 | 模拟器用的是**自造的**高斯/常数模型 |
+| **上层业务**（UART/AT 指令、网关协议、上位机） | ❌ 不在仿真范围 | 模拟器只跑到"解算出的坐标"这一层 |
+
+**一句话**：**改常量 → 模拟器会知道（甚至会报警）；改算法 → 模拟器不会知道，必须手动同步移植。**
+
+### 7.2 用 `--parity` 把「会不会跟得上」变成可执行的检查
+
+`sim/parity.py` 会把固件 C 源码里的 `#define` 全部抓出来，跟 Python 端逐项比对：
+
+```powershell
+& $py run.py --parity
+```
+
+输出形如：
+
+```
+  [OK     ] solver.Z_INFO_MIN                    py=0.02  C Z_INFO_MIN=0.02
+  [DRIFT  ] solver.OUTLIER_THRESH                py=3.0  C OUTLIER_THRESH=4.0 (expected 4.0)
+  [MISSING] sysmodel.TX_DELAY_SAMPLES            C constant TX_DELAY_SAMPLES not found in ...
+```
+
+当前覆盖 **59 个常量**：
+
+| 来源文件 | 常量个数 |
+|---|---|
+| `shared/downlink/tdoa_solver.c` | 14 |
+| `shared/shared_data/tdoa_window.h` | 5 |
+| `shared/shared_data/clock_sync.h` | 17 |
+| `shared/fusion_tag/fusion_tag.c` | 8 |
+| `shared/fusion_anchor/fusion_anchor.c` | 7 |
+| `shared/shared_data/downlink_protocol.h` / `shared_defines.h` | 8 |
+
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 87 项），所以：
+
+> **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
+> 告诉你哪个常量、从哪个文件、改成了多少。**
+
+### 7.3 「烧录到板子上，是不是差不多的效果？」
+
+**机制上差不多，数值上不能直接对表。** 逐条说：
+
+**可以对表的部分（模拟器复现的是同一套机制）**
+
+* **判定分支**：`<5` 个有效锚点强制 2D、`n_distinct < 4` 无解、slot 补偿 `n_sel >= 3` —— 这些是固件的**控制流**，Python 逐行照抄了
+* **TDOA 窗口参数**：8 样本、σ 下限 3 cm、σ 上限 100 cm、门限 K=3、σ 最小样本 3
+* **时间单位**：DTU ↔ cm ↔ ps 的换算（`CM_PER_DTU_F = 0.46907`）
+* **帧格式**：真的走 `pack() → bytes → unpack()`，所以字段排布错了模拟器也会发现
+* **DS-TWR 校正**：真的算往返时间，不是直接给答案
+
+**不能对表的部分（模拟器的模型是自造的）**
+
+* **传播延迟用单高斯延迟**：真实 UWB 是首径 + 若干反射径，室内 NLOS 下反射径能量可能超过首径
+* **TX 延迟建模为「常数 + 抖动」**：真实的是 `SPI → 射频启动 → 天线` 的流水线，随机源很多
+* **没有 UART / AT 指令 / 网关协议**：模拟器跑到坐标就停了
+* **没有 DW3210 内部行为**：SPI 时序、IRQ 延迟、真实 CFO 估计器、晶振温漂
+* **没有干扰与碰撞**：多基站同时发射的互相干扰
+* **多径/遮挡是"要么通要么不通"**：真实 NLOS 是路径变长，模拟器里 `nlos_bias` 是显式加偏置
+
+**因此现实的误差预期是：**
+
+| 场景 | 模拟器 err_mean | 现实板子预期 |
+|---|---|---|
+| `nominal`（无遮挡、静止） | 12.7 cm | **同量级，20~40 cm** |
+| `noisy` / `txjitter_mid`（轻度多径+抖动） | 84~87 cm | **50~80 cm** |
+| `flat4` / `one_down`（几何退化） | 141~172 cm | **同量级**（都是锚点质心高度那一层） |
+| `txjitter`（病态抖动） | 351 cm | **可能更差**（真实远支解更多） |
+| `moving_tag`（移动标签） | 101 cm | **同量级甚至更差**（窗口锁死是固件真实现） |
+
+> 结论：**模拟器适合用来判断"我的改动会让误差变大还是变小"和"哪条失效链被触发了"，
+> 不适合用来预测"板子上绝对会是多少厘米"。**
+
+### 7.4 什么时候必须手动同步 Python 移植
+
+以下改动**必须**同时改 `sim/` 里对应的 Python 文件，否则模拟器会给出**过时的结论**：
+
+| 固件改动 | 必须同步的 Python 文件 |
+|---|---|
+| `tdoa_solver.c` 改迭代/权重/野值/降级逻辑 | `sim/solver.py` |
+| `tdoa_window.h` 改门限/窗口/恢复逻辑 | `sim/sysmodel.py`（`TdoaWindow` 类） |
+| `fusion_tag.c` 改接收判定/slot 补偿/降级策略 | `sim/tagmodel.py` |
+| `fusion_anchor.c` 改调度/DS-TWR/TX 时序 | `sim/sysmodel.py` |
+| `clock_sync.h` / `clock_sync.c` 改滤波/门控 | `sim/clkmodel.py` |
+| `downlink_protocol.h` 改帧布局 | **不用改** —— `proto.py` 自动解析 |
+
+建议的迭代节奏：
+
+```
+改固件 C  →  run.py --selftest   （常量漂移会报出来）
+          →  同步改对应 Python 文件（算法逻辑）
+          →  run.py --all         （看 17 个场景的指标变化）
+          →  run_ui.bat           （UI 上看动画确认）
+```
+
+---
+
+## 8. 自检
+
+```powershell
+& $py run.py --selftest      # 87 项
+& $py run.py --parity        # 59 个常量的固件↔模拟器比对
+```
+
+87 项检查，覆盖：
+
+1. 头文件常量与模拟器宿主常量的一致性
+2. Python 端硬编码常量与头文件的一致性
+3. C 代码行为规则（grep 确认关键实现仍在原位置）
+4. `dx_time_programmed` / `dx_time_trunc_err` 不变量
+5. 帧编解码 round-trip
+6. 单位自洽（1 m = 100 cm = 213.2 DTU）
+7. **常量 parity（59 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
+8. **17 个场景全部存在且可运行**
+9. **移动标签场景：速度、窗口滞后（175 ms）、越界反弹数学正确**
+
+若修改了固件头文件或 C 里的常量，自检会报出差异（并指出 DRIFT 的具体数值），提示模拟器需同步。

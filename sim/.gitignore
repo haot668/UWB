@@ -1,0 +1,7 @@
+# Python bytecode cache — regenerated on every run, never worth keeping.
+__pycache__/
+*.py[cod]
+
+# Local run artifacts
+*.log
+*.out

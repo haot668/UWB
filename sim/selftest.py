@@ -1,0 +1,265 @@
+"""Self-test: does the simulator still match the firmware?
+
+The simulator is only useful if it reproduces what the C code does.  Two
+things can silently break that:
+
+  1. a constant changed in a firmware header (the simulator parses the
+     headers, but the *behavioural* constants hard-coded in the Python
+     port can drift);
+  2. a rule in the C code changed (e.g. the solver's "fewer than five
+     anchors means 2-D" rule) and the Python port kept the old one.
+
+This module checks both and prints a PASS/FAIL table:
+
+    python selftest.py
+    python run.py --selftest
+
+Exit code 0 = everything matches.
+"""
+
+import io
+import os
+import re
+import sys
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ROOT = os.path.abspath(os.path.join(_HERE, ".."))
+sys.path.insert(0, _HERE)
+
+import proto                      # noqa: E402
+import solver                     # noqa: E402
+import sysmodel                   # noqa: E402
+import tagmodel                   # noqa: E402
+import parity                     # noqa: E402
+import scenarios                  # noqa: E402
+
+
+class Checker(object):
+    def __init__(self):
+        self.rows = []
+
+    def check(self, name, ok, detail=""):
+        self.rows.append((name, bool(ok), detail))
+        return bool(ok)
+
+    def eq(self, name, got, want):
+        return self.check(name, got == want,
+                          "got=%r want=%r" % (got, want))
+
+    def near(self, name, got, want, tol):
+        return self.check(name, abs(got - want) <= tol,
+                          "got=%r want=%r tol=%r" % (got, want, tol))
+
+    @property
+    def failed(self):
+        return [r for r in self.rows if not r[1]]
+
+    def report(self):
+        width = max(len(r[0]) for r in self.rows) + 2
+        lines = []
+        for name, ok, detail in self.rows:
+            lines.append("  [%s] %-*s %s" %
+                         ("PASS" if ok else "FAIL", width, name, detail))
+        lines.append("-" * 72)
+        lines.append("  %d checks, %d failed" %
+                     (len(self.rows), len(self.failed)))
+        return "\n".join(lines)
+
+
+def _read(rel):
+    path = os.path.join(_ROOT, rel)
+    with io.open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def _grep(rel, pattern):
+    """Return the 1-based line numbers of the matching lines."""
+    text = _read(rel)
+    rx = re.compile(pattern)
+    return [i + 1 for i, ln in enumerate(text.splitlines()) if rx.search(ln)]
+
+
+def run():
+    ck = Checker()
+
+    # --------------------------------------------------------------- #
+    # 1. header constants (parsed straight out of the C headers)
+    # --------------------------------------------------------------- #
+    ck.eq("proto.DL_TIMESYNC_PERIOD_MS", proto.DL_TIMESYNC_PERIOD_MS, 50)
+    ck.eq("proto.DL_SLOT_DTU_US", proto.DL_SLOT_DTU_US, 6250)
+    ck.eq("proto.DL_ROUNDS_PER_CYCLE", proto.DL_ROUNDS_PER_CYCLE, 2)
+    ck.eq("proto.DL_MAX_ANCHORS", proto.DL_MAX_ANCHORS, 8)
+    ck.eq("proto.ANCHOR_MAX_SLOTS", proto.ANCHOR_MAX_SLOTS, 8)
+    ck.eq("proto.UUS_TO_DWT_TIME", proto.UUS_TO_DWT_TIME, 63898)
+    ck.eq("proto.DL_TIMESYNC_LEN", proto.DL_TIMESYNC_LEN, 86)
+    ck.eq("proto.DL_TS_TAIL_PAD_IDX + 2 == DL_TIMESYNC_LEN",
+         proto.DL_TS_TAIL_PAD_IDX + 2, proto.DL_TIMESYNC_LEN)
+    ck.eq("proto.DL_TS_SLOT_IDX", proto.DL_TS_SLOT_IDX, 18)
+    ck.eq("proto.DL_TS_TX_ERR_IDX", proto.DL_TS_TX_ERR_IDX, 63)
+    ck.eq("proto.DL_TS_COORD_IDX", proto.DL_TS_COORD_IDX, 44)
+    ck.eq("proto.DL_TS_CYCLE_IDX", proto.DL_TS_CYCLE_IDX, 52)
+    ck.eq("proto.DL_TS_PRESENT_IDX", proto.DL_TS_PRESENT_IDX, 54)
+    ck.eq("proto.DL_TS_ZONE_IDX", proto.DL_TS_ZONE_IDX, 65)
+    ck.eq("proto.DL_TS_ZONE_ROLE_IDX", proto.DL_TS_ZONE_ROLE_IDX, 67)
+
+    # the derived quantities the models rely on
+    ck.eq("sysmodel.GRID_PERIOD_DTU", sysmodel.GRID_PERIOD_DTU,
+          50000 * proto.UUS_TO_DWT_TIME)
+    ck.eq("sysmodel.SLOT_DTU", sysmodel.SLOT_DTU,
+          6250 * proto.UUS_TO_DWT_TIME)
+    ck.near("engine.DTU_PER_CM", __import__("engine").DTU_PER_CM,
+            proto.DTU_PER_CM_MILLI / 1000.0, 1e-9)
+
+    # --------------------------------------------------------------- #
+    # 2. behavioural constants hard-coded in the Python port
+    # --------------------------------------------------------------- #
+    ck.eq("solver.MAX_ITER", solver.MAX_ITER, 12)
+    ck.eq("solver.DAMP_FACTOR", solver.DAMP_FACTOR, 0.3)
+    ck.eq("solver.DAMP_DIVERGING", solver.DAMP_DIVERGING, 0.15)
+    ck.eq("solver.OUTLIER_THRESH", solver.OUTLIER_THRESH, 3.0)
+    ck.eq("solver.Z_INFO_MIN", solver.Z_INFO_MIN, 0.02)
+    ck.eq("solver.COINCIDENT_CM", solver.COINCIDENT_CM, 10.0)
+    ck.eq("sysmodel.TX_PROGRAM_LEAD_DTU", sysmodel.TX_PROGRAM_LEAD_DTU,
+          300 * proto.UUS_TO_DWT_TIME)
+    ck.eq("sysmodel.TX_DELAY_SAMPLES", sysmodel.TX_DELAY_SAMPLES, 16)
+    ck.eq("sysmodel.TX_DELAY_MIN", sysmodel.TX_DELAY_MIN, 4)
+    ck.eq("sysmodel.DX_GRANULARITY", sysmodel.DX_GRANULARITY, 256)
+
+    # --------------------------------------------------------------- #
+    # 3. behavioural RULES that live in the C code
+    # --------------------------------------------------------------- #
+    # tdoa_solver.c : "fewer than five anchors" forces the 2-D solver
+    hits = _grep("shared/downlink/tdoa_solver.c", r"if \(n < 5\)")
+    ck.check("solver: 'n < 5' rule still in tdoa_solver.c", bool(hits),
+              "line %s" % hits)
+    hits = _grep("shared/downlink/tdoa_solver.c", r"if \(n_distinct < 4\)")
+    ck.check("solver: 'n_distinct < 4' rule present", bool(hits),
+              "line %s" % hits)
+    # fusion_tag.c : slot compensation needs at least three selected anchors
+    hits = _grep("shared/fusion_tag/fusion_tag.c",
+                 r"use_slot_compensation\s*=\s*\(n_sel >= 3\)")
+    ck.check("tag: slot compensation needs n_sel >= 3", bool(hits),
+              "line %s" % hits)
+    # fusion_anchor.c : the DX_TIME truncation granularity
+    hits = _grep("shared/fusion_anchor/fusion_anchor.c",
+                 r"dx_time_trunc_err")
+    ck.check("anchor: dx_time_trunc_err present", bool(hits),
+              "line %s" % hits)
+    hits = _grep("shared/fusion_anchor/fusion_anchor.c",
+                 r"#define ANCHOR_TX_PROGRAM_DTU")
+    ck.check("anchor: ANCHOR_TX_PROGRAM_DTU present", bool(hits),
+              "line %s" % hits)
+
+    # the DX_TIME mask and truncation must stay consistent with the port
+    for grid in (0, 1, 255, 256, 1234567, 0xFFFFFF00, 0x1234ABCD00):
+        prog = proto.dx_time_programmed(grid)
+        trunc = proto.dx_time_trunc_err(grid)
+        ck.check("proto.dx_time_programmed(0x%X) masks the low 8 bits" % grid,
+                 prog == (grid & ~0xFF),
+                 "prog=0x%X" % prog)
+        ck.check("proto.dx_time_trunc_err(0x%X) is -(grid & 0xFF)" % grid,
+                 trunc == -(grid & 0xFF), "trunc=%d" % trunc)
+
+    # --------------------------------------------------------------- #
+    # 4. the frame codec must round-trip
+    # --------------------------------------------------------------- #
+    b = proto.Beacon()
+    b.src_rank = 0x1234
+    b.cycle_id = 0xABCD
+    b.slot = 5
+    b.tx_ts = 0x0123456789
+    b.tx_err = -321
+    b.flags = proto.DL_TS_FLAG_TX_TS_PRECISE | proto.DL_TS_FLAG_TX_ERR_VALID
+    b.role = proto.DL_ZONE_ROLE_MEMBER
+    b.coord = (100, 200, 300)           # uint16 cm in the frame
+    raw = b.pack()
+    ck.eq("codec: frame length", len(raw), proto.DL_TIMESYNC_LEN)
+    c = proto.Beacon.unpack(raw)
+    ck.eq("codec: src_rank", c.src_rank, b.src_rank)
+    ck.eq("codec: cycle_id", c.cycle_id, b.cycle_id)
+    ck.eq("codec: slot", c.slot, b.slot)
+    ck.eq("codec: tx_ts", c.tx_ts, b.tx_ts)
+    ck.eq("codec: tx_err", c.tx_err, b.tx_err)
+    ck.eq("codec: flags", c.flags, b.flags)
+    ck.eq("codec: role", c.role, b.role)
+    ck.eq("codec: coord", tuple(c.coord), tuple(b.coord))
+
+    # --------------------------------------------------------------- #
+    # 5. the DTU <-> cm conversion must be self consistent
+    # --------------------------------------------------------------- #
+    ck.near("units: DTU_PER_CM * CM_PER_DTU == 1",
+            proto.DTU_PER_CM_F * proto.CM_PER_DTU_F, 1.0, 1e-3)
+    ck.near("units: 1 m == 100 cm == 213.2 DTU",
+            100.0 * proto.DTU_PER_CM_F, proto.DTU_PER_CM_MILLI / 10.0, 1.0)
+
+    # --------------------------------------------------------------- #
+    # 6. constant parity with the firmware (the drift alarm)
+    # --------------------------------------------------------------- #
+    prows, pdrift = parity.run()
+    ck.check("parity: no firmware constant drift (%d checked)" % len(prows),
+             pdrift == 0,
+             "; ".join("%s %s (%s)" % (r[0], r[1], r[2])
+                        for r in prows if r[1] != "OK") or "all OK")
+
+    # --------------------------------------------------------------- #
+    # 7. every scenario must exist and be runnable
+    # --------------------------------------------------------------- #
+    for name in ("nominal", "nominal8", "flat4", "drift", "noisy",
+                 "txjitter", "txjitter_mid", "one_down", "two_down",
+                 "net_not_ready", "unidirectional", "no_twr_corr",
+                 "wrong_coords", "tag_out_of_reach", "nlos_bias",
+                 "moving_tag", "moving_fast"):
+        ck.check("scenario %s exists" % name,
+                 name in scenarios.SCENARIOS, "")
+
+    # the moving-tag scenarios must actually move the tag
+    for name, v in (("moving_tag", (100.0, 35.0)), ("moving_fast", (250.0, 60.0))):
+        sim, rep = scenarios.SCENARIOS[name](duration_ms=1500)
+        motion = rep.get("motion") or {}
+        ck.check("scenario %s reports a moving tag" % name,
+                 bool(motion), "motion=%s" % list(motion))
+        for _t, m in motion.items():
+            want = (v[0] ** 2 + v[1] ** 2) ** 0.5
+            ck.check("scenario %s velocity == %s cm/s" % (name, v),
+                     all(abs(a - b) < 1e-6
+                         for a, b in zip(m["v_cm_s"], v)),
+                     "got=%s" % m["v_cm_s"])
+            ck.check("scenario %s speed == %.1f cm/s" % (name, want),
+                     abs(m["speed_cm_s"] - want) < 0.05,
+                     "got=%s" % m["speed_cm_s"])
+            ck.check("scenario %s window age == 175 ms" % name,
+                     abs(m["window_age_ms"] - 175.0) < 1e-6,
+                     "got=%s" % m["window_age_ms"])
+            # the tag must have actually left its start position
+            ck.check("scenario %s tag really moved" % name,
+                     abs(m["v_cm_s"][0]) + abs(m["v_cm_s"][1]) > 0,
+                     "v=%s" % m["v_cm_s"])
+
+    # the reflection maths must keep the tag inside its bounds
+    sim, _rep = scenarios.SCENARIOS["moving_tag"](duration_ms=0)
+    engine = __import__("engine")
+    inside = True
+    worst = None
+    for t_ms in range(0, 60000, 137):
+        p = sim.tag_pos_at("tag0", t_ms)
+        if not (39.0 <= p[0] <= 361.0 and 39.0 <= p[1] <= 261.0):
+            inside = False
+            worst = (t_ms, p)
+            break
+    ck.check("moving_tag stays inside its bounds for 60 s", inside,
+             "violation=%s" % (worst,))
+
+    return ck
+
+
+def main():
+    ck = run()
+    print("=" * 72)
+    print("simulator self-test: simulator vs firmware")
+    print("=" * 72)
+    print(ck.report())
+    return 1 if ck.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
