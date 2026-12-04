@@ -143,6 +143,9 @@ class State:
             "calib_id": Q_CALIB_ID,
             "jump_min": Q_JUMP_MIN,
             "from_gateway": False,
+            # R7-E: True when the gateway's calibration version is not the
+            # one the host knows and the bars had to be merged.
+            "calib_mismatch": False,
         }
         self.demo_active: bool = False
         self.ota_active: bool = False
@@ -2720,6 +2723,53 @@ def _calib_timeout():
                f"异常<{_t['outlier']}, 跳变<{_t['jump_min']})", "warning")
 
 
+def calib_gate(gw, built=None):
+    """R7-E: the calib_id is a VERSION GATE, not a suggestion.
+
+    The gateway's thresholds are the ones its own firmware uses, so the
+    host normally takes them as they are.  But a gateway whose
+    calibration VERSION is not the one the host knows has been
+    calibrated on different data, and the host cannot tell which of the
+    two sets is right.
+
+    So a mismatch is NOT "take the gateway's numbers anyway" (that is what
+    the code did before R7-E, and it meant that a gateway with a
+    *looser* calibration silently made the host accept fixes its own
+    calibration would have rejected).  Instead every bar takes the
+    STRICTER of the two:
+
+      * outlier / jump_min / ok / good — a HIGHER bar is the stricter one
+        (more frames rejected, fewer "good" labels), so the merged set
+        can never let through a fix that either calibration would have
+        rejected.
+
+    The merged set must still be ordered (outlier < jump_min <= ok <=
+    good); if it is not, nothing is adopted and the host keeps its own
+    numbers.
+
+    Returns (thresholds, note).  ``thresholds`` is None when the merge
+    is not usable.
+    """
+    b = built or {"good": Q_GOOD, "ok": Q_OK, "outlier": Q_OUTLIER,
+                  "jump_min": Q_JUMP_MIN}
+    if gw.get("calib_id") == Q_CALIB_ID:
+        return dict(gw), None
+
+    use = {}
+    for k in ("good", "ok", "outlier", "jump_min"):
+        try:
+            g = int(gw.get(k, b[k]))
+        except (TypeError, ValueError):
+            return None, "网关门限数字非法"
+        use[k] = max(g, int(b[k]))          # the stricter bar wins
+
+    if not (0 <= use["outlier"] and use["outlier"] < use["jump_min"]
+            <= use["ok"] <= use["good"] <= 1000):
+        return None, "取严之后门限不再有序"
+
+    return use, "标定版本不同，逐条取更严的一档"
+
+
 def handle_calib(parts):
     """+CALIB,<good>,<ok>,<outlier>,<calib_id>[,<jump_min>] — the gateway's
     quality thresholds (R6/H7, extended by R7-A).
@@ -2735,10 +2785,11 @@ def handle_calib(parts):
     then used for the jump protection and the operator is told, so the
     difference is visible instead of silent.
 
-    calib_id is the version of the calibration set.  A gateway that
-    answers with a different one is not wrong — it is a different
-    calibration — and the operator is told, because the bands the host
-    then uses are the gateway's.
+    calib_id is the version of the calibration set.  R7-E: a gateway
+    that answers with a DIFFERENT version is not adopted as it is — the
+    two sets are merged bar by bar, taking the stricter one, so that a
+    gateway with a looser calibration cannot make the host accept fixes
+    the host's own calibration would have rejected.  See calib_gate().
     """
     try:
         good, ok, outlier = (int(parts[1]), int(parts[2]), int(parts[3]))
@@ -2772,9 +2823,22 @@ def handle_calib(parts):
                    f"可用≥{ok}, 好≥{good}) — 沿用上位机内置的门限", "error")
         return
 
-    S.q_thresholds.update({"good": good, "ok": ok, "outlier": outlier,
-                           "calib_id": calib_id, "jump_min": jump_min,
-                           "from_gateway": True})
+    # R7-E: a calibration version the host does not know is a GATE, not
+    # a suggestion — the two sets are merged bar by bar, taking the
+    # stricter one.
+    use, note = calib_gate({"good": good, "ok": ok, "outlier": outlier,
+                            "jump_min": jump_min, "calib_id": calib_id})
+    if use is None:
+        set_status(f"网关的质量门限无法采用（{note}）"
+                   " — 沿用上位机内置的门限", "error")
+        return
+
+    S.q_thresholds.update({"good": use["good"], "ok": use["ok"],
+                           "outlier": use["outlier"],
+                           "jump_min": use["jump_min"],
+                           "calib_id": calib_id,
+                           "from_gateway": True,
+                           "calib_mismatch": calib_id != Q_CALIB_ID})
     tid = getattr(S, "_calib_timeout_id", None)
     if tid:
         try:
@@ -2782,13 +2846,14 @@ def handle_calib(parts):
         except Exception:
             pass
         S._calib_timeout_id = None
-    bands = (f"好≥{good}, 可用≥{ok}, 异常<{outlier}, 跳变<{jump_min}")
+    bands = (f"好≥{use['good']}, 可用≥{use['ok']}, 异常<{use['outlier']}, "
+             f"跳变<{use['jump_min']}")
     if old_gw:
         set_status(f"质量门限已从网关同步 ({bands}) — 网关固件较旧，"
-                   f"跳变保护门限用上位机内置值 {jump_min}", "warning")
-    elif calib_id != Q_CALIB_ID:
+                   f"跳变保护门限用上位机内置值 {use['jump_min']}", "warning")
+    elif note:
         set_status(f"网关的质量门限标定版本是 {calib_id}，上位机预期 {Q_CALIB_ID}"
-                   f" — 已采用网关的门限 ({bands})", "warning")
+                   f" — {note} ({bands})", "warning")
     else:
         set_status(f"质量门限已从网关同步 ({bands})", "info")
 

@@ -220,11 +220,11 @@ check("H7 the host's fallback numbers are the header's numbers",
       f"/{_hdr_const('DL_Q_OUTLIER')}/{_hdr_const('DL_Q_JUMP_MIN')}"
       f"/{_hdr_const('DL_Q_CALIB_ID')}")
 
-# the gateway answers: its numbers win
+# the gateway answers with the version the host knows: its numbers win
 H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 100,
-                         "jump_min": 200, "calib_id": 7,
+                         "jump_min": 200, "calib_id": H.Q_CALIB_ID,
                          "from_gateway": False})
-H.handle_calib(["+CALIB", "900", "500", "100", "7", "200"])
+H.handle_calib(["+CALIB", "900", "500", "100", str(H.Q_CALIB_ID), "200"])
 check("H7 the gateway's thresholds are adopted",
       H.S.q_thresholds["good"] == 900 and H.S.q_thresholds["ok"] == 500
       and H.S.q_thresholds["outlier"] == 100
@@ -235,9 +235,9 @@ check("H7 the gateway's thresholds are adopted",
 # an old gateway sends four fields: the jump protection falls back to the
 # built-in value, and says so
 H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 100,
-                         "jump_min": 200, "calib_id": 7,
+                         "jump_min": 200, "calib_id": H.Q_CALIB_ID,
                          "from_gateway": False})
-H.handle_calib(["+CALIB", "900", "500", "100", "7"])
+H.handle_calib(["+CALIB", "900", "500", "100", str(H.Q_CALIB_ID)])
 check("H7 an old gateway leaves the jump bar at the built-in value",
       H.S.q_thresholds["jump_min"] == max(H.Q_JUMP_MIN, 101)
       and H.S.q_thresholds["outlier"] == 100,
@@ -491,6 +491,79 @@ check("C a written anchor has a coordinate afterwards",
       f"got {H.S.devices['A016']}")
 check("C a written anchor is not written again",
       H.coord_fill_targets(H.S.devices) == {})
+
+# ── D: the calibration version is a GATE, not a suggestion (R7-E) ───────
+# The gateway's thresholds are the ones its own firmware uses, so the host
+# normally takes them as they are.  But a gateway whose calibration
+# VERSION is not the one the host knows has been calibrated on different
+# data — the host cannot tell which of the two sets is right.  So a
+# mismatch is not "take the gateway's numbers anyway": every bar takes the
+# STRICTER of the two, and the operator is told.
+
+# 1. the same version -> the gateway's numbers are taken as they are
+u, note = H.calib_gate({"good": 900, "ok": 400, "outlier": 1,
+                        "jump_min": 4, "calib_id": H.Q_CALIB_ID})
+check("D the same version is adopted as it is",
+      u is not None and u["good"] == 900 and u["ok"] == 400 and note is None,
+      f"got {u} {note}")
+
+# 2. a foreign version whose numbers are LOOSER -> the host's own, stricter
+#    bars win, bar by bar
+u, note = H.calib_gate({"good": 500, "ok": 300, "outlier": 0,
+                        "jump_min": 2, "calib_id": 9})
+check("D a looser foreign version does not loosen the host",
+      u is not None and u["good"] == H.Q_GOOD and u["ok"] == H.Q_OK
+      and u["outlier"] == H.Q_OUTLIER and u["jump_min"] == H.Q_JUMP_MIN,
+      f"got {u}")
+check("D the operator is told that the versions differ", note is not None)
+
+# 3. a foreign version whose numbers are STRICTER -> the gateway wins
+u, note = H.calib_gate({"good": 990, "ok": 600, "outlier": 5,
+                        "jump_min": 10, "calib_id": 9})
+check("D a stricter foreign version is adopted",
+      u is not None and u["good"] == 990 and u["ok"] == 600
+      and u["outlier"] == 5 and u["jump_min"] == 10, f"got {u}")
+
+# 4. one bar stricter and one bar looser -> each bar is decided on its own
+u, note = H.calib_gate({"good": 990, "ok": 300, "outlier": 0,
+                        "jump_min": 2, "calib_id": 9})
+check("D each bar is decided on its own",
+      u is not None and u["good"] == 990 and u["ok"] == H.Q_OK
+      and u["outlier"] == H.Q_OUTLIER and u["jump_min"] == H.Q_JUMP_MIN,
+      f"got {u}")
+
+# 5. a merge that is no longer ordered -> nothing is adopted
+u, note = H.calib_gate({"good": 200, "ok": 300, "outlier": 5,
+                        "jump_min": 10, "calib_id": 9},
+                       built={"good": 100, "ok": 50, "outlier": 1,
+                              "jump_min": 2})
+check("D an unordered merge is not adopted", u is None, f"got {u}")
+check("D an unordered merge says why", note is not None)
+
+# 6. numbers that are not numbers -> nothing is adopted
+u, note = H.calib_gate({"good": "x", "ok": 400, "outlier": 1,
+                        "jump_min": 4, "calib_id": 9})
+check("D a non-numeric threshold is not adopted", u is None, f"got {u}")
+
+# 7. the end-to-end path: the thresholds that end up in use
+H.S.q_thresholds = {"good": H.Q_GOOD, "ok": H.Q_OK, "outlier": H.Q_OUTLIER,
+                    "jump_min": H.Q_JUMP_MIN, "calib_id": H.Q_CALIB_ID,
+                    "from_gateway": False, "calib_mismatch": False}
+H.handle_calib(["+CALIB", "900", "400", "1", str(H.Q_CALIB_ID), "4"])
+check("D the same version reaches the thresholds in use",
+      H.S.q_thresholds["good"] == 900 and H.S.q_thresholds["from_gateway"]
+      and H.S.q_thresholds["calib_mismatch"] is False,
+      f"got {H.S.q_thresholds}")
+
+H.S.q_thresholds = {"good": H.Q_GOOD, "ok": H.Q_OK, "outlier": H.Q_OUTLIER,
+                    "jump_min": H.Q_JUMP_MIN, "calib_id": H.Q_CALIB_ID,
+                    "from_gateway": False, "calib_mismatch": False}
+H.handle_calib(["+CALIB", "500", "300", "0", "9", "2"])
+check("D a foreign version reaches the thresholds in use, stricter",
+      H.S.q_thresholds["good"] == H.Q_GOOD
+      and H.S.q_thresholds["jump_min"] == H.Q_JUMP_MIN
+      and H.S.q_thresholds["calib_mismatch"] is True,
+      f"got {H.S.q_thresholds}")
 
 print()
 if FAILED:
