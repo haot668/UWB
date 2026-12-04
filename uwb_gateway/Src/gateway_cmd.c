@@ -3615,6 +3615,33 @@ void gateway_poll_uart(void)
     {
         gateway_coord_write(cmd + 8);
     }
+    else if (strncmp(cmd, "AT+CALIB?", 9) == 0)
+    {
+        /* The quality thresholds — the ONE source of truth (R6/H7).
+         *
+         *     +CALIB,<good>,<ok>,<outlier>,<calib_id>
+         *
+         * The numbers live in downlink_protocol.h and are the same ones
+         * the host bands the quality score with; the host asks for them
+         * instead of carrying a second copy that can drift.  The
+         * calib_id is the version of the calibration set: a host that
+         * expects a different one says so instead of silently using the
+         * wrong bands. */
+        char out[48];
+        int pos = 0;
+        out[pos++] = '+'; out[pos++] = 'C'; out[pos++] = 'A'; out[pos++] = 'L';
+        out[pos++] = 'I'; out[pos++] = 'B'; out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)DL_Q_GOOD);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)DL_Q_OK);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)DL_Q_OUTLIER);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)DL_Q_CALIB_ID);
+        out[pos++] = '\r'; out[pos++] = '\n';
+        out[pos] = '\0';
+        test_run_info((unsigned char *)out);
+    }
     else if (strncmp(cmd, "AT+RATE=", 8) == 0)
     {
         int ms = parse_int(cmd + 8);

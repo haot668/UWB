@@ -76,6 +76,30 @@ NET_RECHECK_MS = 2000
 # BETTER.  65535 is the "no solution" marker and is NOT a quality value.
 QUALITY_NONE = 65535
 
+# THE QUALITY THRESHOLDS (R6/H7) — ONE source of truth.
+#
+# The numbers live in the firmware: shared/shared_data/downlink_protocol.h
+# (DL_Q_GOOD / DL_Q_OK / DL_Q_OUTLIER / DL_Q_CALIB_ID).  The gateway
+# reports them (AT+CALIB? -> +CALIB,<good>,<ok>,<outlier>,<calib_id>) and
+# the host asks for them, so the two cannot drift apart.
+#
+# The values below are only the FALLBACK for a gateway that does not
+# answer the command (an old firmware).  They are the same numbers as the
+# ones in the header — if the header changes, they change with it (see
+# sim/q_calib.py, which is where the numbers come from).
+Q_GOOD = 956
+Q_OK = 497
+Q_OUTLIER = 1
+Q_CALIB_ID = 2
+
+# How long the gateway is given to answer AT+CALIB? before the host falls
+# back to the compiled-in thresholds.
+CALIB_TIMEOUT_MS = 1500
+
+# The thresholds in use are held in S.q_thresholds — filled from the
+# gateway at connect time; the fallback above is used until then (and
+# forever with an old gateway).
+
 
 # ══════════════════════════════════════════════
 #  State
@@ -94,6 +118,18 @@ class State:
         self.anchor_label: dict[str, str] = {}
         self.tag_counter: int = 0
         self.tag_label: dict[str, str] = {}
+
+        # The quality thresholds in use (R6/H7).  They are asked from the
+        # gateway (AT+CALIB?); the compiled-in fallback is used until it
+        # answers, and forever with a gateway that does not know the
+        # command.
+        self.q_thresholds: dict = {
+            "good": Q_GOOD,
+            "ok": Q_OK,
+            "outlier": Q_OUTLIER,
+            "calib_id": Q_CALIB_ID,
+            "from_gateway": False,
+        }
         self.demo_active: bool = False
         self.ota_active: bool = False
         self.ota_uid: str = ""
@@ -401,6 +437,9 @@ def parse_line(line: str):
     elif head == "+COORDLEARN" and len(parts) >= 5:
         # G4: the gateway learned a coordinate from an anchor's beacon
         handle_coord_learn(parts)
+    elif head == "+CALIB" and len(parts) >= 5:
+        # R6/H7: the gateway's quality thresholds
+        handle_calib(parts)
     elif head == "+OTA_BCAST_READY" and len(parts) >= 2:
         handle_bcast_ready(parts)
     elif head == "+OTA_BCAST_DONE":
@@ -1782,11 +1821,18 @@ def handle_pos(parts):
     # better".  The host therefore threw the good fixes away and kept the
     # bad ones.  One scale, one meaning.
     #
-    # The thresholds below are on the 0..1000 scale:
-    #   >= 700  good,  >= 400  usable,  < 400  poor,  < 300  rejected
-    Q_GOOD = 700
-    Q_OK   = 400
-    Q_OUTLIER = 300
+    # The thresholds are NOT written here: they live in the firmware
+    # (shared/shared_data/downlink_protocol.h) and the gateway reports
+    # them (AT+CALIB? -> +CALIB,...).  The host asks for them at connect
+    # time and uses the gateway's numbers from then on — so a change of
+    # the quality model can no longer leave the host banding the score
+    # with stale numbers.  The values in S.q_thresholds are the gateway's
+    # until it answers, and the compiled-in ones after that only if it
+    # does not know the command at all.
+    q_thr = S.q_thresholds
+    Q_GOOD = q_thr["good"]
+    Q_OK = q_thr["ok"]
+    Q_OUTLIER = q_thr["outlier"]
 
     prev_x = d.get("x")       # last smoothed position (None on first fix)
     prev_y = d.get("y")
@@ -2368,6 +2414,90 @@ def handle_coord_learn(parts):
     S._dirty = True
     set_status(f"基站 {get_label(uid)} 坐标已从信标学到: "
                f"({x:.2f}, {y:.2f}, {z:.2f}) m", "info")
+
+
+def _load_q_thresholds():
+    """Ask the gateway which quality thresholds to use (R6/H7).
+
+    The numbers live in the firmware (shared/shared_data/downlink_protocol.h)
+    and the gateway reports them.  The host therefore does not keep its own
+    copy of the bands — it asks, and falls back to the compiled-in numbers
+    only if the gateway does not answer (an old firmware that does not
+    know AT+CALIB?).
+
+    The answer arrives asynchronously, so a timeout is armed here: if the
+    gateway stays silent the fallback stays in use and the operator is
+    told once, so a wrong band is visible instead of silent.
+    """
+    S.q_thresholds["from_gateway"] = False
+    send_cmd("AT+CALIB?")
+    tid = getattr(S, "_calib_timeout_id", None)
+    if tid:
+        try:
+            root.after_cancel(tid)
+        except Exception:
+            pass
+        S._calib_timeout_id = None
+    try:
+        S._calib_timeout_id = root.after(CALIB_TIMEOUT_MS, _calib_timeout)
+    except Exception:
+        S._calib_timeout_id = None
+
+
+def _calib_timeout():
+    """The gateway did not answer AT+CALIB? — keep the fallback and say so."""
+    S._calib_timeout_id = None
+    if S.q_thresholds.get("from_gateway"):
+        return
+    set_status("网关没有回答 AT+CALIB?（固件可能太旧）— "
+               f"沿用上位机内置的质量门限 (好≥{Q_GOOD}, 可用≥{Q_OK}, "
+               f"异常<{Q_OUTLIER})", "warning")
+
+
+def handle_calib(parts):
+    """+CALIB,<good>,<ok>,<outlier>,<calib_id> — the gateway's quality
+    thresholds (R6/H7).
+
+    These are the numbers the host bands the tag's quality score with.
+    They are taken from the gateway so that the two cannot drift apart:
+    a host that used its own copy would reject good fixes after the
+    quality model changed — which is exactly what happened.
+
+    calib_id is the version of the calibration set.  A gateway that
+    answers with a different one is not wrong — it is a different
+    calibration — and the operator is told, because the bands the host
+    then uses are the gateway's.
+    """
+    try:
+        good, ok, outlier = (int(parts[1]), int(parts[2]), int(parts[3]))
+        calib_id = int(parts[4])
+    except (ValueError, IndexError):
+        return
+    if not (0 <= good <= 1000 and 0 <= ok <= 1000 and 0 <= outlier <= 1000):
+        return
+    if not (outlier < ok <= good):
+        # The bands must be ordered; a gateway that sends them out of
+        # order is not trusted — the fallback stays in use.
+        set_status(f"网关的质量门限不合理 ({outlier}, {ok}, {good}) — "
+                   "沿用上位机内置的门限", "error")
+        return
+
+    S.q_thresholds.update({"good": good, "ok": ok, "outlier": outlier,
+                           "calib_id": calib_id, "from_gateway": True})
+    tid = getattr(S, "_calib_timeout_id", None)
+    if tid:
+        try:
+            root.after_cancel(tid)
+        except Exception:
+            pass
+        S._calib_timeout_id = None
+    if calib_id != Q_CALIB_ID:
+        set_status(f"网关的质量门限标定版本是 {calib_id}，上位机预期 {Q_CALIB_ID}"
+                   f" — 已采用网关的门限 (好≥{good}, 可用≥{ok}, 异常<{outlier})",
+                   "warning")
+    else:
+        set_status(f"质量门限已从网关同步 (好≥{good}, 可用≥{ok}, 异常<{outlier})",
+                   "info")
 
 
 def handle_nocoord(parts):
@@ -4325,6 +4455,9 @@ def btn_connect():
         # AT+LIST retries — devices appear within ~400ms after initial beacon
         for d in (400, 1200, 3000):
             root.after(d, lambda d=d: send_cmd("AT+LIST"))
+        # The quality thresholds come from the gateway (R6/H7) — ask for
+        # them as soon as it is up.
+        root.after(300, _load_q_thresholds)
     except serial.SerialException as e:
         messagebox.showerror("错误", f"无法打开 {port}:\n{e}")
     finally:

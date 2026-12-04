@@ -969,15 +969,23 @@ typedef char dl_zone_role_polarity_check[
  * THE QUALITY SCALE
  * ------------------
  * quality is a SCORE, not a residual: 1000 is the best possible fix and 0
- * is worthless.  It is the product of two factors,
+ * is worthless.  It is the product of FOUR factors,
  *
- *     q = q_residual * q_inliers / 1000
- *     q_residual = 1000 * clamp(1 - rms_cm/50, 0, 1)
- *     q_inliers  = 1000 * n_inlier / n_measurements
+ *     q = q_residual * q_inliers * q_redundancy * q_noise / 1e9
+ *     q_residual  = 1000 * clamp(1 - rms_cm/50, 0, 1)
+ *     q_inliers   = 1000 * n_inlier / n_measurements
+ *     q_redundancy= 500 (2 measurements) / 750 (3) / 1000 (4 or more)
+ *     q_noise     = the measured noise of the measurements (R3)
  *
  * so a fix that is geometrically tight but rests on two out of six
- * measurements does not score well.  65535 is the "no solution" marker and
- * is NOT a quality value.
+ * measurements does not score well, and neither does a fix whose TDOAs
+ * agree with each other but are noisy.  65535 is the "no solution" marker
+ * and is NOT a quality value.
+ *
+ * The thresholds the host bands the score with live in this file too
+ * (DL_Q_GOOD / DL_Q_OK / DL_Q_OUTLIER, see below) — the gateway reports
+ * them (AT+CALIB?) and the host asks for them.  One scale, one meaning,
+ * one set of numbers.
  *
  * (Before this was pinned down, the tag sent the residual in millimetres
  * under the name "quality" -- so a BIG number meant a BAD fix -- while the
@@ -1047,6 +1055,46 @@ typedef char dl_zone_role_polarity_check[
 #define TAG_REPORT_JITTER_US      1200u  /* ALOHA jitter between tags        */
 #define TAG_REPORT_QUALITY_NONE  65535u  /* "no solution" marker             */
 #define DL_MAX_ANCHORS             8u     /* Backward-compat for tdoa_solver.c */
+
+/* The quality thresholds — ONE source of truth (R6/H7).
+ *
+ * The tag sends a quality SCORE on 0..1000 (see "THE QUALITY SCALE"
+ * above).  These three numbers are the bands the host bands it with:
+ *
+ *     q >= DL_Q_GOOD     a good fix
+ *     q >= DL_Q_OK       usable
+ *     q <  DL_Q_OUTLIER  rejected — the position is not taken
+ *
+ * They used to live in the host only, and they were calibrated for the
+ * OLD three-factor scale.  Since R3 the score has four factors and the
+ * same fix scores LOWER, so the numbers were stale (a good fix fell into
+ * the "ok" band).
+ *
+ * They live here now, and the gateway REPORTS them
+ * (AT+CALIB? -> +CALIB,<good>,<ok>,<outlier>,<calib_id>), so the host
+ * asks the gateway which numbers it should use instead of carrying a
+ * second copy that can drift.  DL_Q_CALIB_ID is the version of the
+ * calibration set: it lets the host tell whether the numbers it got are
+ * the ones it expects.
+ *
+ * The numbers themselves are DATA, not taste: they come from
+ * sim/q_calib.py, which runs the scenarios, splits the fixes into good
+ * and bad ones and takes the percentiles of the two populations.  Re-run
+ * it after changing the quality model.  (The simulator itself is not in
+ * the repository yet — the working copy's sim/ directory — so the script
+ * has to travel with it; the numbers below are the calibration set 2.)
+ *
+ * Calibration set 2 (2026-12): 1580 fixes of the static scenarios, of
+ * which 1238 are good (horizontal error <= 50 cm) and 106 are bad
+ * (>= 100 cm).  DL_Q_OUTLIER = the p90 of the bad fixes (they all score
+ * 0 — their TDOAs do not agree), DL_Q_OK = the p50 and DL_Q_GOOD = the
+ * p90 of the good fixes.  With these numbers 100% of the bad fixes are
+ * rejected and only 9.8% of the good ones (the hand-tuned 700/400/300
+ * threw 25.3% of them away). */
+#define DL_Q_GOOD                  956
+#define DL_Q_OK                    497
+#define DL_Q_OUTLIER               1
+#define DL_Q_CALIB_ID              2
 
 /* The flags byte of the position report ([20]). */
 #define DL_POS_FLAG_Z_VALID      0x01u  /* the height was measured, not the

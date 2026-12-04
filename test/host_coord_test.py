@@ -191,6 +191,81 @@ check("H6 the layout is NOT 1-D once the off-line anchor counts",
 check("H6 the layout WOULD be 1-D on the measured edges alone",
       H._layout_is_1d([xyz[1], xyz[2], xyz[3]]) is True)
 
+# ── H7: the quality thresholds come from the gateway ─────────────────────
+# The numbers live in the firmware (shared/shared_data/downlink_protocol.h)
+# and the gateway reports them.  These checks make sure the host really
+# uses the gateway's numbers and does not quietly keep its own.
+
+import re
+
+REPO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+_hdr = open(os.path.join(REPO, "shared", "shared_data",
+                          "downlink_protocol.h"), encoding="utf-8").read()
+
+
+def _hdr_const(name):
+    m = re.search(r"^#define\s+%s\s+(\d+)" % name, _hdr, re.M)
+    return int(m.group(1)) if m else None
+
+
+check("H7 the host's fallback numbers are the header's numbers",
+      H.Q_GOOD == _hdr_const("DL_Q_GOOD")
+      and H.Q_OK == _hdr_const("DL_Q_OK")
+      and H.Q_OUTLIER == _hdr_const("DL_Q_OUTLIER")
+      and H.Q_CALIB_ID == _hdr_const("DL_Q_CALIB_ID"),
+      f"host {H.Q_GOOD}/{H.Q_OK}/{H.Q_OUTLIER}/{H.Q_CALIB_ID} "
+      f"header {_hdr_const('DL_Q_GOOD')}/{_hdr_const('DL_Q_OK')}"
+      f"/{_hdr_const('DL_Q_OUTLIER')}/{_hdr_const('DL_Q_CALIB_ID')}")
+
+# the gateway answers: its numbers win
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
+                         "calib_id": 7, "from_gateway": False})
+H.handle_calib(["+CALIB", "900", "500", "400", "7"])
+check("H7 the gateway's thresholds are adopted",
+      H.S.q_thresholds["good"] == 900 and H.S.q_thresholds["ok"] == 500
+      and H.S.q_thresholds["outlier"] == 400
+      and H.S.q_thresholds["from_gateway"] is True,
+      f"got {H.S.q_thresholds}")
+
+# the outlier test uses the LOADED threshold, not the compiled-in one
+H.S.devices = {"T200": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T200", 10.0, 0.0, q=450, zone=0))     # 450 >= 400 -> kept
+d = H.S.devices["T200"]
+check("H7 a fix above the loaded outlier threshold is kept",
+      d.get("dropped", 0) == 0 and d["x"] > 1.0, f"got {d}")
+
+H.S.devices = {"T200": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos("T200", 10.0, 0.0, q=350, zone=0))     # 350 < 400 -> dropped
+d = H.S.devices["T200"]
+check("H7 a fix below the loaded outlier threshold is dropped",
+      d.get("dropped", 0) == 1, f"got {d.get('dropped')}")
+
+# a different calibration version is not an error — the gateway's numbers
+# are still the ones in use
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
+                         "calib_id": 7, "from_gateway": False})
+H.handle_calib(["+CALIB", "800", "450", "350", "99"])
+check("H7 a foreign calib_id does not keep the old numbers",
+      H.S.q_thresholds["outlier"] == 350 and H.S.q_thresholds["from_gateway"],
+      f"got {H.S.q_thresholds}")
+
+# bands out of order are not trusted: the fallback stays in use
+H.S.q_thresholds.update({"good": 900, "ok": 500, "outlier": 400,
+                         "calib_id": 7, "from_gateway": True})
+H.handle_calib(["+CALIB", "300", "800", "500", "7"])
+check("H7 bands out of order are refused",
+      H.S.q_thresholds["outlier"] == 400, f"got {H.S.q_thresholds}")
+
+# a malformed line must not raise
+H.handle_calib(["+CALIB", "x", "y", "z", "w"])
+check("H7 a malformed line is ignored", H.S.q_thresholds["outlier"] == 400,
+      f"got {H.S.q_thresholds}")
+
+# back to the fallback for the tests that follow
+H.S.q_thresholds.update({"good": H.Q_GOOD, "ok": H.Q_OK,
+                         "outlier": H.Q_OUTLIER, "calib_id": H.Q_CALIB_ID,
+                         "from_gateway": False})
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")
