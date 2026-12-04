@@ -1,0 +1,8 @@
+# The upper computer (uwb_gateway_py/uwb_host.py) talks to the gateway
+# over a serial port, and the host-side tests import it directly — so
+# pyserial is a hard requirement for running the tests, not just for
+# running the GUI.
+#
+#   pip install -r test/requirements.txt
+#
+pyserial>=3.5
