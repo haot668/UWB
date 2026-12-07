@@ -79,6 +79,18 @@ class TdoaWindow(object):
     SIGMA_MAX_CM = 100.0
     REJ_K = 3.0
     SIGMA_MIN_SAMPLES = 3
+    # R7-M4 / P0-M4: the gate must be able to give up.  A sample that misses
+    # the prediction is normally a mis-paired frame, but when the tag changes
+    # its motion the window's drift estimate goes stale, the prediction goes
+    # wrong, and then EVERY following sample misses it too: the gate locks
+    # itself out, the window freezes on an old series and the position is
+    # stuck where the tag was seconds ago.  Two guards prevent that:
+    #   - the drift estimate FOLLOWS the rejected sample (a fraction
+    #     INC_ADAPT_K of the error), so a change of motion is picked up;
+    #   - after REJ_STREAK_MAX rejections in a row the sample goes into the
+    #     window ANYWAY: a stale window is worse than one noisy sample.
+    REJ_STREAK_MAX = 2
+    INC_ADAPT_K = 0.25
 
     def __init__(self):
         self.hist = [0] * self.N
@@ -89,6 +101,7 @@ class TdoaWindow(object):
         self.inc = 0
         self.sigma_cm = 0.0
         self.rej = 0
+        self.rej_streak = 0        # rejections in a row (the gate's lock-out counter)
 
     def clear(self):
         self.__init__()
@@ -124,6 +137,7 @@ class TdoaWindow(object):
         x = int(x)
         if x > 1073741824 or x < -1073741824:
             self.rej += 1
+            self.rej_streak = 0
             return 0
         if self.n >= self.SIGMA_MIN_SAMPLES:
             sigma_dtu = self.sigma_cm / CM_PER_DTU_F
@@ -133,7 +147,18 @@ class TdoaWindow(object):
             pred = self.hist[(self.head + self.N - 1) % self.N] + self.inc
             if abs(x - pred) > self.REJ_K * sigma_dtu:
                 self.rej += 1
-                return 0
+                self.rej_streak += 1
+                # the drift estimate is most probably stale (the tag changed
+                # its motion): the prediction is pulled towards the sample
+                self.inc += int((x - pred) * self.INC_ADAPT_K)
+                if self.rej_streak < self.REJ_STREAK_MAX:
+                    return 0
+                # the gate has locked itself out -- the sample goes in anyway
+                self.rej_streak = 0
+            else:
+                self.rej_streak = 0
+        else:
+            self.rej_streak = 0
         if self.n >= self.N:
             self.sum -= self.hist[self.head]
         else:

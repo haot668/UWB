@@ -39,6 +39,22 @@ from engine import DTU_PER_CM, Sim, dist_cm
 # 房间尺寸：4 m x 3 m（单位 cm）。坐标系：x 向右、y 向里、z 向上
 ROOM = (400.0, 300.0)
 
+# 标签移动速度的**上限**：2.6 m/s（= 260 cm/s）。
+#
+# 这是现实约束，不是随便取的数：人冲刺 / 骑车上行的极限大概就在
+# 2.5 m/s 上下，超过这个速度的"标签跑得比人快"不是粮库/仓库里的
+# 典型工况。所有场景的速度都必须 <= 这个值（_moving_sim() 会做硬校验，
+# selftest 也会逐个场景核对），否则仿真出来的误差结论会比现实更悲观，
+# 优化方向也会被带偏。
+#
+# 移动场景一共三档，**走位方向刻意完全一致**（250:60 这个方向），
+# 所以三档之间的误差差异**只来自速度本身**，横向对比才有意义：
+#
+#   moving_tag   —— 1.06 m/s（100:35），正常步速
+#   moving_fast2 —— 2.00 m/s，奔跑；**最常用的"快速移动"档**
+#   moving_fast  —— 2.57 m/s（250:60），冲刺极限；最严苛的一档
+MAX_TAG_SPEED_CM_S = 260.0
+
 # 基站表：rank、实际物理位置(cm)、TDMA 槽位号
 # rank 号沿用现场固件的短 ID，UI 和报告里都用它标识基站
 LAYOUT_5 = [
@@ -391,12 +407,28 @@ def _moving_sim(name, v_cm_s, duration_ms):
       * err_mean_cm      —— 相对"此刻"真值，用户在 App 上看到的就是它；
       * err_win_mean_cm  —— 相对 TDOA 窗口中点的真值，即扣掉滞后后的几何误差。
     """
+    speed = math.sqrt(sum(x * x for x in v_cm_s))
+    if speed > MAX_TAG_SPEED_CM_S + 1e-6:
+        raise ValueError(
+            "场景 %s 的标签速度 %.1f cm/s 超过上限 %.1f cm/s（%.2f m/s）"
+            % (name, speed, MAX_TAG_SPEED_CM_S, MAX_TAG_SPEED_CM_S / 100.0))
     sim = _build(LAYOUT_5, name=name)
     sim.set_tag_motion("tag0", v_cm_s=v_cm_s,
                        bounds=((40.0, 360.0), (40.0, 260.0), None))
     sim.start()
     sim.run(duration_ms)
     return sim, _report(sim)
+
+
+def _speed_along(heading, speed_cm_s):
+    """按「走位方向 + 速度大小」构造速度向量。
+
+    同一方向的几档速度（1 m/s / 2 m/s / 2.57 m/s）用同一个 heading，
+    误差差异就**只来自速度本身**，而不是走位方向变了 —— 横向对比才有意义。
+    返回的长度**精确**等于 speed_cm_s。
+    """
+    n = math.hypot(heading[0], heading[1])
+    return (speed_cm_s * heading[0] / n, speed_cm_s * heading[1] / n, 0.0)
 
 
 def sc_moving_tag(duration_ms=8000):
@@ -413,10 +445,29 @@ def sc_moving_tag(duration_ms=8000):
     return _moving_sim("moving_tag", (100.0, 35.0, 0.0), duration_ms)
 
 
-def sc_moving_fast(duration_ms=8000):
-    """标签快走 —— 2.5 m/s（跑步）。
+def sc_moving_fast2(duration_ms=8000):
+    """标签奔跑 —— **2.00 m/s**（精确 2 m/s）。
 
-    与 `moving_tag` 对照：速度 ×2.5，滞后误差也应大致 ×2.5。
+    这是"标签快速移动"**最常用的一档**：粮库里快步巡检 / 骑车的标签
+    就在这个量级。
+
+    走位方向与 `moving_fast`（2.57 m/s）**完全一致**（250:60 这个方向），
+    所以两档之间的误差差异**只来自速度本身**，不是走位方向变了。
+
+    现实含义：这套系统对**移动目标**天生弱势，上位机必须自己外推，
+    不能直接用标签上报的坐标。
+    """
+    return _moving_sim("moving_fast2",
+                       _speed_along((250.0, 60.0), 200.0), duration_ms)
+
+
+def sc_moving_fast(duration_ms=8000):
+    """标签冲刺 —— **2.57 m/s**（250:60，`MAX_TAG_SPEED_CM_S` 上限附近）。
+
+    最严苛的一档，专门用来暴露"解算跟不上运动"的问题。
+    与 `moving_fast2` 对照：速度 ×1.29，滞后误差也应大致 ×1.29；
+    与 `moving_tag` 对照：速度 ×2.4。
+
     现实含义：这套系统对**移动目标**天生弱势，上位机必须自己外推，
     不能直接用标签上报的坐标。"""
     return _moving_sim("moving_fast", (250.0, 60.0, 0.0), duration_ms)
@@ -439,5 +490,6 @@ SCENARIOS = {
     "tag_out_of_reach": sc_tag_out_of_reach,
     "nlos_bias": sc_nlos_bias,
     "moving_tag": sc_moving_tag,
+    "moving_fast2": sc_moving_fast2,
     "moving_fast": sc_moving_fast,
 }

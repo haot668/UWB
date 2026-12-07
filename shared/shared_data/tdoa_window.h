@@ -54,6 +54,31 @@
 #define DL_TDOA_REJ_K             3.0f
 #define DL_TDOA_SIGMA_MIN_SAMPLES 3u   /* samples needed before the gate arms */
 
+/* The gate has to be able to give up.
+ *
+ * A sample that misses the prediction is normally a mis-paired frame.  But
+ * when the tag changes its motion, the window's drift estimate goes stale,
+ * the prediction goes wrong, and then EVERY following sample misses it too:
+ * the gate locks itself out, the window freezes on an old series, and the
+ * position is stuck there.  That is exactly what happened in the moving
+ * scenarios (the tag walks, the TDOA drifts faster than the window's noise,
+ * the first rejection makes the drift estimate even worse, and from then on
+ * nothing is accepted any more -- the reported position then described the
+ * place where the tag was several seconds ago).
+ *
+ * Two guards prevent the lock-out:
+ *
+ *   - the drift estimate FOLLOWS the rejected sample: the prediction is
+ *     pulled a fraction DL_TDOA_INC_ADAPT_K of the error towards it, so a
+ *     change of the motion is picked up instead of being argued with;
+ *   - after DL_TDOA_REJ_STREAK_MAX rejections in a row the sample is taken
+ *     into the window ANYWAY: a window that has rejected everything for
+ *     several rounds knows nothing about the current motion, and a stale
+ *     window is worse than one noisy sample.
+ */
+#define DL_TDOA_REJ_STREAK_MAX  2u     /* rejections in a row -> the sample goes in */
+#define DL_TDOA_INC_ADAPT_K     0.25f  /* how much of the error the drift follows       */
+
 typedef struct {
     int32_t hist[DL_TDOA_WIN_N];  /* the ring; hist_head is the next slot  */
     uint8_t n;                    /* samples in the window                 */
@@ -63,6 +88,7 @@ typedef struct {
     int32_t inc;                  /* mean increment of the series (drift)  */
     float   sigma_cm;             /* the window's noise (1 sigma, cm)       */
     uint8_t rej;                  /* samples rejected by the 3-sigma gate  */
+    uint8_t rej_streak;           /* rejections in a row (lock-out counter)  */
 } dl_tdoa_window_t;
 
 /* Drop everything the window knows. */
@@ -76,6 +102,7 @@ static void dl_tdoa_win_clear(dl_tdoa_window_t *w)
     w->inc       = 0;
     w->sigma_cm  = 0.0f;
     w->rej       = 0;
+    w->rej_streak = 0;
     for (i = 0; i < DL_TDOA_WIN_N; i++) w->hist[i] = 0;
 }
 
@@ -158,6 +185,7 @@ static int dl_tdoa_win_push(dl_tdoa_window_t *w, int64_t x)
      * that is a mis-paired frame, not a measurement. */
     if (x > 1073741824LL || x < -1073741824LL) {
         w->rej++;
+        w->rej_streak = 0;
         return 0;
     }
 
@@ -168,8 +196,27 @@ static int dl_tdoa_win_push(dl_tdoa_window_t *w, int64_t x)
              + (int64_t)w->inc;
         if (fabs((double)(x - pred)) > (double)DL_TDOA_REJ_K * sigma_dtu) {
             w->rej++;
-            return 0;
+            w->rej_streak++;
+            /* The drift estimate is most probably stale -- the tag changed
+             * its motion -- so the prediction is pulled towards the sample
+             * instead of being argued with.  The window's own update()
+             * recomputes the drift from the samples, so this only has to
+             * carry the estimate over the rejection. */
+            w->inc += (int32_t)((double)(x - pred)
+                              * (double)DL_TDOA_INC_ADAPT_K);
+            if (w->rej_streak < DL_TDOA_REJ_STREAK_MAX) {
+                return 0;
+            }
+            /* The gate has locked itself out.  A window that has rejected
+             * everything for several rounds knows nothing about the current
+             * motion, and a stale window is worse than one noisy sample, so
+             * the sample goes in anyway. */
+            w->rej_streak = 0;
+        } else {
+            w->rej_streak = 0;
         }
+    } else {
+        w->rej_streak = 0;
     }
 
     /* The window is a ring: once it is full the oldest sample is

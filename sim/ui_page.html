@@ -59,6 +59,14 @@
   .legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px}
   #desc{color:var(--dim);font-size:12px;padding:0 12px 10px}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .cmpList{display:flex;flex-wrap:wrap;gap:3px 12px;max-height:112px;
+           overflow:auto;padding:2px 0}
+  .cmpList label{display:flex;align-items:center;gap:4px;cursor:pointer;
+                 color:var(--dim);font-size:12px}
+  .cmpList label:hover{color:var(--fg)}
+  .cmpList input{accent-color:var(--accent);margin:0}
+  .sw{display:inline-block;width:9px;height:9px;border-radius:50%;
+      margin-right:5px;vertical-align:middle}
 </style>
 </head>
 <body>
@@ -85,6 +93,9 @@
           <div class="stat"><div class="k">最大误差</div><div class="v" id="sMax">—</div></div>
           <div class="stat"><div class="k">2-D 退化次数</div><div class="v" id="sDeg">0</div></div>
           <div class="stat"><div class="k">仿真时刻</div><div class="v" id="sT">0 ms</div></div>
+          <div class="stat" title="R7-M3：这一帧的高度是「本帧测到 / 保持上次测到的 / 锚点平面参考值」的哪一种"><div class="k">高度来源 测/持/参</div><div class="v" id="sZ">—</div></div>
+          <div class="stat" title="R7-M3：相邻两帧发布的高度最大差值（迟滞 + z 保持生效后应显著变小）"><div class="k">帧间 z 跳变</div><div class="v" id="sZJump">—</div></div>
+          <div class="stat" title="R7-M4：TDOA 窗口的 3σ 门限挡掉的样本数（右边是当前连续拒绝的轮数）。连拒到 2 轮门限就会强制收样，避免窗口锁死"><div class="k">窗口野值拒绝</div><div class="v" id="sWinRej">—</div></div>
         </div>
       </div>
     </div>
@@ -128,6 +139,25 @@
       <canvas id="chart"></canvas>
     </div>
 
+    <div class="card" style="margin-bottom:12px">
+      <h2>多场景对比（误差随时间）</h2>
+      <div class="body">
+        <div class="row" style="margin-bottom:8px">
+          <button class="primary" id="btnCmp">对比运行</button>
+          <span class="lbl">勾选要叠在一起比的场景，时长沿用上方</span>
+        </div>
+        <div id="cmpList" class="cmpList"></div>
+      </div>
+      <canvas id="cmpChart" style="height:340px"></canvas>
+      <div class="legend" id="cmpLegend"></div>
+      <div class="body" style="padding:0 4px 8px">
+        <table id="cmpTable">
+          <thead><tr><th>场景</th><th>解算</th><th>平均误差</th><th>最大误差</th><th>纯3D</th><th>2D%</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
     <div class="card">
       <h2>TDOA 误差预算报告</h2>
       <pre id="report">（运行后显示）</pre>
@@ -154,6 +184,7 @@ fetch("/api/scenarios").then(r=>r.json()).then(list=>{
     $("dur").value = o.dataset.dur;
   };
   $("sc").onchange();
+  buildCmpList(list);
 });
 
 const fmt = (v,n=1)=> (v===null||v===undefined||isNaN(v)) ? "—" : Number(v).toFixed(n);
@@ -283,6 +314,12 @@ function render(){
   $("sMax").textContent   = fmt(snap.stats.err_max)+" cm";
   $("sDeg").textContent   = snap.stats.degraded;
   $("sT").textContent     = snap.t_ms.toFixed(0)+" ms";
+  const zp = snap.stats.z_prov || {};
+  $("sZ").textContent = (zp.measured||0)+" / "+(zp.held||0)+" / "+(zp.reference||0);
+  $("sZJump").textContent = (snap.stats.z_jump_max!=null ? fmt(snap.stats.z_jump_max)+" cm" : "—")+
+                           (snap.stats.mode_flips!=null ? " · 翻转"+snap.stats.mode_flips+"次" : "");
+  $("sWinRej").textContent = (snap.stats.win_rej||0)+" 次"+
+                             (snap.stats.win_rej_streak!=null ? " · 连拒"+snap.stats.win_rej_streak+"轮" : "");
 
   const tb=$("tbl").querySelector("tbody"); tb.innerHTML="";
   snap.anchors.forEach(a=>{
@@ -380,6 +417,125 @@ $("btnFast").onclick=async ()=>{
   if(j.decompose_text) txt += "\n"+j.decompose_text;
   $("report").textContent=txt||"(无数据)";
 };
+
+// ---------------------------------------------------------------- compare
+// 多场景对比：一次跑几个场景，把误差曲线叠在一张图上。
+// 改动前后、或者"哪一层误差最大"，一眼就能看出来。
+const CMP_COLORS = ["#4da3ff","#3ddc97","#ffb454","#ff6b6b","#c792ea",
+                     "#7fd1ff","#ffd479","#9be27a","#ff9ecb","#b8a1ff",
+                     "#5ee2c8","#ff8f6b","#b7e26a","#e0a9ff","#7fb8ff",
+                     "#ff6bd6","#8de0a0","#ffc46b"];
+const CMP_PICK = ["nominal","noisy","nlos_bias","moving_tag","flat4"];
+let cmpData = null;
+
+function buildCmpList(list){
+  const box = $("cmpList");
+  box.innerHTML = "";
+  list.forEach(s=>{
+    const lb = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.value = s.name;
+    if(CMP_PICK.indexOf(s.name) >= 0) cb.checked = true;
+    lb.appendChild(cb);
+    lb.appendChild(document.createTextNode(s.name));
+    lb.title = s.desc || "";
+    box.appendChild(lb);
+  });
+}
+
+async function runCompare(){
+  const names = Array.from($("cmpList").querySelectorAll("input:checked"))
+                      .map(i=>i.value);
+  if(!names.length){ alert("先勾选至少一个场景"); return; }
+  const dur = parseInt($("dur").value,10)||6000;
+  const btn = $("btnCmp");
+  btn.disabled = true;
+  $("cmpLegend").innerHTML = "<span>计算中…</span>";
+  $("cmpTable").querySelector("tbody").innerHTML = "";
+  try{
+    const r = await fetch("/api/compare",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({scenarios:names,duration:dur})});
+    cmpData = await r.json();
+  }catch(e){
+    $("cmpLegend").innerHTML = "<span>服务端没响应</span>";
+  }
+  btn.disabled = false;
+  drawCompare();
+}
+
+function drawCompare(){
+  const cv = $("cmpChart");
+  if(!cv) return;
+  const {ctx,w,h} = setupCanvas(cv);
+  ctx.clearRect(0,0,w,h);
+  const lg = $("cmpLegend");
+  const tb = $("cmpTable").querySelector("tbody");
+  lg.innerHTML = ""; tb.innerHTML = "";
+  const series = (cmpData && cmpData.series) || {};
+  const names = Object.keys(series).filter(n=>series[n].length);
+  if(!names.length){
+    ctx.fillStyle = "#8b97ad"; ctx.font = "12px sans-serif";
+    ctx.fillText("没有数据 —— 勾几个场景再点“对比运行”", 12, 24);
+    return;
+  }
+  const pad = 40;
+  let x0=Infinity, x1=-Infinity, y0=Infinity, y1=-Infinity;
+  names.forEach(n=>series[n].forEach(p=>{
+    if(p[0]<x0)x0=p[0]; if(p[0]>x1)x1=p[0];
+    if(p[1]<y0)y0=p[1]; if(p[1]>y1)y1=p[1];
+  }));
+  if(y0>0) y0 = 0;
+  const dx=(x1-x0)||1, dy=(y1-y0)||1;
+  const sc = Math.min((w-2*pad)/dx, (h-2*pad)/dy);
+  const cx=(x0+x1)/2, cy=(y0+y1)/2;
+  const X = v => w/2 + (v-cx)*sc, Y = v => h/2 - (v-cy)*sc;
+
+  // 网格和刻度
+  ctx.strokeStyle = "#161c27"; ctx.lineWidth = 1;
+  ctx.fillStyle = "#6d7a90"; ctx.font = "10px sans-serif"; ctx.textAlign="center";
+  for(let i=0;i<=5;i++){
+    const t = x0 + (x1-x0)*i/5, x = X(t);
+    ctx.beginPath(); ctx.moveTo(x,pad*0.5); ctx.lineTo(x,h-pad*0.6); ctx.stroke();
+    ctx.fillText(t.toFixed(0), x, h-pad*0.6+13);
+  }
+  ctx.textAlign="right";
+  for(let i=0;i<=4;i++){
+    const t = y0 + (y1-y0)*i/4, y = Y(t);
+    ctx.beginPath(); ctx.moveTo(pad*0.5,y); ctx.lineTo(w-pad*0.5,y); ctx.stroke();
+    ctx.fillText(t.toFixed(0), pad*0.5-4, y+3);
+  }
+  ctx.textAlign="left";
+  ctx.fillText("ms", w-pad*0.5+4, h-pad*0.6+13);
+  ctx.fillText("cm", 4, pad*0.5-4);
+
+  // 曲线
+  names.forEach((n,i)=>{
+    ctx.strokeStyle = CMP_COLORS[i % CMP_COLORS.length];
+    ctx.lineWidth = 1.8; ctx.beginPath();
+    series[n].forEach((p,j)=>{ const x=X(p[0]), y=Y(p[1]); j?ctx.lineTo(x,y):ctx.moveTo(x,y); });
+    ctx.stroke();
+  });
+
+  // 图例和指标表
+  names.forEach((n,i)=>{
+    const col = CMP_COLORS[i % CMP_COLORS.length];
+    const st = (cmpData.stats && cmpData.stats[n]) || {};
+    const sp = document.createElement("span");
+    sp.innerHTML = "<i style='background:"+col+"'></i>"+n+" · "+fmt(st.err_mean_cm)+" cm";
+    lg.appendChild(sp);
+    const tr = document.createElement("tr");
+    tr.innerHTML = "<td><span class='sw' style='background:"+col+"'></span>"+n+"</td>"+
+      "<td>"+fmt(st.solved,0)+"</td>"+
+      "<td>"+fmt(st.err_mean_cm)+"</td>"+
+      "<td>"+fmt(st.err_max_cm)+"</td>"+
+      "<td>"+(st.err_mean_3d_cm==null?"—":fmt(st.err_mean_3d_cm))+"</td>"+
+      "<td>"+(st.degraded_pct==null?"—":fmt(st.degraded_pct))+"</td>";
+    tb.appendChild(tr);
+  });
+}
+
+$("btnCmp").onclick = runCompare;
 
 window.addEventListener("resize", ()=>{ render(); });
 render();
