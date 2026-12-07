@@ -37,6 +37,7 @@ _ROOT = os.path.abspath(os.path.join(_HERE, ".."))
 sys.path.insert(0, _HERE)
 
 import algo_rules                 # noqa: E402
+import motion                    # noqa: E402
 import proto                      # noqa: E402
 import solver                     # noqa: E402
 import sysmodel                   # noqa: E402
@@ -50,6 +51,7 @@ C_FILES = (
     "shared/shared_data/downlink_protocol.h",
     "shared/shared_data/shared_defines.h",
     "shared/shared_data/tdoa_window.h",
+    "shared/shared_data/tdoa_motion.h",
     "shared/shared_data/clock_sync.h",
     "shared/downlink/tdoa_solver.c",
     "shared/fusion_tag/fusion_tag.c",
@@ -309,6 +311,25 @@ def _checks():
          "shared/shared_data/shared_defines.h", "CM_PER_DTU_F", 1),
         ("proto.DTU_PER_CM_MILLI", proto.DTU_PER_CM_MILLI,
          "shared/shared_data/shared_defines.h", "DTU_PER_CM_MILLI", 1),
+
+        # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
+        # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.
+        ("motion.MIN_ANCHORS", motion.MIN_ANCHORS,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_ANCHORS", 1),
+        ("motion.MIN_SAMPLES", motion.MIN_SAMPLES,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_SAMPLES", 1),
+        ("motion.MAX_SPEED_CMS", motion.MAX_SPEED_CMS,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MAX_SPEED_CMS", 1),
+        ("motion.MAX_RESID_CMS", motion.MAX_RESID_CMS,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MAX_RESID_CMS", 1),
+        ("motion.MIN_DET_FRAC", motion.MIN_DET_FRAC,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_DET_FRAC", 1),
+        ("motion.DRIFT_QUANT_CMS", motion.DRIFT_QUANT_CMS,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_DRIFT_QUANT_CMS", 1),
+        ("motion.SIG_K", motion.SIG_K,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_SIG_K", 1),
+        ("motion.ROUND_MS", motion.ROUND_MS,
+         "shared/shared_data/downlink_protocol.h", "DL_TIMESYNC_PERIOD_MS", 1),
     ]
 
 

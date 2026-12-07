@@ -36,6 +36,8 @@ import sysmodel                   # noqa: E402
 SOLVER_C = "shared/downlink/tdoa_solver.c"
 WINDOW_C = "shared/shared_data/tdoa_window.h"
 PROTO_C = "shared/shared_data/downlink_protocol.h"
+MOTION_C = "shared/shared_data/tdoa_motion.h"
+TAG_C = "shared/fusion_tag/fusion_tag.c"
 
 _C_CACHE = {}
 
@@ -419,6 +421,89 @@ def _r_cold_start():
                   % (solver.TRUST_MAX_CM, solver.MAX_ITER))
 
 
+def _r_motion_compensation():
+    """运动补偿：速度由窗口漂移拟合，位置外推到"此刻"（R7-M2 / P0-M1）。
+
+    解算器拿到的是 8 个样本的**均值**，描述的是 175 ms 之前的标签；走得
+    越快，这个滞后越大（250 cm/s 就是 44 cm）。窗口里带着每条 TDOA 序列
+    的漂移（`inc`），而"路径差之差"的漂移就是速度的一条线性方程：
+
+        d(TDOA_k)/dt = (û_k − û_ref) · v
+
+    于是速度可以拟合出来，位置再按 v·age 外推到"此刻"。
+
+    固件现在：tdoa_motion.h 里做加权最小二乘，并且要求速度**显著**
+    （DL_MOTION_SIG_K 倍于噪声单独能给出的速度）；tag 只在**有窗口**的
+    那条路径上补偿（绝对 TOA 路径和原始回退没有这个滞后）。Python 端
+    必须一模一样，尤其是"该拒绝的时候要拒绝"——噪声去推位置比位置
+    停在原地更糟。
+    """
+    if not _has(MOTION_C, r"dl_motion_estimate"):
+        return False, "C 里找不到 dl_motion_estimate"
+    if not _has(MOTION_C, r"DL_MOTION_SIG_K"):
+        return False, "C 里找不到 DL_MOTION_SIG_K（速度的显著性判据）"
+    if not _has(TAG_C, r"use_avg\s*&&\s*dl_motion_estimate"):
+        return False, ("tag 不是只在有窗口的路径上补偿"
+                       "（use_avg && dl_motion_estimate 不见了）")
+    if not _has(TAG_C, r"motion_vx\s*\*\s*motion_age_ms"):
+        return False, "tag 没有把位置按 速度×滞后 外推"
+
+    # --- the Python side: the same estimate, the same refusals ---------- #
+    import motion
+
+    net = [(0.0, 0.0, 200.0), (400.0, 0.0, 220.0), (400.0, 300.0, 180.0),
+           (0.0, 300.0, 240.0), (200.0, 150.0, 260.0)]
+    tx, ty, tz = 200.0, 150.0, 60.0
+    vx, vy = 250.0, 60.0
+    ax = [a[0] for a in net]
+    ay = [a[1] for a in net]
+    az = [a[2] for a in net]
+    sig = [5.0] * 5
+    wn = [8] * 5
+
+    def drifts(scale):
+        """the exact drift of every TDOA series, in DTU per round"""
+        out = [0]
+        for k in range(1, 5):
+            dxr, dyr, dzr = tx - ax[0], ty - ay[0], tz - az[0]
+            dxk, dyk, dzk = tx - ax[k], ty - ay[k], tz - az[k]
+            lr = math.sqrt(dxr * dxr + dyr * dyr + dzr * dzr)
+            lk = math.sqrt(dxk * dxk + dyk * dyk + dzk * dzk)
+            if lr > 1.0:
+                dxr, dyr = dxr / lr, dyr / lr
+            if lk > 1.0:
+                dxk, dyk = dxk / lk, dyk / lk
+            g = (dxk - dxr) * vx + (dyk - dyr) * vy
+            out.append(int(g * (motion.ROUND_MS / 1000.0) / solver.CM_PER_DTU
+                           * scale))
+        return out
+
+    mv = motion.estimate(ax, ay, az, drifts(1.0), sig, wn, tx, ty, tz)
+    if mv is None:
+        return False, "Python 端在**已知速度**的合成数据上拟合不出来"
+    if abs(mv["vx_cm_s"] - vx) > 8.0 or abs(mv["vy_cm_s"] - vy) > 8.0:
+        return False, ("Python 端的速度不对（%.1f, %.1f），应为 (%.1f, %.1f）"
+                       % (mv["vx_cm_s"], mv["vy_cm_s"], vx, vy))
+    if mv["n_used"] != 4:
+        return False, "Python 端用了 %d 条方程，应为 4" % mv["n_used"]
+
+    # a tag that stands still: there is nothing to find
+    if motion.estimate(ax, ay, az, drifts(0.0), sig, wn, tx, ty, tz) is not None:
+        return False, "Python 端在**静止**的标签上拟合出了速度"
+    # too few anchors / too short a window
+    if motion.estimate(ax[:3], ay[:3], az[:3], drifts(1.0)[:3], sig[:3],
+                       wn[:3], tx, ty, tz) is not None:
+        return False, "Python 端在三个基站上拟合出了速度"
+    if motion.estimate(ax, ay, az, drifts(1.0), sig, [2] * 5, tx, ty, tz) \
+            is not None:
+        return False, "Python 端在只有两个样本的窗口上拟合出了速度"
+
+    if abs(motion.age_ms(8) - 175.0) > 0.01:
+        return False, "窗口中点的滞后不是 175 ms"
+    return True, ("速度由窗口漂移拟合、外推到 175 ms，静止/样本不足时拒绝"
+                  "（显著门限 %.0f 倍）" % motion.SIG_K)
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -436,6 +521,7 @@ RULES = (
     ("window", "窗口均值/漂移/噪声", _r_win_arithmetic),
     ("window", "权重上下限截断", _r_win_weight),
     ("window", "int32 溢出保护", _r_win_overflow),
+    ("motion", "运动补偿与固件一致", _r_motion_compensation),
 )
 
 

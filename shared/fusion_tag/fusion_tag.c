@@ -34,6 +34,7 @@
 #include "../gw_ota/gw_ota.h"
 #include "clock_sync.h"
 #include "tdoa_window.h"
+#include "tdoa_motion.h"
 #include "deca_device_api.h"
 
 #if defined(TEST_FUSION_TAG)
@@ -1347,6 +1348,75 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     rms = res.rms_cm; n_inlier = res.n_inlier;
     solve_mode = res.mode;
 
+    /* ── P0-M1: motion compensation ─────────────────────────────────────
+     *
+     * The TDOA the solver was given is the MEAN of a window of eight
+     * rounds, so it describes the tag as it was 175 ms ago.  A tag on a
+     * robot at 250 cm/s is therefore reported 44 cm behind where it
+     * really is -- and that is not noise, it is a systematic lag that
+     * grows with the speed.
+     *
+     * The window carries the drift of each TDOA series (`inc`), and the
+     * drift of a difference of paths is a linear equation in the
+     * velocity of the tag:
+     *
+     *     d(TDOA_k)/dt = (û_k − û_ref) · v
+     *
+     * so with three anchors besides the reference the velocity is fitted
+     * (tdoa_motion.h) and the position is moved forward to the present:
+     *
+     *     p_report = p_solve + v · age
+     *
+     * The HEIGHT is not moved: the vertical velocity is not observable
+     * from a network whose anchors hang at similar heights, and a wrong z
+     * is worse than a stale one.
+     *
+     * Only the windowed path has this lag (the absolute-TOA path and the
+     * raw fallback use the current frame), so only that path is
+     * compensated.  When the velocity cannot be fitted -- too few
+     * anchors, a one-dimensional geometry, a residual that says the
+     * model does not describe the data -- nothing is moved: a stale
+     * position is better than a confidently wrong one. */
+    float motion_vx = 0.0f, motion_vy = 0.0f, motion_age_ms = 0.0f;
+    {
+        float ax[DL_MAX_TRACKED_ANCHORS];
+        float ay[DL_MAX_TRACKED_ANCHORS];
+        float az[DL_MAX_TRACKED_ANCHORS];
+        int32_t inc[DL_MAX_TRACKED_ANCHORS];
+        float   sg[DL_MAX_TRACKED_ANCHORS];
+        uint8_t  wn[DL_MAX_TRACKED_ANCHORS];
+        dl_motion_t mv;
+        int k3;
+
+        for (k3 = 0; k3 < n_valid; k3++) {
+            int tidx = valid_idx[k3];
+            ax[k3] = (float)anchors[k3].x_cm;
+            ay[k3] = (float)anchors[k3].y_cm;
+            az[k3] = (float)anchors[k3].z_cm;
+            inc[k3] = s_trackers[tidx].tdoa_win.inc;
+            sg[k3]  = s_trackers[tidx].tdoa_win.sigma_cm;
+            wn[k3]  = s_trackers[tidx].tdoa_win.n;
+        }
+        if (use_avg &&
+            dl_motion_estimate(ax, ay, az, inc, sg, wn, (uint8_t)n_valid,
+                                x_cm, y_cm, z_cm, &mv))
+        {
+            float age_sum = 0.0f;
+            int   age_n = 0;
+            for (k3 = 1; k3 < n_valid; k3++) {
+                age_sum += dl_motion_age_ms(wn[k3]);
+                age_n++;
+            }
+            if (age_n > 0) {
+                motion_age_ms = age_sum / (float)age_n;
+                motion_vx = mv.vx_cm_s;
+                motion_vy = mv.vy_cm_s;
+                x_cm += motion_vx * motion_age_ms / 1000.0f;
+                y_cm += motion_vy * motion_age_ms / 1000.0f;
+            }
+        }
+    }
+
     /* R7-M: the mode goes into the log, ALWAYS and not only when it is
      * bad.  A 2D fix looks exactly like a 3D one in the report unless the
      * reader knows what to look at, and "the height is the anchor plane"
@@ -1382,11 +1452,13 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             mname = "2D-z^";
         }
         { char dbg[160];
-          sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f nc=%u rj=%u/%.0f\r\n",
+          sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f nc=%u rj=%u/%.0f v=%.0f/%.0f a=%.0f\r\n",
                   z->zone_id, mname, n_valid, n_inlier, (double)rms,
                   (double)x_cm, (double)y_cm, (double)z_cm,
                   (unsigned)(res.no_converge ? 1u : 0u),
-                  (unsigned)res.rej3, (double)res.rej3_rms_cm);
+                  (unsigned)res.rej3, (double)res.rej3_rms_cm,
+                  (double)motion_vx, (double)motion_vy,
+                  (double)motion_age_ms);
           TAG_DIAG_SOLVE(dbg); }
     }
 

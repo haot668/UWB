@@ -16,6 +16,7 @@ from proto import (Beacon, CM_PER_DTU_F, DL_MAX_ANCHORS, DL_POS_RMS_ZERO_CM,
                    DL_TS_FLAG_TX_OFFGRID, DL_TS_FLAG_TX_TS_PRECISE,
                    DL_ZONE_ROLE_REF)
 from clkmodel import AnchorClockSync
+import motion
 from solver import Anchor as SolverAnchor
 from solver import Track as SolveTrack, tdoa_solve_tracked
 from sysmodel import GRID_PERIOD_DTU, MASK40, SLOT_DTU, TdoaWindow
@@ -492,6 +493,9 @@ class SimTag(object):
                                      ref_idx.coord[1], ref_idx.coord[2])]
             toa_dtu = [0.0]
             prior_w = [1.0]
+            # P0-M1: the tracker behind every anchor, so that the drift of
+            # its TDOA window can be read after the solve.
+            anch_trk = [ref_idx]
 
             if ref_is_zoneref:
                 # every value is a difference against the zone reference
@@ -506,6 +510,7 @@ class SimTag(object):
                         continue
                     anchors.append(SolverAnchor(t.rank, t.coord[0], t.coord[1],
                                                 t.coord[2]))
+                    anch_trk.append(t)
                     toa_dtu.append(d)
                     prior_w.append(t.tdoa_win.weight())
                     sig_pairs.append((t.tdoa_win.sigma_cm, t.tdoa_win.n))
@@ -526,6 +531,7 @@ class SimTag(object):
                         continue
                     anchors.append(SolverAnchor(t.rank, t.coord[0], t.coord[1],
                                                 t.coord[2]))
+                    anch_trk.append(t)
                     toa_dtu.append(float(toa_equiv))
                     prior_w.append(1.0)
         else:
@@ -563,6 +569,7 @@ class SimTag(object):
                                      ref_idx.coord[1], ref_idx.coord[2])]
             toa_dtu = [base]
             prior_w = [1.0]
+            anch_trk = [ref_idx]
             for t in group:
                 if t is ref_idx:
                     continue
@@ -573,6 +580,7 @@ class SimTag(object):
                     continue
                 anchors.append(SolverAnchor(t.rank, t.coord[0], t.coord[1],
                                             t.coord[2]))
+                anch_trk.append(t)
                 toa_dtu.append(float(t.last_rx_ts))
                 prior_w.append(1.0)
 
@@ -591,6 +599,63 @@ class SimTag(object):
             info["reason"] = "SOLVE_FAIL_%d" % status
             return None, info
         info["reason"] = "OK"
+
+        # ── P0-M1: motion compensation ──────────────────────────────────
+        #
+        # The TDOA the solver was given is the MEAN of a window of eight
+        # rounds, so it describes the tag as it was 175 ms ago.  A tag on a
+        # robot at 250 cm/s is therefore reported 44 cm behind where it
+        # really is -- a systematic lag that grows with the speed.
+        #
+        # The window carries the drift of each TDOA series (`inc`), and the
+        # drift of a difference of paths is a linear equation in the
+        # velocity of the tag:
+        #
+        #     d(TDOA_k)/dt = (û_k − û_ref) · v
+        #
+        # so with three anchors besides the reference the velocity is
+        # fitted (motion.py) and the position is moved forward:
+        #
+        #     p_report = p_solve + v · age
+        #
+        # The HEIGHT is not moved: the vertical velocity is not observable
+        # from a network whose anchors hang at similar heights, and a wrong
+        # z is worse than a stale one.  Only the windowed path has this
+        # lag, so only that path is compensated.  When the velocity cannot
+        # be fitted, nothing is moved.
+        info["vx_cm_s"] = 0.0
+        info["vy_cm_s"] = 0.0
+        info["motion_age_ms"] = 0.0
+        # The position as the SOLVER returned it (the epoch of the window's
+        # middle) -- kept so that the report can still say how good the
+        # geometry was, separately from the compensation.
+        res["x_cm_solve"] = res["x_cm"]
+        res["y_cm_solve"] = res["y_cm"]
+        res["z_cm_solve"] = res["z_cm"]
+        if use_avg and len(anch_trk) >= motion.MIN_ANCHORS:
+            mv = motion.estimate([a.x_cm for a in anchors],
+                                 [a.y_cm for a in anchors],
+                                 [a.z_cm for a in anchors],
+                                 [t.tdoa_win.inc for t in anch_trk],
+                                 [t.tdoa_win.sigma_cm for t in anch_trk],
+                                 [t.tdoa_win.n for t in anch_trk],
+                                 res["x_cm"], res["y_cm"], res["z_cm"])
+            if mv is not None:
+                age_sum = 0.0
+                age_n = 0
+                for k in range(1, len(anch_trk)):
+                    age_sum += motion.age_ms(anch_trk[k].tdoa_win.n)
+                    age_n += 1
+                if age_n > 0:
+                    age = age_sum / float(age_n)
+                    res["x_cm"] += mv["vx_cm_s"] * age / 1000.0
+                    res["y_cm"] += mv["vy_cm_s"] * age / 1000.0
+                    info["vx_cm_s"] = mv["vx_cm_s"]
+                    info["vy_cm_s"] = mv["vy_cm_s"]
+                    info["motion_age_ms"] = age
+                    info["motion_resid_cm_s"] = mv["resid_cm_s"]
+                    info["motion_n_used"] = mv["n_used"]
+
         info["rms_cm"] = res["rms"]
         info["n_inlier"] = res["n_inlier"]
         info["ref_rank"] = ref_idx.rank

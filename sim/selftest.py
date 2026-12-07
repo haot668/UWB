@@ -18,6 +18,7 @@ Exit code 0 = everything matches.
 """
 
 import io
+import math
 import os
 import re
 import sys
@@ -825,6 +826,87 @@ def run():
         ck.check("solver: an unknown policy is refused", False, "no error")
     except ValueError:
         ck.check("solver: an unknown policy is refused", True, "")
+
+    # --------------------------------------------------------------- #
+    # 11. the motion compensation (R7-M2 / P0-M1)
+    # --------------------------------------------------------------- #
+    # The solver is given the MEAN of a window of eight rounds, so it
+    # describes the tag as it was 175 ms ago.  The window carries the
+    # drift of every TDOA series, and the drift of a difference of paths
+    # is a linear equation in the velocity of the tag:
+    #
+    #     d(TDOA_k)/dt = (û_k − û_ref) · v
+    #
+    # so the velocity can be fitted, and the position moved forward to the
+    # present.  What matters here is BOTH halves: the velocity has to be
+    # found when there is one, and it has to be REFUSED when there is not
+    # (a noise must never move the position).
+    import motion as _motion
+
+    ck.eq("motion: the middle of a window of eight is 3.5 rounds old",
+          _motion.age_rounds(8), 3.5)
+    ck.eq("motion: the middle of a window of eight is 175 ms old",
+          _motion.age_ms(8), 175.0)
+    ck.eq("motion: a window of one sample is not old at all",
+          _motion.age_ms(1), 0.0)
+
+    _net = [(0.0, 0.0, 200.0), (400.0, 0.0, 220.0), (400.0, 300.0, 180.0),
+            (0.0, 300.0, 240.0), (200.0, 150.0, 260.0)]
+    _tx, _ty, _tz = 200.0, 150.0, 60.0
+    _vx, _vy = 250.0, 60.0
+    _ax = [a[0] for a in _net]
+    _ay = [a[1] for a in _net]
+    _az = [a[2] for a in _net]
+    _sig = [5.0] * 5
+    _wn = [8] * 5
+
+    def _drifts(scale):
+        """the exact drift of every TDOA series, in DTU per round"""
+        _out = [0]
+        for _k in range(1, 5):
+            _dxr, _dyr, _dzr = _tx - _ax[0], _ty - _ay[0], _tz - _az[0]
+            _dxk, _dyk, _dzk = _tx - _ax[_k], _ty - _ay[_k], _tz - _az[_k]
+            _lr = math.sqrt(_dxr ** 2 + _dyr ** 2 + _dzr ** 2)
+            _lk = math.sqrt(_dxk ** 2 + _dyk ** 2 + _dzk ** 2)
+            if _lr > 1.0:
+                _dxr, _dyr = _dxr / _lr, _dyr / _lr
+            if _lk > 1.0:
+                _dxk, _dyk = _dxk / _lk, _dyk / _lk
+            _g = (_dxk - _dxr) * _vx + (_dyk - _dyr) * _vy
+            _out.append(int(_g * (_motion.ROUND_MS / 1000.0)
+                            / solver.CM_PER_DTU * scale))
+        return _out
+
+    _mv = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                            _tx, _ty, _tz)
+    ck.check("motion: a moving tag gives a velocity", _mv is not None, "")
+    if _mv is not None:
+        ck.near("motion: the x velocity is recovered", _mv["vx_cm_s"],
+                _vx, 8.0)
+        ck.near("motion: the y velocity is recovered", _mv["vy_cm_s"],
+                _vy, 8.0)
+        ck.eq("motion: four anchors besides the reference are used",
+              _mv["n_used"], 4)
+    ck.check("motion: a standing tag gives NO velocity",
+             _motion.estimate(_ax, _ay, _az, _drifts(0.0), _sig, _wn,
+                              _tx, _ty, _tz) is None, "")
+    ck.check("motion: three anchors give NO velocity",
+             _motion.estimate(_ax[:3], _ay[:3], _az[:3], _drifts(1.0)[:3],
+                              _sig[:3], _wn[:3], _tx, _ty, _tz) is None, "")
+    ck.check("motion: a window of two samples gives NO velocity",
+             _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, [2] * 5,
+                              _tx, _ty, _tz) is None, "")
+
+    # the end-to-end effect: a tag that runs at 2 m/s must be reported
+    # much closer to where it really is than it was before the
+    # compensation (46.3 cm mean error without it).
+    _sim, _rep = scenarios.SCENARIOS["moving_fast2"](duration_ms=8000)
+    _tag = [v for k, v in _rep.items()
+            if isinstance(v, dict) and "err_mean_cm" in v]
+    _err = _tag[0]["err_mean_cm"] if _tag else None
+    ck.check("motion: the 2 m/s tag is reported within 30 cm",
+             _err is not None and _err < 30.0,
+             "err_mean=%s" % _err)
 
     return ck
 

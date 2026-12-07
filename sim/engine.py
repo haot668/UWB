@@ -500,18 +500,23 @@ class Sim(object):
                 # 标签在动时，"此刻的真值"不是解对应的真值：
                 #   err_cm     = 相对此刻（用户实际看到的误差，含滞后）
                 #   err_win_cm = 相对 TDOA 窗口中点（纯几何/噪声误差）
+                # P0-M1: 补偿之后的坐标对应的是"此刻"，所以"扣滞后"的
+                # 误差必须拿**解算器给的**那个坐标（补偿之前）来比，否则
+                # 量出来的就是补偿量本身。
                 gw = self.tag_pos_at(tag.name,
                                      self.now_ms - self.tdoa_window_age_ms())
+                sx = res.get("x_cm_solve", res["x_cm"])
+                sy = res.get("y_cm_solve", res["y_cm"])
+                sz = res.get("z_cm_solve", res["z_cm"])
                 rec["gt_cm"] = (round(gt[0], 1), round(gt[1], 1),
                                 round(gt[2], 1))
                 rec["gt_win_cm"] = (round(gw[0], 1), round(gw[1], 1),
                                     round(gw[2], 1))
                 rec["err_win_cm"] = math.sqrt(
-                    (res["x_cm"] - gw[0]) ** 2 +
-                    (res["y_cm"] - gw[1]) ** 2 +
-                    (res["z_cm"] - gw[2]) ** 2)
-                rec["err_xy_win_cm"] = math.hypot(res["x_cm"] - gw[0],
-                                                  res["y_cm"] - gw[1])
+                    (sx - gw[0]) ** 2 +
+                    (sy - gw[1]) ** 2 +
+                    (sz - gw[2]) ** 2)
+                rec["err_xy_win_cm"] = math.hypot(sx - gw[0], sy - gw[1])
         rec["tdoa"] = self.tag_tdoa_diag(tag)
         self.solutions[tag.name].append(rec)
         self._at(self.now + self.solve_ms * DTU_PER_MS, "solve", tag)

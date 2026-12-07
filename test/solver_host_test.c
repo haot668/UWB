@@ -38,6 +38,7 @@
 
 #include "downlink_protocol.h"
 #include "tdoa_window.h"
+#include "tdoa_motion.h"
 
 #define MAXA  DL_MAX_ANCHORS
 
@@ -1063,6 +1064,122 @@ int main(void)
                "case 25: the mean error of the cold start must be under 50 cm");
         expect(worst < 60.0f,
                "case 25: the worst point of the cold start must be under 60 cm");
+    }
+
+    /* ── case 26: the MOTION ESTIMATOR (R7-M2 / P0-M1) ──────────────────
+     *
+     * The TDOA the solver is given is the MEAN of a window of eight rounds,
+     * so it describes the tag as it was 175 ms ago.  The window carries the
+     * drift of every TDOA series (`inc`), and the drift of a difference of
+     * paths is a linear equation in the velocity of the tag:
+     *
+     *     d(TDOA_k)/dt = (û_k − û_ref) · v
+     *
+     * so the velocity can be fitted -- and then the position moved forward
+     * to the present.
+     *
+     * The check here is on the FIT, with an exactly known velocity: the
+     * estimator has to find the velocity it was given, and it has to
+     * REFUSE to find one where there is nothing to find (a tag that stands
+     * still, a network with too few anchors, a window with too few
+     * samples).  A refusal is as important as an estimate: a noise that
+     * moves the position is worse than a stale position. */
+    {
+        dl_anchor_entry_t net[5];
+        float ax[5], ay[5], az[5];
+        int32_t inc[5];
+        float   sig[5];
+        uint8_t wn[5];
+        dl_motion_t mv;
+        float tx = 200.0f, ty = 150.0f, tz = 60.0f;
+        float vx = 250.0f, vy = 60.0f;
+        int k;
+        int ok;
+
+        net[0] = (dl_anchor_entry_t){ 1,    0,    0, 200 };
+        net[1] = (dl_anchor_entry_t){ 2,  400,    0, 220 };
+        net[2] = (dl_anchor_entry_t){ 3,  400,  300, 180 };
+        net[3] = (dl_anchor_entry_t){ 4,    0,  300, 240 };
+        net[4] = (dl_anchor_entry_t){ 5,  200,  150, 260 };
+
+        for (k = 0; k < 5; k++) {
+            ax[k] = (float)net[k].x_cm;
+            ay[k] = (float)net[k].y_cm;
+            az[k] = (float)net[k].z_cm;
+            sig[k] = 5.0f;                    /* the noise of the series */
+            wn[k]  = 8u;                      /* a full window           */
+            inc[k] = 0;
+        }
+        /* the exact drift of every TDOA series, in DTU per round */
+        for (k = 1; k < 5; k++) {
+            float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+            float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+            float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+            float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+            float g;                         /* cm/s */
+            if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
+            if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
+            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
+            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
+                               / CM_PER_DTU);
+        }
+
+        printf("\n--- case 26: the motion estimator (P0-M1)\n");
+
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        printf("    moving tag:  ok=%d  v=(%.1f, %.1f) cm/s  speed=%.1f"
+               "  resid=%.2f cm/s  sigma=%.1f cm/s  n_used=%u\n",
+               ok, (double)mv.vx_cm_s, (double)mv.vy_cm_s,
+               (double)mv.speed_cm_s, (double)mv.resid_cm_s,
+               (double)mv.sigma_spd, (unsigned)mv.n_used);
+        expect(ok == 1, "case 26: a moving tag must give a velocity");
+        /* The drift is stored as an INTEGER number of DTU, so it carries a
+         * quantisation of half a DTU (0.23 cm per round = 4.7 cm/s) -- the
+         * velocity cannot be recovered better than that. */
+        expect(fabsf(mv.vx_cm_s - vx) < 8.0f,
+               "case 26: the x velocity must be recovered (250 cm/s)");
+        expect(fabsf(mv.vy_cm_s - vy) < 8.0f,
+               "case 26: the y velocity must be recovered (60 cm/s)");
+        expect(mv.n_used == 4u,
+               "case 26: four anchors besides the reference must be used");
+        expect(mv.resid_cm_s < 6.0f,
+               "case 26: an exact fit must have only the quantisation left");
+
+        /* the age of the window: the middle of eight samples is 175 ms old */
+        expect(fabsf(dl_motion_age_rounds(8u) - 3.5f) < 0.001f,
+               "case 26: the middle of a window of eight is 3.5 rounds old");
+        expect(fabsf(dl_motion_age_ms(8u) - 175.0f) < 0.01f,
+               "case 26: the middle of a window of eight is 175 ms old");
+        expect(dl_motion_age_ms(1u) == 0.0f,
+               "case 26: a window of one sample is not old at all");
+
+        /* a tag that stands still: there is nothing to find, and what the
+         * fit returns is noise -- it must be refused */
+        for (k = 0; k < 5; k++) inc[k] = 0;
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        printf("    standing tag: ok=%d\n", ok);
+        expect(ok == 0,
+               "case 26: a standing tag must NOT give a velocity");
+
+        /* a slow drift (10 cm/s) is inside the noise of the drift: it must
+         * be refused as well */
+        for (k = 1; k < 5; k++) inc[k] = 1;
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        printf("    slow drift:   ok=%d\n", ok);
+        expect(ok == 0,
+               "case 26: a drift inside the noise must NOT give a velocity");
+
+        /* too few anchors: three cannot fit two components with any
+         * redundancy */
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 3, tx, ty, tz, &mv);
+        expect(ok == 0,
+               "case 26: three anchors must NOT give a velocity");
+
+        /* a window that is not full has no trustworthy drift */
+        for (k = 0; k < 5; k++) wn[k] = 2u;
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        expect(ok == 0,
+               "case 26: a window of two samples must NOT give a velocity");
     }
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
