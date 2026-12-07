@@ -14,7 +14,12 @@ import math
 from proto import CM_PER_DTU_F, DL_MAX_ANCHORS
 
 # --- constants copied from tdoa_solver.c ------------------------------------
-MAX_ITER = 12
+# R7-M2 / P0-A: the iteration budget.  12 was enough for a WARM start (the
+# previous solution is a few centimetres away) and far too few for a COLD
+# one: the iteration starts at the centroid of the anchors and converges
+# LINEARLY, so it needs roughly 20 iterations to cross a room.  The budget
+# only matters when the iteration does NOT settle.
+MAX_ITER = 24
 CONV_THRESH = 0.10
 CONV_DIFF_THRESH = 0.02
 SING_THRESH = 1e-6
@@ -31,6 +36,10 @@ COPLANAR_DZ_CM = 10.0      # DL_TDOA_COPLANAR_DZ_CM
 COND_MAX = 1000.0          # DL_TDOA_COND_MAX
 STEP_MAX_CM = 30.0         # DL_TDOA_STEP_MAX_CM
 BACKTRACKS = 6             # DL_TDOA_BACKTRACKS
+# R7-M2 / P0-A: the CEILING of the trust region.  STEP_MAX_CM alone makes a
+# cold start physically impossible (30 cm x 12 iterations = 3.6 m of
+# travel), so the region grows with the step that was actually taken.
+TRUST_MAX_CM = 1000.0      # DL_TDOA_TRUST_MAX_CM
 GAIN_SQ = 0.6              # DL_TDOA_3D_GAIN_SQ
 # R7-M2 / P1-A: the height's uncertainty.  SIGMA_TDOA_CM is the nominal
 # noise of one TDOA measurement -- the yardstick the CRLB needs; the
@@ -362,6 +371,38 @@ def _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z):
     }
 
 
+def _cap_step(delta, dim, trust):
+    """The TRUST REGION: a step may not be longer than its radius.
+
+    R7-M2 / P1-B: the cap is applied to the HORIZONTAL branch as well.
+    The horizontal step has no weak vertical direction to blame, but a COLD
+    START is a long way from the tag, and the first Gauss-Newton step out
+    of the centroid of the anchors can be metres long.
+    """
+    ln = math.sqrt(sum(d * d for d in delta[:dim]))
+    if ln > trust and ln > 0.0:
+        sc = trust / ln
+        delta = [d * sc for d in delta]
+    return delta
+
+
+def _trust_grow(trust, used):
+    """The trust region follows the step that was taken.
+
+    R7-M2 / P0-A: a FIXED radius of 30 cm makes a cold start physically
+    impossible -- the iteration begins at the centroid of the anchors, which
+    can be 20 m away, and 30 cm x 12 iterations is 3.6 m of travel.  So the
+    region grows with the step that was actually taken; near the solution
+    the steps are short and the region shrinks back on its own.  The line
+    search is what keeps the growing region honest.
+    """
+    if used * 2.0 > trust:
+        trust = used * 2.0
+    if trust > TRUST_MAX_CM:
+        trust = TRUST_MAX_CM
+    return trust
+
+
 def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
     """One Gauss-Newton run.  Returns None on a singular/ill-conditioned fit.
 
@@ -385,6 +426,11 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
     # the iteration stopped because it had nothing left to do.
     last_step = 0.0
     settled = False
+    # R7-M2 / P0-A: the radius of the trust region.  It starts at
+    # STEP_MAX_CM and grows with the step that was actually taken, so that
+    # a cold start can cross the room; near the solution the steps are
+    # short and it shrinks back on its own.
+    trust = STEP_MAX_CM
 
     for it in range(MAX_ITER):
         ev = _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z)
@@ -440,9 +486,45 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             dy = (H2[0][0] * g2[1] - g2[0] * H2[1][0]) * inv
             dx *= damp
             dy *= damp
-            x += dx
-            y += dy
-            last_step = math.sqrt(dx * dx + dy * dy)
+
+            # R7-M2 / P1-B: the horizontal branch gets the SAME trust region
+            # as the 3D one.  Until now only the 3D branch had it, so a cold
+            # start in the horizontal plane could take a step that was metres
+            # long -- and the far corner of a grid was hundreds of
+            # centimetres off because of it.
+            #
+            # The line search (the shared helper) is applied ONLY when the
+            # cap actually shortened the step: that is, when the iteration
+            # is far away and the model wants a big move.  A short step (the
+            # iteration is near the minimum) is taken as it is -- the line
+            # search would only slow the convergence down, and the measured
+            # cost of doing so was a worse tail in the scenarios with
+            # inconsistent data (the clock-drift scenario lost 4 % of its
+            # RMS error and 14 % of its worst error that way).
+            raw_len = math.sqrt(dx * dx + dy * dy)
+            delta = _cap_step([dx, dy, 0.0], 2, trust)
+            truncated = raw_len > trust
+
+            if not last_step_singular and truncated:
+                # backtracking: the step is only taken if it improves the fit
+                step_ok = False
+                for _bt in range(BACKTRACKS):
+                    trial = _gn_eval(anchors, tdoa_cm, n, prior_w, weight,
+                                     x + delta[0], y + delta[1], z + delta[2])
+                    if trial["w_rms"] <= w_rms:
+                        step_ok = True
+                        break
+                    delta = [d * 0.5 for d in delta]
+                if not step_ok:
+                    # no step improves the fit -- the iteration is at a local
+                    # minimum and must not wander off it
+                    settled = True
+                    break
+
+            x += delta[0]
+            y += delta[1]
+            last_step = math.sqrt(delta[0] ** 2 + delta[1] ** 2)
+            trust = _trust_grow(trust, last_step)
             if last_step < CONV_THRESH:
                 settled = True
                 break
@@ -452,12 +534,10 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
                 return None
             delta = [d * damp for d in delta]
 
-            # trust region: a step may not carry the tag further than
-            # STEP_MAX_CM in one go
-            ln = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
-            if ln > STEP_MAX_CM and ln > 0.0:
-                sc = STEP_MAX_CM / ln
-                delta = [d * sc for d in delta]
+            # trust region: a step may not carry the tag further than the
+            # radius of the region (which grows with the step that was
+            # actually taken -- R7-M2 / P0-A)
+            delta = _cap_step(delta, 3, trust)
 
             # backtracking: the step is only taken if it improves the fit
             step_ok = False
@@ -478,6 +558,7 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             y += delta[1]
             z += delta[2]
             last_step = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
+            trust = _trust_grow(trust, last_step)
             if last_step < CONV_THRESH:
                 settled = True
                 break

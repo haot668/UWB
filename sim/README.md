@@ -5,7 +5,7 @@
 > 重要：本模拟器**是一个独立的 Python 工具**，不改固件的运行时行为；它通过**直接解析固件头文件**来保持常量与位置不漂移，并通过 `--selftest` / `--parity` 报警漂移。
 > 但**固件改了算法，模拟器不会自动跟着变**——`sim/solver.py` 等是手工移植，必须同步改（见 §7.4）。R7-M 那次改造就同步了 `solver.py`，并加了两道回归防线。
 >
-> 现在有三道防线：`--parity` 的 **67 个常量比对**、`--parity` 里的 **15 条算法级规则**（读固件 C 源码核对分支与判据）、
+> 现在有三道防线：`--parity` 的 **73 个常量比对**、`--parity` 里的 **16 条算法级规则**（读固件 C 源码核对分支与判据）、
 > 以及 `--regress` 的 **回归基线**（改动前后指标自动对比，见 §7.5）。
 >
 > **求解策略默认 = 固件策略**：模拟器默认跑 `r7m2`（**R7-M2 / P1-A**：3D 解的接受判据是**高度的 CRLB σ_z**，
@@ -23,7 +23,7 @@ cd D:\Work\UWB_project\UWB_V0.0.1\sim
 $env:PYTHONIOENCODING="utf-8"
 
 python run.py --list          # 列出全部场景
-python run.py --selftest      # 128 项一致性自检（推荐先跑这个）
+python run.py --selftest      # 177 项一致性自检（推荐先跑这个）
 python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
 python run.py --scenario nominal --duration 8000
 python run.py --all --duration 8000
@@ -42,12 +42,14 @@ Web UI 双击 `run_ui.bat` 启动（它会依次找 PATH 上的 `python` / `py -
 
 Web UI（`run_ui.bat` / `python ui_server.py --port 8765`）的统计区除了原有的
 「误差均值 / 最大误差 / RMSE / 降级率 / 解算帧数 / 位置模式」外，R7-M3 起新增两个
-**高度质量**指标，用来直接观察 P0-M3（迟滞 + z 保持）是否真的生效：
+**高度质量**指标（R7-M4 起再加一个**窗口质量**指标），用来直接观察 P0-M3（迟滞 + z 保持）
+与 P0-M4（3σ 门限锁死修复）是否真的生效：
 
 | 面板 | 含义 | 正常值 | 说明 |
 |---|---|---|---|
 | **高度来源 测/持/参** | 本次运行的每一帧里，高度分别有多少帧是「本帧测到」「保持上一次测到的」「锚点平面参考值」 | 测 100 %（静止场景） | 出现「持」说明这一帧高度不可测，标签保持住了上一次的高度；出现「参」说明这个网络**从未测到过**高度（此时只能是锚点平面参考值） |
 | **帧间 z 跳变** | 相邻两帧发布高度的最大差值（cm），括号内是发布的**位置模式翻转次数** | 静止场景 < 15 cm、翻转 0 次 | 跳变大 = 高度在抖；翻转次数 > 0 = 2D/3D 模式还在来回切（迟滞没起作用）。R7-M3 之前 `nominal` 是 148.6 cm / 翻转 2 次，现在 8.7 cm / 0 次 |
+| **窗口野值拒绝** | TDOA 窗口的 3σ 门限挡掉的样本数，右边是**当前连续拒绝的轮数** | 静止场景 0 次 | 拒绝次数多 = 测量在跳（配错帧 / 多径）；**连续拒绝轮数是最重要的那个数**——它一旦停在 2 就说明门限已经"放弃"并强制把样本收进了窗口（否则窗口会锁死，位置卡在几秒前） |
 
 要点：**高度来源里出现「持」是正常的、不是 bug**——它正是 P0-M3 要的行为
 （测不到高度时不要把 z 钉回锚点平面，否则会出现上百厘米的矩形跳变）。
@@ -72,10 +74,10 @@ Web UI（`run_ui.bat` / `python ui_server.py --port 8765`）的统计区除了�
 | `sysmodel.py` | `shared/fusion_anchor/fusion_anchor.c:492`、`:504`、`:1294`、`shared/shared_data/tdoa_window.h` | 基站行为：调度网格对齐、DX_TIME 截断、slot 分配、tx_err、DS-TWR |
 | `tagmodel.py` | `shared/fusion_tag/fusion_tag.c:954`、`:1072`、`:2335` | 标签行为：接收判定、slot 补偿 TDOA（`n_sel >= 3`）、原始回退解算 |
 | `engine.py` | （无对应，原创） | 离散事件引擎：独立时钟基准、时滞、传播延迟、链路遮挡、噪声 |
-| `scenarios.py` | （无对应） | 18 个部署场景（含 NLOS 遮挡、移动标签、混合高度 4 锚点） |
+| `scenarios.py` | （无对应） | 19 个部署场景（含 NLOS 遮挡、移动标签、混合高度 4 锚点） |
 | `decompose.py` | （无对应） | TDOA 误差预算分解（闭合性验证） |
 | `parity.py` | （无对应） | 自动扫描固件 C 源码的 `#define`，逐项比对 Python 端手写常量，输出 OK / DRIFT / MISSING |
-| `algo_rules.py` | （无对应） | **算法级 parity**：从固件 C 源码里核对 15 条行为规则（判定分支、门限、模式编号、窗口参数）。固件改了判据而 Python 没跟上会直接报 DRIFT |
+| `algo_rules.py` | （无对应） | **算法级 parity**：从固件 C 源码里核对 16 条行为规则（判定分支、门限、模式编号、窗口参数）。固件改了判据而 Python 没跟上会直接报 DRIFT |
 | `baseline.py` | （无对应） | **回归基线**：采集各场景指标 → `baseline.json` → 与基线逐项对比，标出 better / unchanged / worse |
 | `run.py` / `selftest.py` | （无对应） | CLI 入口 / 一致性自检 |
 
@@ -120,41 +122,53 @@ A = rate·(D_m - D_r) - slot_m·slot_eff_m + slot_r·slot_eff_r     → 时钟/�
 B = tx_err_r - tx_err_m                                                     → 发送时刻项
 ```
 
-并且必须满足 `meas - (A+B) ≈ 0`。当前全部 18 个场景的残差均在 **±0.4 DTU** 以内，拟合 slope ≈ 1.0000，说明模型自洽，不是“凑出来的”。
+并且必须满足 `meas - (A+B) ≈ 0`。当前全部 19 个场景的残差均在 **±0.4 DTU** 以内，拟合 slope ≈ 1.0000，说明模型自洽，不是“凑出来的”。
 
 ---
 
 ## 4. 场景覆盖范围
 
-| 场景 | 说明 | 实测结果（`--duration 8000`，R7-M 之后） |
+| 场景 | 说明 | 实测结果（`--duration 8000`，当前基线：R7-M2 / P0-M4 / P0-A + P1-B 之后） |
 |---|---|---|
-| `nominal` | 5 基站、不同高度、正常 | err_mean 12.7 cm，rmse 31.6 cm；3D:137 / 2D 降级 5 |
-| `nominal8` | 8 基站满载 | err_mean 38.2 cm，rmse 72.2 cm；3D:112 / 2D 30 |
+| `nominal` | 5 基站、不同高度、正常 | err_mean 7.2 cm，rmse 9.9 cm，降级率 3.5 % |
+| `nominal8` | 8 基站满载 | err_mean 23.1 cm，rmse 53.3 cm，降级率 12.7 % |
 | `flat4` | 4 基站共面 | 100% `2D-coplanar`（z 不可观测），rmse 141.1 cm |
-| `four_mixed` | 4 基站挂**不同高度** | err_mean 47.3 cm，rmse 68.7 cm，旧 2D 降级是 150.9 cm（**−54.5 %**）；3D:121 / 2D 21 |
-| `drift` | 各基站 ppm 不同 | 100% `2D-few`（锚点不够），rmse 160.2 cm |
-| `noisy` | 噪声增大（20 cm 高斯） | err_mean 86.1 cm，rmse 96.0 cm；3D:126 / 2D 16 |
-| `txjitter` | TX 抖动 step=120（真实 ±600 DTU ≈ 28 cm，病态） | err_mean 293.2 cm，rmse 345.2 cm，err_max 1310 cm；3D:42 / 2D 98 |
-| `txjitter_mid` | TX 抖动 step=12 | err_mean 82.2 cm，rmse 102.6 cm；3D:100 / 2D 42 |
-| `one_down` | 1 个基站下线 | err_mean 91.2 cm，rmse 122.5 cm（旧 2D 降级是 172.1 cm，**−29 %**） |
-| `two_down` | 2 个基站下线 | 100% `2D-few`（只剩 2 个锚点），rmse 182.2 cm |
+| `four_mixed` | 4 基站挂**不同高度** | err_mean 39.5 cm，rmse 62.0 cm，降级率 12.0 %（旧 2D 降级是 150.9 cm，**−54.5 %**） |
+| `drift` | 各基站 ppm 不同 | err_mean 33.0 cm，rmse 67.0 cm，降级率 17.1 %（R7-M 时代是 100 % `2D-few`、rmse 160.2 cm） |
+| `noisy` | 噪声增大（20 cm 高斯） | err_mean 32.6 cm，rmse 37.8 cm，降级率 12.7 % |
+| `txjitter` | TX 抖动 step=120（真实 ±600 DTU ≈ 28 cm，病态） | err_mean 165.0 cm，rmse 196.0 cm，err_max 729.6 cm，降级率 60.3 % |
+| `txjitter_mid` | TX 抖动 step=12 | err_mean 30.4 cm，rmse 42.4 cm，降级率 5.6 % |
+| `one_down` | 1 个基站下线 | err_mean 15.6 cm，rmse 18.8 cm，降级率 50.0 %（旧 2D 降级是 172.1 cm，**−29 %**） |
+| `two_down` | 2 个基站下线 | 100% `2D-few`（只剩 2 个锚点），rmse 182.4 cm |
 | `net_not_ready` | 网络未建成 | solved=0（正确拒绝解算） |
-| `unidirectional` | 单向链路 | err_mean 11.3 cm，rmse 25.8 cm（旧 2D 降级是 162.3 cm，**−84 %**） |
+| `unidirectional` | 单向链路 | err_mean 7.9 cm，rmse 11.1 cm，降级率 2.1 %（旧 2D 降级是 162.3 cm，**−84 %**） |
 | `no_twr_corr` | 无 TWR 时钟校正 | solved=0（无法 slot 补偿） |
 | `wrong_coords` | 基站坐标配错 | solved=0（不发布坐标） |
-| `tag_out_of_reach` | 标签超出基站区域 | 100% `2D-few`，rmse 142.6 cm |
-| `nlos_bias` | NLOS：tag0→321 附加 45 cm、→633 附加 30 cm | err_mean 132.8 cm，rmse 133.6 cm，3D:142 —— **多径是"有偏"而非"抖动"，无法被窗口平均掉** |
-| `moving_tag` | 标签以 1.06 m/s 走动 | err_mean 100.2 cm，rmse 116.1 cm，3D:142 —— **TDOA 窗口滞后 175 ms + 3σ 门限锁死** |
-| `moving_fast` | 标签以 2.57 m/s 快走 | err_mean 186.6 cm，rmse 195.7 cm —— 窗口彻底锁死，解算卡在旧位置 |
+| `tag_out_of_reach` | 标签超出基站区域 | 100% `2D-few`，rmse 142.5 cm |
+| `nlos_bias` | NLOS：tag0→321 附加 45 cm、→633 附加 30 cm | err_mean 124.8 cm，rmse 125.1 cm，3D:142 —— **多径是"有偏"而非"抖动"，无法被窗口平均掉** |
+| `moving_tag` | 标签以 1.06 m/s 走动 | err_mean 26.2 cm，rmse 26.7 cm ✅ —— **P0-M4 修好 3σ 门限锁死后**，剩下的 175 ms 窗口滞后交给 P0-M1 |
+| `moving_fast2` | 标签以 **2.00 m/s** 快走（奔跑） | **R7-M4 新增的场景**：err_mean **46.3 cm**，rmse 48.2 cm，3D:142 —— 与 `moving_fast` 同方向，误差差异只来自速度本身 |
+| `moving_fast` | 标签以 2.57 m/s 快走 | err_mean 59.8 cm，rmse 61.8 cm —— 门限不再锁死，剩余误差是**上报滞后**（窗口中点老 175 ms），归 P0-M1 |
 
-> 三个新场景（`nlos_bias` / `moving_tag` / `moving_fast`）在第 5.5、5.6 节展开。
+> 四个新场景（`nlos_bias` / `moving_tag` / `moving_fast2` / `moving_fast`）在第 5.5、5.6 节展开。
 > `four_mixed` 是 R7-M 新增的场景：4 个锚点挂在不同高度，是旧规则（`n < 5` 强制 2D）
 > 直接扔掉的网络。
 >
-> **R7-M2 之后只有 `four_mixed` 变了**（3D 判据从 `cond3` 换成 `σ_z`）：err_mean 80.7 → 47.3 cm、
+> **R7-M2 之后 `four_mixed` 变了**（3D 判据从 `cond3` 换成 `σ_z`）：err_mean 80.7 → 47.3 cm、
 > rmse 105.7 → 68.7 cm、2D 降级 47.9 % → 14.8 %；代价是 3D 解的平均误差 16.0 → 29.1 cm
 > （σ_z 不再把病态解踢回 2D，而是保留 3D 解、只把「高度是实测的」这个标志撤掉，
 > 于是 3D 这一栏里多了一批高度不可信但 xy 正确的解）。其余 17 个场景逐指标完全不变 —— 见 §7.6。
+>
+> **再往后两轮，变化就不止一个场景了**：
+> * **R7-M4 / P0-M4（3σ 门限锁死）**：`moving_tag` 99.9 → 26.4 cm、`moving_fast` 176.6 → 59.7 cm、
+>   `drift` 160.2 → 33.2 cm（锚点从"长期被拒"变成"偶尔被拒"）；
+> * **R7-M2 / P0-A + P1-B（冷启动信任域）**：上表里的数字是**这之后**重建的基线。
+>   冷启动从锚点质心起步，固定的 30 cm 步长上限 × 12 次迭代只够走 3.6 m，
+>   走不到标签所在的角落；改成"信任域随实际步长长大"（天花板 `DL_TDOA_TRUST_MAX_CM` = 1000 cm）
+>   + 迭代预算 24 次 + 水平分支共用同一套上限与回溯之后，7 m 网格上的首帧误差
+>   平均 123.6 → 19.4 cm、最差 422.4 → 52.8 cm、远角 328.8 → 21.1 cm。
+>   代价是**信任域长大本身**：拿旧基线比，`one_down` 降级率 46.5 → 50.0 %、
+>   `txjitter` 的 err_max 683.7 → 729.6 cm、降级率 55.6 → 60.3 %（见 §7.6）。
 
 ---
 
@@ -207,13 +221,13 @@ TX 抖动增大 → TDOA 野值 → 冠实过滤 → `n_valid` 下降 → 降级
 **结论**：均值型滤波（窗口）只能压随机抖动，压不掉确定性偏置。要处理 NLOS 必须引入
 **按锚点对（anchor pair）** 的偏差建模或 NLOS 检出（残差一致性检验），而不是靠加窗口长度。
 
-### 5.6 移动标签：TDOA 窗口的 3σ 门限会「永久锁死」
+### 5.6 移动标签：TDOA 窗口的 3σ 门限会「永久锁死」　【R7-M4 / P0-M4 已修复】
 
-固件 `shared/shared_data/tdoa_window.h` 的 `dl_tdoa_win_push()` 是这样写的：
+固件 `shared/shared_data/tdoa_window.h` 的 `dl_tdoa_win_push()` 原来是**这样**写的：
 
 ```
 pred = hist[head-1] + inc
-if |x - pred| > 3σ:   →  拒绝（rej++），不更新 hist
+if |x - pred| > 3σ:   →  拒绝（rej++），不更新 hist，也不更新 inc
 else:                  →  hist[head] = x, mean/inc 更新
 ```
 
@@ -237,11 +251,57 @@ else:                  →  hist[head] = x, mean/inc 更新
 > 附带说明：固件该头文件的注释里本来就写了 *"the tag does move (it rides on a robot)"*，
 > 说明厂商考虑过移动标签，但 3σ 门限的恢复路径没做。
 
-**改进建议**（三选一或组合）：
+#### R7-M4 / P0-M4 的实测与修复
 
-* `inc` 超过一个门限时间窗未更新时，**强制重置窗口**（清空 hist，重新起样本）
-* 门限用 `σ` 的**上包络**而非瞬时值，或对 `inc` 单独做限幅/EMA
-* 检测到连续拒绝达 `SIGMA_MIN_SAMPLES` 次时，把该 anchor 标记为"跟踪丢失"，降权而非死等
+**逐帧实测证明根因就是这一条**（不是原先猜测的"各基站历元不一致"）：
+在 `moving_fast` 场景里，锚点 321 的 TDOA 窗口**从 cycle 12 起就再也不更新**
+（`hist=[-405,-403,-417,-399,-399,-400,-377,-362]`，`rej=134`），窗口一直冻结在
+几百毫秒前的旧序列上 → 解算出的坐标对应标签几秒前的位置 → err_mean 176.6 cm。
+同一帧的 TDOA 本身误差只有 ±8 cm（几何是一致的），**错的是窗口冻结**。
+
+**已落地的修复**（固件 `tdoa_window.h` 与 `sim/sysmodel.py` **同步**改）：
+
+| 常量 | 值 | 作用 |
+|---|---|---|
+| `DL_TDOA_INC_ADAPT_K` | 0.25 | **漂移估计跟着被拒的样本走**：`inc += (x - pred) × 0.25`。标签改变了运动状态就被"跟上"，而不是被"辩论" |
+| `DL_TDOA_REJ_STREAK_MAX` | 2 | **连拒 2 次之后样本强制收进窗口**：一个连着拒绝一切的窗口对当前运动一无所知，**陈旧的窗口比一个野值更糟** |
+
+结构体多了一个 `uint8_t rej_streak`（连续拒绝计数，接受一次就清零）；
+`dl_tdoa_win_clear()` 一并清零。
+
+**实测**（`run.py --regress --duration 8000`，19 场景，与 R7-M3 基线对比）：
+
+| 场景 | R7-M3 | R7-M4 |
+|---|---|---|
+| `moving_tag` | 99.9 cm | **26.4 cm**（验收 < 30 cm ✅） |
+| `moving_fast2` | （R7-M3 无此场景） | **46.3 cm**（2.00 m/s 档，验收 < 50 cm ✅） |
+| `moving_fast` | 176.6 cm | **59.7 cm**（验收 < 50 cm，未达标） |
+| `drift` | 160.2 cm | **33.2 cm** |
+| `noisy` | 63.0 cm | **32.6 cm** |
+| `four_mixed` | 47.3 cm | **39.5 cm** |
+| `txjitter` | 243.5 cm | **179.5 cm** |
+| `nominal` | 8.0 cm | 7.2 cm（降级率仍是 3.5 %） |
+
+**三档移动速度的误差对照**（同一走位方向，误差差异**只来自速度**）：
+
+| 场景 | 速度 | err_mean |
+|---|---|---|
+| `moving_tag` | 1.06 m/s | 26.4 cm |
+| `moving_fast2` | **2.00 m/s** | **46.3 cm** |
+| `moving_fast` | 2.57 m/s | 59.7 cm |
+
+误差随速度**近似线性**增长 —— 这正是"上报滞后"主导的典型特征：滞后量 ≈ v × 175 ms。
+
+`moving_fast` 剩下的误差构成：几何残差 29.3 cm + **上报滞后约 30~44 cm**
+（窗口中点比"现在"老 175 ms，250 cm/s × 0.175 s ≈ 44 cm）。
+也就是说**剩下的主要矛盾已经不是门限，而是"上报的是 175 ms 之前的位置"**——
+要再压到 50 cm 以内必须做 **历元对齐 + 速度外推（P0-M1）**。
+
+**试过但更差的方案**（记录下来，免得再走一遍）：
+
+* 只"连拒就清空重建"窗口 → `nominal` 的降级率从 3.5 % 涨到 10.6 %
+* 用"最后一个差分"做预测 → `nominal` 降级率涨到 20 %+
+* 只放宽门限、不加连续计数 → `moving_fast` 降级率 13.6 %
 
 ### 5.7 2D/3D 的切换是「刀锋」式的　【R7-M 已重新设计判据】
 
@@ -288,6 +348,7 @@ else:                  →  hist[head] = x, mean/inc 更新
 > （旧的 `cond3` 策略 vs 新的 `sigma_z` 策略）。
 > 仿真器里两套判据都留着：`solver.POLICY_GATE = {"legacy": "none", "r7m": "cond3", "r7m2": "sigma_z"}`，
 > 默认策略 `FIRMWARE_POLICY = "r7m2"`（与固件一致），`"r7m"` 保留作回归对照。
+
 > **R7-M2 / P0-B：绝对残差门限。** 残差原先只有"锚点间最大距离"那么松的上界（米级），
 > 于是残差 142 cm 的假 3D 解能通过全部门限，只靠增益检验**偶然**拦下。
 > 现在 3D 候选必须满足 `rms ≤ max(30 cm, 3·σ_model)`，门限在 `solve_attempt` 里生效，
@@ -397,7 +458,7 @@ better: 4   unchanged: 11   worse: 0
 **发布的模式是"状态的模式"**：宽限期内（状态还没翻转）3D 被拒的那一帧仍按 3D
 上报——单帧降级是噪声，不是几何。
 
-**实测（`python run.py --regress --duration 8000`，18 场景）：变好 24 / 不变 67 / 变差 0**。
+**实测（`python run.py --regress --duration 8000`，P0-M3 落地当时的 18 个场景）：变好 24 / 不变 67 / 变差 0**。
 帧间 z 跳变：`nominal` 148.6 → **8.7 cm**、`one_down` 187.6 → **12.9 cm**、
 `moving_fast` 82.0 → **19.5 cm**；发布的 mode 翻转：`nominal` **2 → 0 次**。
 
@@ -430,7 +491,7 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 |---|---|---|
 | **协议头文件常量**（`downlink_protocol.h` / `shared_defines.h`）：帧长度、字段偏移、DTU 换算、栅格周期、槽长 | ✅ **会自动跟** | `proto.py` 在 import 时**直接解析 C 头文件**，不硬编码 |
 | **求解器/窗口/标签/时钟的行为常量**（阈值、窗口长度、门限 K 等） | ⚠️ **需要同步一次** | 这些是 Python 手工移植，但 `run.py --parity` 会**自动比对并报 DRIFT** |
-| **求解器/标签/时钟的算法逻辑**（改判定分支、改迭代、改流程） | ❌ **不会自动跟** | Python 是**手工逐行移植**，C 改了 Python 不会变。**但 `--parity` 现在有 15 条算法级规则**会读 C 源码核对关键分支/判据（见 §7.2） |
+| **求解器/标签/时钟的算法逻辑**（改判定分支、改迭代、改流程） | ❌ **不会自动跟** | Python 是**手工逐行移植**，C 改了 Python 不会变。**但 `--parity` 现在有 16 条算法级规则**会读 C 源码核对关键分支/判据（见 §7.2） |
 | **3D 解的接受判据**（条件数 vs σ_z 门限） | ✅ **默认跟固件** | 模拟器默认策略 `r7m2` = 固件的 `σ_z` 门限（40 cm）；旧判据（`r7m` / cond3）可用 `--compare-gates` 对比（见 §7.6） |
 | **无线物理层**（CFO 估计器、SPI 延迟、多径自相关） | ❌ 本来就没建模 | 模拟器用的是**自造的**高斯/常数模型 |
 | **上层业务**（UART/AT 指令、网关协议、上位机） | ❌ 不在仿真范围 | 模拟器只跑到"解算出的坐标"这一层 |
@@ -453,19 +514,19 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
   [MISSING] sysmodel.TX_DELAY_SAMPLES            C constant TX_DELAY_SAMPLES not found in ...
 ```
 
-当前覆盖 **67 个常量**：
+当前覆盖 **73 个常量**：
 
 | 来源文件 | 常量个数 |
 |---|---|
 | `shared/downlink/tdoa_solver.c` | 13 |
-| `shared/shared_data/tdoa_window.h` | 5 |
+| `shared/shared_data/tdoa_window.h` | 7 |
 | `shared/shared_data/clock_sync.h` | 17 |
 | `shared/fusion_tag/fusion_tag.c` | 8 |
 | `shared/fusion_anchor/fusion_anchor.c` | 7 |
-| `shared/shared_data/downlink_protocol.h` | 11 |
+| `shared/shared_data/downlink_protocol.h` | 17 |
 | `shared/shared_data/shared_defines.h` | 4 |
 
-**除了常量，`--parity` 还有 15 条「算法级」规则**（`sim/algo_rules.py`）。它们不做数值比对，而是
+**除了常量，`--parity` 还有 16 条「算法级」规则**（`sim/algo_rules.py`）。它们不做数值比对，而是
 **直接读固件 C 源码**，检查 Python 移植所依赖的关键实现是否还在、行为是否一致：
 
 | 规则 | 检查什么 |
@@ -477,14 +538,16 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 | 残差 / 模式编号 / `z_info` / 旧 `n<5` 规则已删（4 条） | 固件上报字段的含义一致，旧强制 2D 规则确实删干净 |
 | 三重守卫 | 降级守卫的判定顺序与固件一致 |
 | 窗口门限 / 算术 / 权重 / 溢出（4 条） | 8 样本、σ 下限 3 cm、σ 上限 100 cm、K=3、σ 最小样本 3、累加溢出保护 |
+| **窗口门限不会锁死**（R7-M4） | 3σ 门限拒绝样本之后漂移必须自适应、连拒 `DL_TDOA_REJ_STREAK_MAX` 次后必须强制收样——**这条规则专门盯住「门限把自己锁死」这个失效模式** |
 | **3D 接受判据与固件一致** | 固件用 `cond3 > DL_TDOA_COND_MAX` 还是 `σ_z > DL_TDOA_SIGMA_Z_MAX_CM`？**模拟器默认策略必须与之一致** |
+| **冷启动信任域与上限一致**（R7-M2 / P0-A + P1-B） | 固件里信任域**会长大**（`gn_trust_grow`）、有天花板（`DL_TDOA_TRUST_MAX_CM`）、水平分支也有步长上限与**条件**回溯——且 Python 端的"长大"规则与固件同形 |
 
 > 最后一条是这一轮加的最关键的一条：**固件改了 3D 接受判据，模拟器没跟上会直接报 DRIFT**，
 > 而不是「模拟器悄悄给出与板子不同的结论」。
 >
 > 当前状态：固件用 `σ_z`（`DL_TDOA_SIGMA_Z_MAX_CM`），模拟器默认策略 = `r7m2` —— **一致**。
 
-`run.py --selftest` **已经把 parity 作为其中一项检查**（共 128 项，其中包含 67 个常量 + 15 条算法规则），所以：
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 177 项，其中包含 73 个常量 + 16 条算法规则），所以：
 
 > **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
 > 告诉你哪个常量、从哪个文件、改成了多少。**
@@ -543,7 +606,7 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 ```
 改固件 C  →  run.py --selftest   （常量漂移会报出来）
           →  同步改对应 Python 文件（算法逻辑）
-          →  run.py --all         （看 18 个场景的指标变化）
+          →  run.py --all         （看 19 个场景的指标变化）
           →  run.py --regress      （与基线自动对比，worse>0 就报警）
           →  run.py --shadow --all（改动求解器时：看新旧策略的 RMSE 对比）
           →  run_ui.bat           （UI 上看动画确认）
@@ -556,7 +619,7 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 改了固件之后，怎么**自动**知道「误差是变好了还是变坏了」？用回归基线。
 
 ```powershell
-& $py run.py --baseline --duration 8000                        # 把 18 个场景的指标写进 sim/baseline.json
+& $py run.py --baseline --duration 8000                        # 把 19 个场景的指标写进 sim/baseline.json
 & $py run.py --regress  --duration 8000                        # 重跑一遍，与基线逐项对比
 & $py run.py --regress  --duration 8000 --tol 3                # 更严格的容差（默认 5 %）
 & $py run.py --regress  --duration 8000 --baseline-file my.json # 对比另一份基线
@@ -567,14 +630,14 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 
 对比结果分三类：**better**（显著变好）、**unchanged**（落在 `--tol` 容差带内）、**worse**（显著变坏）。
 
-**`--regress` 只要出现 `worse > 0` 就以非零退出码结束**（CI 里可以直接用）。当前基线（**R7-M3：σ_z 判据 + 高度迟滞 / z 保持**落地后重建，
-默认策略 `r7m2`）下：
+**`--regress` 只要出现 `worse > 0` 就以非零退出码结束**（CI 里可以直接用）。当前基线（**R7-M4：σ_z 判据 + 高度迟滞 / z 保持 + 3σ 门限锁死修复，
+以及 R7-M2 / P0-A + P1-B：冷启动信任域**落地后重建，默认策略 `r7m2`）下：
 
 ```
-better: 0   unchanged: 91   worse: 0
+better: 0   unchanged: 99   worse: 0
 ```
 
-> 基线是**按固件当前行为（R7-M3 的 σ_z 判据 + 高度迟滞 / z 保持）**重建的。所以「固件改了、模拟器没同步」这种情况一定会被报成 worse ——
+> 基线是**按固件当前行为（σ_z 判据 + 高度迟滞 / z 保持 + 3σ 门限锁死修复 + 冷启动信任域）**重建的。所以「固件改了、模拟器没同步」这种情况一定会被报成 worse ——
 > 这正是它要的效果。正确流程是：改固件 → 同步改 `sim/` → `--baseline` 刷新基线 → `--regress` 确认无 worse。
 
 ### 7.6 判据对比：`--compare-gates`（门限决策工具）
@@ -620,19 +683,21 @@ better: 0   unchanged: 91   worse: 0
 > **默认策略恒等于固件策略**：`sim/solver.py` 的 `solver.FIRMWARE_POLICY = "r7m2"`，
 > 即 **σ_z 判据始终是默认**；`r7m`（cond3）只是 `--compare-gates` 的对照侧。
 >
-> 下一批待办是 **P0-M1（运动补偿）**：`moving_fast` 的 degraded 率仍是 17.6 %，
-> 迟滞只能吸收短促降级，吸收不了持续的运动模糊。
+> 下一批待办是 **P0-M1（运动补偿：历元对齐 + 速度外推）**：
+> **P0-M4 已经把"门限锁死"这个根因除掉了**（`moving_fast` 的 err_mean 176.6 → 59.7 cm），
+> 剩下的误差主要来自**上报滞后**（窗口中点比"现在"老 175 ms ≈ 44 cm）和几何残差（≈29 cm）。
+> 迟滞只能吸收短促降级，吸收不了持续的运动模糊；历元对齐 + 速度外推才能。
 
 ## 8. 自检
 
 ```powershell
-& $py run.py --selftest      # 128 项
-& $py run.py --parity        # 67 个常量的固件↔模拟器比对 + 15 条算法级规则
+& $py run.py --selftest      # 177 项
+& $py run.py --parity        # 73 个常量的固件↔模拟器比对 + 16 条算法级规则
 & $py run.py --regress       # 与 sim/baseline.json 对比，worse>0 则退出码非零
 & $py run.py --shadow --all  # 求解器改动的验收：新旧策略的 RMSE 对比
 ```
 
-128 项检查，覆盖：
+177 项检查，覆盖：
 
 1. 头文件常量与模拟器宿主常量的一致性
 2. Python 端硬编码常量与头文件的一致性
@@ -640,8 +705,8 @@ better: 0   unchanged: 91   worse: 0
 4. `dx_time_programmed` / `dx_time_trunc_err` 不变量
 5. 帧编解码 round-trip
 6. 单位自洽（1 m = 100 cm = 213.2 DTU）
-7. **常量 parity（65 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
-8. **18 个场景全部存在且可运行**
+7. **常量 parity（73 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
+8. **19 个场景全部存在且可运行**
 9. **移动标签场景：速度、窗口滞后（175 ms）、越界反弹数学正确**
 10. **3×3 求解满足 `H·x = g`（200 组随机矩阵）——防 Cramer 展开抄错下标**
 11. **镜像与固件在同一个 3D 场景上给出同一个答案（固件 case-14 数值对表）**

@@ -44,7 +44,16 @@ extern void test_run_info(unsigned char *data);
  * copy (SPEED_OF_LIGHT / 499.2 MHz / 128) had drifted from it by 0.006 %. */
 #define CM_PER_DTU   CM_PER_DTU_F
 
-#define MAX_ITER         12
+/* R7-M2 / P0-A: the iteration budget.
+ *
+ *   12 was enough for a WARM start (the previous solution is a few
+ *   centimetres away) and far too few for a COLD one: the iteration starts
+ *   at the centroid of the anchors and converges LINEARLY, so it needs
+ *   roughly 20 iterations to cross a room.  The budget only matters when
+ *   the iteration does NOT settle, so raising it costs nothing in the
+ *   steady state -- the early exit below ends a converged solve after two
+ *   or three iterations. */
+#define MAX_ITER         24
 #define CONV_THRESH      0.10f    /* convergence: step length < 0.10 cm */
 #define CONV_DIFF_THRESH 0.02f    /* early exit: RMS improvement < 0.02 cm */
 #define SING_THRESH      1e-6f    /* singular matrix threshold */
@@ -458,6 +467,116 @@ static float gn_rms_at(const dl_anchor_entry_t *anchors,
 }
 
 /*============================================================================
+ * gn_cap_step -- the TRUST REGION of the iteration
+ *
+ *   A single step may not carry the tag further than the radius of the
+ *   trust region.  The vertical direction of a TDOA system is weak
+ *   whenever the anchors hang at similar heights, and a weak direction
+ *   turns the Gauss-Newton step into a wild excursion: the measured
+ *   iteration went from z = 62 cm (the right answer) to 341 cm, then to
+ *   -61 cm, then to 1486 cm -- and the fit got worse at every one of those
+ *   steps.
+ *
+ *   R7-M2 / P1-B: the cap is applied to the HORIZONTAL branch as well.
+ *   The horizontal step has no weak vertical direction to blame, but a COLD
+ *   START is a long way from the tag: the iteration begins at the centroid
+ *   of the anchors, and the first Gauss-Newton step out of the centroid can
+ *   be metres long.
+ *
+ *   dim is the number of components that are actually moved: 2 for the
+ *   horizontal solve (the height stays where it is), 3 for the full one.
+ *
+ *   Returns 1 when the cap actually shortened the step, 0 when the step
+ *   was already short enough.  The horizontal branch uses that to decide
+ *   whether the line search is needed (see gn_solve).
+ *============================================================================*/
+static int gn_cap_step(float *delta, int dim, float trust)
+{
+    float ln = 0.0f;
+    int i;
+    for (i = 0; i < dim; i++) ln += delta[i] * delta[i];
+    ln = sqrtf(ln);
+    if (ln > trust && ln > 0.0f)
+    {
+        float sc = trust / ln;
+        for (i = 0; i < dim; i++) delta[i] *= sc;
+        return 1;
+    }
+    return 0;
+}
+
+/*============================================================================
+ * gn_trust_grow -- the trust region follows the step that was taken
+ *
+ *   R7-M2 / P0-A: a FIXED radius of 30 cm makes a cold start physically
+ *   impossible.  The iteration begins at the centroid of the anchors, which
+ *   can be 20 m away from the tag, and 30 cm x 12 iterations is 3.6 m of
+ *   travel -- the iteration cannot get there, and it stops in the middle of
+ *   the room with a residual of tens of centimetres (the measured error at
+ *   the far corner of a 7 m grid was 392 cm).
+ *
+ *   So the region grows with the step that was actually taken: while the
+ *   iteration is still far away the steps are long and the region has to
+ *   let them through; near the solution the steps are short and the region
+ *   shrinks back to DL_TDOA_STEP_MAX_CM on its own.  The LINE SEARCH is
+ *   what keeps the growing region honest: a step that does not improve the
+ *   fit is rejected and halved, so the region can only grow along a
+ *   descent direction.
+ *
+ *   DL_TDOA_TRUST_MAX_CM is the ceiling: no step is ever longer than that,
+ *   whatever the iteration believes.
+ *============================================================================*/
+static float gn_trust_grow(float trust, float used)
+{
+    if (used * 2.0f > trust) trust = used * 2.0f;
+    if (trust > DL_TDOA_TRUST_MAX_CM) trust = DL_TDOA_TRUST_MAX_CM;
+    return trust;
+}
+
+/*============================================================================
+ * gn_backtrack -- the LINE SEARCH of the iteration
+ *
+ *   The step is only taken when it makes the fit better; a step that does
+ *   not is halved and tried again, up to DL_TDOA_BACKTRACKS times.  When
+ *   even the smallest step does not improve the fit, the iteration stands
+ *   on a local minimum and stops there.  The fit therefore never gets worse
+ *   than the seed it started from -- and that is what makes it safe to
+ *   publish a position.
+ *
+ *   R7-M2 / P1-B: the HORIZONTAL branch uses this too.  The same argument
+ *   applies there: a step that makes the fit worse is a step in the wrong
+ *   direction, and taking it anyway is how a cold start walks away from the
+ *   answer.
+ *
+ *   The trial position is (x + delta[0], y + delta[1], z + delta[2]).  In the
+ *   horizontal solve delta[2] is zero, so the height stays where it is.
+ *
+ *   Returns 1 when the step (possibly shortened) may be taken, 0 when the
+ *   iteration has reached a local minimum.
+ *============================================================================*/
+static int gn_backtrack(const dl_anchor_entry_t *anchors,
+                        const float *tdoa_cm,
+                        uint8_t n,
+                        const float *prior_w,
+                        const float *weight,
+                        float *delta,
+                        float x, float y, float z,
+                        float w_rms)
+{
+    int bt;
+    for (bt = 0; bt < (int)DL_TDOA_BACKTRACKS; bt++)
+    {
+        float trial = gn_rms_at(anchors, tdoa_cm, n, prior_w, weight,
+                                x + delta[0], y + delta[1], z + delta[2]);
+        if (trial <= w_rms) return 1;
+        delta[0] *= 0.5f;
+        delta[1] *= 0.5f;
+        delta[2] *= 0.5f;
+    }
+    return 0;
+}
+
+/*============================================================================
  * gn_solve — ONE Gauss-Newton run, started from a given seed
  *
  *   anchors[]   : N anchor positions (id, x_cm, y_cm, z_cm)
@@ -516,6 +635,11 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
      * the iteration stopped because it had nothing left to do. */
     float last_step = 0.0f;
     int   settled = 0;
+    /* R7-M2 / P0-A: the radius of the trust region.  It starts at
+     * DL_TDOA_STEP_MAX_CM and grows with the step that was actually taken
+     * (gn_trust_grow), so that a cold start can cross the room; near the
+     * solution the steps are short and it shrinks back on its own. */
+    float trust = DL_TDOA_STEP_MAX_CM;
 
     /* The normal matrix, the gradient and the residuals of the CURRENT
      * position. */
@@ -615,16 +739,53 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                 }
 
                 float inv = 1.0f / det;
-                float dx = (g2[0] * H2[1][1] - H2[0][1] * g2[1]) * inv;
-                float dy = (H2[0][0] * g2[1] - g2[0] * H2[1][0]) * inv;
+                float delta[3];
+                int capped;
+                delta[0] = (g2[0] * H2[1][1] - H2[0][1] * g2[1]) * inv;
+                delta[1] = (H2[0][0] * g2[1] - g2[0] * H2[1][0]) * inv;
+                delta[2] = 0.0f;   /* the horizontal solve does not move z */
 
-                dx *= damp;
-                dy *= damp;
+                delta[0] *= damp;
+                delta[1] *= damp;
 
-                x += dx;
-                y += dy;
+                /* R7-M2 / P1-B: the horizontal branch gets the SAME trust
+                 * region as the 3D one.  Until now only the 3D branch had
+                 * it, so a cold start in the horizontal plane could take a
+                 * step that was metres long -- and the far corner of a grid
+                 * was hundreds of centimetres off because of it.
+                 *
+                 * The line search (gn_backtrack) is the shared helper too,
+                 * but it is applied ONLY when the cap actually shortened the
+                 * step -- that is, when the iteration is far away and the
+                 * model wants a big move.  A short step (the iteration is
+                 * near the minimum) is taken as it is: the line search
+                 * would only slow the convergence down, and the measured
+                 * cost of doing so was a worse tail in the scenarios with
+                 * inconsistent data (the clock-drift scenario lost 4 % of
+                 * its RMS error and 14 % of its worst error that way). */
+                capped = gn_cap_step(delta, 2, trust);
 
-                last_step = sqrtf(dx * dx + dy * dy);
+                if (!last_step_singular && capped)
+                {
+                    if (!gn_backtrack(anchors, tdoa_cm, n, prior_w, weight,
+                                      delta, x, y, z, w_rms))
+                    {
+                        /* A local minimum: the iteration has nothing left to
+                         * try, so it has settled. */
+                        settled = 1;
+                        break;
+                    }
+                }
+                /* When the normal matrix was SINGULAR the step is the
+                 * regularised one, and the line search would only shrink it
+                 * further.  It is taken as it is, so that a later iteration
+                 * can recover from the singularity -- as the old code did. */
+
+                x += delta[0];
+                y += delta[1];
+
+                last_step = sqrtf(delta[0] * delta[0] + delta[1] * delta[1]);
+                trust = gn_trust_grow(trust, last_step);
                 if (last_step < CONV_THRESH)
                 {
                     settled = 1;
@@ -653,19 +814,14 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                  * Gauss-Newton step into a wild excursion: the measured
                  * iteration went from z = 62 cm (the right answer) to
                  * 341 cm, then to -61 cm, then to 1486 cm -- and the fit
-                 * got worse at every one of those steps. */
-                {
-                    float ln = sqrtf(delta[0] * delta[0]
-                                     + delta[1] * delta[1]
-                                     + delta[2] * delta[2]);
-                    if (ln > DL_TDOA_STEP_MAX_CM && ln > 0.0f)
-                    {
-                        float sc = DL_TDOA_STEP_MAX_CM / ln;
-                        delta[0] *= sc;
-                        delta[1] *= sc;
-                        delta[2] *= sc;
-                    }
-                }
+                 * got worse at every one of those steps.
+                 *
+                 * R7-M2 / P1-B: the cap and the line search below are
+                 * SHARED with the horizontal branch (gn_cap_step and
+                 * gn_backtrack).  The horizontal branch applies the line
+                 * search only when the cap shortened the step; the 3D
+                 * branch always applies it, as it has since R7-M. */
+                gn_cap_step(delta, 3, trust);
 
                 /* R7-M: BACKTRACKING.  The step is only taken when it
                  * makes the fit better; a step that does not is halved and
@@ -674,26 +830,13 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                  * and stops there.  The fit therefore never gets worse
                  * than the seed it started from -- and that is what makes
                  * it safe to publish a HEIGHT. */
+                if (!gn_backtrack(anchors, tdoa_cm, n, prior_w, weight,
+                                  delta, x, y, z, w_rms))
                 {
-                    int bt, step_ok = 0;
-                    for (bt = 0; bt < (int)DL_TDOA_BACKTRACKS; bt++)
-                    {
-                        float trial = gn_rms_at(anchors, tdoa_cm, n, prior_w,
-                                                weight,
-                                                x + delta[0], y + delta[1],
-                                                z + delta[2]);
-                        if (trial <= w_rms) { step_ok = 1; break; }
-                        delta[0] *= 0.5f;
-                        delta[1] *= 0.5f;
-                        delta[2] *= 0.5f;
-                    }
-                    if (!step_ok)
-                    {
-                        /* A local minimum: the iteration has nothing left to
-                         * try, so it has settled. */
-                        settled = 1;
-                        break;   /* a local minimum: do not wander off it */
-                    }
+                    /* A local minimum: the iteration has nothing left to
+                     * try, so it has settled. */
+                    settled = 1;
+                    break;   /* a local minimum: do not wander off it */
                 }
 
                 x += delta[0];
@@ -702,6 +845,7 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
 
                 last_step = sqrtf(delta[0]*delta[0] + delta[1]*delta[1]
                                   + delta[2]*delta[2]);
+                trust = gn_trust_grow(trust, last_step);
                 if (last_step < CONV_THRESH)
                 {
                     settled = 1;

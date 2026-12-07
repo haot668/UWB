@@ -115,7 +115,7 @@ def run():
     # --------------------------------------------------------------- #
     # 2. behavioural constants hard-coded in the Python port
     # --------------------------------------------------------------- #
-    ck.eq("solver.MAX_ITER", solver.MAX_ITER, 12)
+    ck.eq("solver.MAX_ITER", solver.MAX_ITER, 24)
     ck.eq("solver.DAMP_FACTOR", solver.DAMP_FACTOR, 0.3)
     ck.eq("solver.DAMP_DIVERGING", solver.DAMP_DIVERGING, 0.15)
     ck.eq("solver.OUTLIER_THRESH", solver.OUTLIER_THRESH, 3.0)
@@ -241,12 +241,167 @@ def run():
     ck.check("mirror: the mixed-height network solves in 3D", st4 == 1,
               "status=%s" % st4)
     if res4:
-        ck.near("mirror: x matches the firmware (132.38 cm)",
-                res4["x_cm"], 132.38, 0.05)
-        ck.near("mirror: y matches the firmware (82.12 cm)",
-                res4["y_cm"], 82.12, 0.05)
-        ck.near("mirror: z matches the firmware (65.63 cm)",
-                res4["z_cm"], 65.63, 0.05)
+        # (R7-M2 / P0-A) The numbers changed with the cold start: the
+        # iteration now crosses the room from the centroid instead of
+        # stopping in the middle of it, so the fit is 130.26 / 80.02 /
+        # 59.77 cm (an error of 0.3 cm) where it used to be 132.38 /
+        # 82.12 / 65.63 cm.  These are the firmware's own (case 14).
+        ck.near("mirror: x matches the firmware (130.2559 cm)",
+                res4["x_cm"], 130.2559, 0.05)
+        ck.near("mirror: y matches the firmware (80.0223 cm)",
+                res4["y_cm"], 80.0223, 0.05)
+        ck.near("mirror: z matches the firmware (59.7695 cm)",
+                res4["z_cm"], 59.7695, 0.05)
+
+    # --------------------------------------------------------------- #
+    # 3d. the state machine of the HEIGHT (R7-M3 / P0-M3)
+    #
+    # The height is a MEASUREMENT, a HELD one, a REFERENCE one or an
+    # UNCERTAIN one -- and which of them it is depends on the frames
+    # BEFORE it, not on this frame alone.  The transitions are
+    # hysteretic (DL_TDOA_Z_ENTER_FRAMES / DL_TDOA_Z_EXIT_FRAMES), and
+    # the height that was measured a moment ago is kept while the frames
+    # cannot measure one -- that is the frame that used to jump to the
+    # plane of the anchors.
+    #
+    # The two networks below are the same as the firmware's own case 21
+    # (the height is observed) and case 18 (the 3D fit is refused).
+    #
+    # (R7-M2 / P0-A) The refused network is the TEN-metre room of case 18,
+    # not the four-metre one this check used before: with the cold start
+    # fixed the 3D fit of the small room CONVERGES -- it finds the right
+    # height, it is only that the height is not observable there, so that
+    # frame is no longer a REFUSED one but an "uncertain height" one.
+    # The refused frame is the nearly coplanar one in the big room, and
+    # that is the frame the grace period is about.
+    # --------------------------------------------------------------- #
+    net_good = net                       # 4 anchors, 80 cm of height spread
+    net_bad = [A4(1, 0, 0, 215), A4(2, 1000, 0, 200),
+               A4(3, 1000, 1000, 200), A4(4, 0, 1000, 200)]
+    truth_bad = (300.0, 400.0, 60.0)
+
+    def _toa_of(nt, tr):
+        rr0 = _r(nt[0], tr)
+        return [0] + [int((_r(a, tr) - rr0) / solver.CM_PER_DTU)
+                      for a in nt[1:]]
+
+    trk = solver.Track()
+    res_g, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                         4, None, None, trk)
+    ck.check("mirror: the first measured height is published at once",
+             res_g["z_valid"] == 1 and res_g["z_held"] == 0,
+             "z_valid=%s z_held=%s" % (res_g["z_valid"], res_g["z_held"]))
+    z_meas = res_g["z_cm"]
+
+    res_b, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth_bad),
+                                         4, None, None, trk)
+    ck.check("mirror: a refused frame keeps the measured height",
+             res_b["z_held"] == 1 and res_b["z_valid"] == 0
+             and abs(res_b["z_cm"] - z_meas) < 1e-3,
+             "z=%.2f held=%.2f" % (res_b["z_cm"], z_meas))
+    ck.check("mirror: the mode stays 3D inside the grace period",
+             res_b["mode"] == solver.SOLVE_MODE_3D and res_b["grace"] == 1
+             and res_b["raw_mode"] == solver.SOLVE_MODE_2D_FALLBACK,
+             "mode=%s raw=%s grace=%s" % (res_b["mode"], res_b["raw_mode"],
+                                          res_b["grace"]))
+
+    # the state leaves MEASURED only after DL_TDOA_Z_EXIT_FRAMES bad frames
+    trk2 = solver.Track()
+    solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth), 4, None,
+                              None, trk2)
+    for _i in range(solver.Z_EXIT_FRAMES - 1):
+        solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth_bad), 4, None,
+                                  None, trk2)
+    ck.eq("mirror: the state is still MEASURED before the exit count",
+          trk2.state, solver.ZSTATE_MEASURED)
+    res_x, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth_bad),
+                                         4, None, None, trk2)
+    ck.eq("mirror: the state leaves MEASURED after the exit count",
+          trk2.state, solver.ZSTATE_DEGRADED)
+    ck.check("mirror: outside the grace the raw mode is reported",
+             res_x["mode"] == solver.SOLVE_MODE_2D_FALLBACK
+             and res_x["grace"] == 0,
+             "mode=%s grace=%s" % (res_x["mode"], res_x["grace"]))
+    ck.check("mirror: the height is still held after the state left",
+             res_x["z_held"] == 1 and abs(res_x["z_cm"] - z_meas) < 1e-3,
+             "z=%.2f" % res_x["z_cm"])
+
+    # one good frame is not a confirmation: the height stays held
+    res_r1, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                          4, None, None, trk2)
+    ck.check("mirror: one good frame does not bring the height back",
+             res_r1["z_valid"] == 0 and res_r1["z_held"] == 1,
+             "z_valid=%s z_held=%s" % (res_r1["z_valid"], res_r1["z_held"]))
+    res_r2, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
+                                          4, None, None, trk2)
+    ck.check("mirror: the second good frame measures the height again",
+             res_r2["z_valid"] == 1 and res_r2["z_held"] == 0,
+             "z_valid=%s z_held=%s" % (res_r2["z_valid"], res_r2["z_held"]))
+
+    # no height was ever measured: the plane of the anchors is the answer
+    net_flat = [A4(1, 0, 0, 200), A4(2, 400, 0, 200),
+                A4(3, 400, 300, 200), A4(4, 0, 300, 200)]
+    trk3 = solver.Track()
+    res_f, _ = solver.tdoa_solve_tracked(net_flat, _toa_of(net_flat, truth),
+                                         4, None, None, trk3)
+    ck.check("mirror: with no measured height the plane is the reference",
+             res_f["z_reference"] == 1 and res_f["z_valid"] == 0
+             and abs(res_f["z_cm"] - 200.0) < 1e-3,
+             "z=%.2f z_ref=%s" % (res_f["z_cm"], res_f["z_reference"]))
+
+    # --------------------------------------------------------------- #
+    # 3e. the TDOA window's gate must not lock itself out (R7-M4 / P0-M4)
+    #
+    # The 3-sigma gate throws away the samples that miss the prediction of
+    # the next one -- that is its job.  But when the tag changes its
+    # motion the window's drift estimate goes stale, the prediction goes
+    # wrong, and then EVERY sample misses it: the gate locks itself out,
+    # the window freezes on an old series, and the reported position is
+    # the place where the tag was seconds ago.
+    #
+    # The firmware now has two guards (DL_TDOA_INC_ADAPT_K and
+    # DL_TDOA_REJ_STREAK_MAX); the mirror has to behave the same way.
+    # --------------------------------------------------------------- #
+    W = sysmodel.TdoaWindow
+    ck.eq("window: the rejection streak limit is 2", W.REJ_STREAK_MAX, 2)
+    ck.eq("window: the drift adaptation factor is 0.25", W.INC_ADAPT_K, 0.25)
+    hits = _grep("shared/shared_data/tdoa_window.h", r"DL_TDOA_REJ_STREAK_MAX")
+    ck.check("firmware: DL_TDOA_REJ_STREAK_MAX present", bool(hits),
+             "line %s" % hits)
+    hits = _grep("shared/shared_data/tdoa_window.h", r"DL_TDOA_INC_ADAPT_K")
+    ck.check("firmware: DL_TDOA_INC_ADAPT_K present", bool(hits),
+             "line %s" % hits)
+    hits = _grep("shared/shared_data/tdoa_window.h", r"rej_streak")
+    ck.check("firmware: the lock-out counter rej_streak present", bool(hits),
+             "line %s" % hits)
+
+    wg = W()
+    for _x in (1000, 1010, 1020):
+        wg.push(_x)
+    inc0 = wg.inc
+    rej0 = wg.rej
+    r1 = wg.push(11020)               # a jump of 10000 DTU: the gate fires
+    ck.check("window: the gate rejects a jumping sample", r1 == 0,
+             "accepted=%s rej=%s" % (r1, wg.rej))
+    ck.check("window: the rejected sample is counted", wg.rej == rej0 + 1,
+             "rej=%s" % wg.rej)
+    ck.check("window: the drift follows the rejected sample",
+             wg.inc != inc0, "inc %s -> %s" % (inc0, wg.inc))
+    ck.eq("window: one rejection in a row", wg.rej_streak, 1)
+    n0 = wg.n
+    r2 = wg.push(12000)               # the second rejection in a row
+    ck.check("window: the gate gives up after the streak limit", r2 == 1,
+             "accepted=%s rej_streak=%s" % (r2, wg.rej_streak))
+    ck.check("window: the forced sample entered the window",
+             wg.n == n0 + 1, "n %s -> %s" % (n0, wg.n))
+    ck.eq("window: the streak is cleared after the forced sample",
+          wg.rej_streak, 0)
+    r3 = wg.push(wg.hist[(wg.head + W.N - 1) % W.N] + wg.inc)
+    ck.check("window: a normal sample is accepted", r3 == 1,
+             "accepted=%s" % r3)
+    ck.eq("window: an accepted sample clears the streak", wg.rej_streak, 0)
+    wg.clear()
+    ck.eq("window: clear() resets the lock-out counter", wg.rej_streak, 0)
 
     # --------------------------------------------------------------- #
     # 3f. the ABSOLUTE RESIDUAL GATE (R7-M2 / P0-B)
@@ -262,8 +417,14 @@ def run():
     #
     # The network below is the firmware's own case 24: four anchors on the
     # ground plus two raised ones, with a growing per-anchor bias in the
-    # measurements.  The 3D candidate comes out with a residual of ~113 cm
+    # measurements.  The 3D candidate comes out with a residual of ~39 cm
     # -- and it WOULD have won the gain test, so only the gate stops it.
+    #
+    # (R7-M2 / P0-A) The residual used to be 113 cm: back then the cold
+    # start did not converge, and a fit that had not converged has a
+    # residual of metres.  Now the iteration crosses the room and settles
+    # on the biased fit, whose residual is 39 cm -- still over the 30 cm
+    # bound, so the gate still refuses it.
     # --------------------------------------------------------------- #
     ck.eq("solver.RMS_ABS_MAX_CM", solver.RMS_ABS_MAX_CM, 30.0)
     ck.eq("solver.RMS_ABS_SIGMA_K", solver.RMS_ABS_SIGMA_K, 3.0)
@@ -300,8 +461,8 @@ def run():
     if res6:
         ck.eq("gate: the 3D candidate is refused (REJ_RMS)",
               res6["rej3"], solver.REJ_RMS)
-        ck.check("gate: the refused candidate had a residual over 100 cm",
-                 res6["rej3_rms_cm"] > 100.0,
+        ck.check("gate: the refused candidate was over the absolute bound",
+                 res6["rej3_rms_cm"] > solver.RMS_ABS_MAX_CM,
                  "rej3_rms_cm=%.2f" % res6["rej3_rms_cm"])
         ck.eq("gate: the published mode is the horizontal fallback",
               res6["mode"], solver.SOLVE_MODE_2D_FALLBACK)
@@ -325,98 +486,117 @@ def run():
                  "rms=%.2f" % res6c["rms"])
 
     # the convergence verdict is a DIAGNOSTIC, not a refusal: the cold
-    # start from the centroid needs ~15 iterations and the budget is 12,
-    # so refusing the non-converged candidates would refuse every frame
+    # start from the centroid needs ~15 iterations, so refusing the
+    # non-converged candidates would refuse every frame
     ck.check("gate: the convergence verdict never refuses a frame",
              res6 is not None and res6c is not None,
              "both frames must be published")
 
     # --------------------------------------------------------------- #
-    # 3d. the state machine of the HEIGHT (R7-M3 / P0-M3)
+    # 3g. the COLD START (R7-M2 / P0-A + P1-B)
     #
-    # The height is a MEASUREMENT, a HELD one, a REFERENCE one or an
-    # UNCERTAIN one -- and which of them it is depends on the frames
-    # BEFORE it, not on this frame alone.  The transitions are
-    # hysteretic (DL_TDOA_Z_ENTER_FRAMES / DL_TDOA_Z_EXIT_FRAMES), and
-    # the height that was measured a moment ago is kept while the frames
-    # cannot measure one -- that is the frame that used to jump to the
-    # plane of the anchors.
+    # The first frame of a zone starts the iteration at the CENTROID of
+    # the anchors, which can be twenty metres from the tag.  Two things
+    # made that impossible:
     #
-    # The two networks below are the same as the firmware's own case 21
-    # (the height is observed) and case 18 (the 3D fit is refused).
+    #   - the step was capped at DL_TDOA_STEP_MAX_CM = 30 cm, and with
+    #     twelve iterations that is 3.6 m of travel -- not enough to
+    #     cross a room;
+    #   - the HORIZONTAL branch had neither the cap nor the line
+    #     search, so it could walk away from the answer.
+    #
+    # Now the trust region GROWS with the step that was actually taken
+    # (up to DL_TDOA_TRUST_MAX_CM), the budget is 24 iterations, and the
+    # horizontal branch has the same cap as the 3D one.
+    #
+    # The line search is the shared helper, but the HORIZONTAL branch
+    # applies it only when the cap actually shortened the step: that is,
+    # when the iteration is far away and the model wants a big move.  A
+    # short step (the iteration is near the minimum) is taken as it is --
+    # the line search would only slow the convergence down, and the
+    # measured cost of that was a worse tail in the scenarios with
+    # inconsistent data (the clock-drift scenario lost 4 % of its RMS
+    # error and 14 % of its worst error that way).
+    #
+    # The acceptance: the first frame of a cold start on a 7 m grid must
+    # land within 50 cm of the truth.
+    #
+    # The network below is the firmware's own case 25: eight anchors on a
+    # 7 m grid (three by three minus one corner), the tag on a 7 x 7 grid
+    # of points at 350 cm spacing.
     # --------------------------------------------------------------- #
-    net_good = net                       # 4 anchors, 80 cm of height spread
-    net_bad = [A4(1, 0, 0, 215), A4(2, 400, 0, 200),
-               A4(3, 400, 300, 200), A4(4, 0, 300, 200)]
+    ck.eq("solver.TRUST_MAX_CM", solver.TRUST_MAX_CM, 1000.0)
+    hits = _grep("shared/shared_data/downlink_protocol.h",
+                 r"DL_TDOA_TRUST_MAX_CM")
+    ck.check("firmware: DL_TDOA_TRUST_MAX_CM present", bool(hits),
+             "line %s" % hits)
+    # the trust region and the line search are SHARED by the two branches
+    hits = _grep("shared/downlink/tdoa_solver.c", r"gn_cap_step\(delta, 2,")
+    ck.check("solver: the horizontal branch has the trust region",
+             bool(hits), "line %s" % hits)
+    hits = _grep("shared/downlink/tdoa_solver.c", r"gn_backtrack\(")
+    ck.check("solver: the line search is a shared helper", bool(hits),
+             "line %s" % hits)
+    # ... and the horizontal branch runs it only when the cap bit
+    hits = _grep("shared/downlink/tdoa_solver.c",
+                 r"capped = gn_cap_step\(delta, 2,")
+    ck.check("solver: the horizontal line search follows the cap",
+             bool(hits), "line %s" % hits)
+    hits = _grep("shared/downlink/tdoa_solver.c", r"#define MAX_ITER\s+24")
+    ck.check("solver: the iteration budget is 24", bool(hits),
+             "line %s" % hits)
 
-    def _toa_of(nt, tr):
-        rr0 = _r(nt[0], tr)
-        return [0] + [int((_r(a, tr) - rr0) / solver.CM_PER_DTU)
-                      for a in nt[1:]]
+    A8 = solver.Anchor
+    net8 = [A8(1, 0, 0, 200), A8(2, 700, 0, 200), A8(3, 1400, 0, 200),
+            A8(4, 0, 700, 200), A8(5, 700, 700, 200),
+            A8(6, 1400, 700, 200), A8(7, 0, 1400, 200),
+            A8(8, 700, 1400, 200)]
 
-    trk = solver.Track()
-    res_g, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
-                                         4, None, None, trk)
-    ck.check("mirror: the first measured height is published at once",
-             res_g["z_valid"] == 1 and res_g["z_held"] == 0,
-             "z_valid=%s z_held=%s" % (res_g["z_valid"], res_g["z_held"]))
-    z_meas = res_g["z_cm"]
+    def _toa8(tx, ty):
+        out = [0]
+        r0 = _r(net8[0], (tx, ty, 100.0))
+        for a in net8[1:]:
+            d = _r(a, (tx, ty, 100.0)) - r0
+            out.append(int(d / solver.CM_PER_DTU))
+        return out
 
-    res_b, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth),
-                                         4, None, None, trk)
-    ck.check("mirror: a refused frame keeps the measured height",
-             res_b["z_held"] == 1 and res_b["z_valid"] == 0
-             and abs(res_b["z_cm"] - z_meas) < 1e-3,
-             "z=%.2f held=%.2f" % (res_b["z_cm"], z_meas))
-    ck.check("mirror: the mode stays 3D inside the grace period",
-             res_b["mode"] == solver.SOLVE_MODE_3D and res_b["grace"] == 1
-             and res_b["raw_mode"] == solver.SOLVE_MODE_2D_FALLBACK,
-             "mode=%s raw=%s grace=%s" % (res_b["mode"], res_b["raw_mode"],
-                                          res_b["grace"]))
-
-    # the state leaves MEASURED only after DL_TDOA_Z_EXIT_FRAMES bad frames
-    trk2 = solver.Track()
-    solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth), 4, None,
-                              None, trk2)
-    for _i in range(solver.Z_EXIT_FRAMES - 1):
-        solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth), 4, None,
-                                  None, trk2)
-    ck.eq("mirror: the state is still MEASURED before the exit count",
-          trk2.state, solver.ZSTATE_MEASURED)
-    res_x, _ = solver.tdoa_solve_tracked(net_bad, _toa_of(net_bad, truth),
-                                         4, None, None, trk2)
-    ck.eq("mirror: the state leaves MEASURED after the exit count",
-          trk2.state, solver.ZSTATE_DEGRADED)
-    ck.check("mirror: outside the grace the raw mode is reported",
-             res_x["mode"] == solver.SOLVE_MODE_2D_FALLBACK
-             and res_x["grace"] == 0,
-             "mode=%s grace=%s" % (res_x["mode"], res_x["grace"]))
-    ck.check("mirror: the height is still held after the state left",
-             res_x["z_held"] == 1 and abs(res_x["z_cm"] - z_meas) < 1e-3,
-             "z=%.2f" % res_x["z_cm"])
-
-    # one good frame is not a confirmation: the height stays held
-    res_r1, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
-                                          4, None, None, trk2)
-    ck.check("mirror: one good frame does not bring the height back",
-             res_r1["z_valid"] == 0 and res_r1["z_held"] == 1,
-             "z_valid=%s z_held=%s" % (res_r1["z_valid"], res_r1["z_held"]))
-    res_r2, _ = solver.tdoa_solve_tracked(net_good, _toa_of(net_good, truth),
-                                          4, None, None, trk2)
-    ck.check("mirror: the second good frame measures the height again",
-             res_r2["z_valid"] == 1 and res_r2["z_held"] == 0,
-             "z_valid=%s z_held=%s" % (res_r2["z_valid"], res_r2["z_held"]))
-
-    # no height was ever measured: the plane of the anchors is the answer
-    net_flat = [A4(1, 0, 0, 200), A4(2, 400, 0, 200),
-                A4(3, 400, 300, 200), A4(4, 0, 300, 200)]
-    trk3 = solver.Track()
-    res_f, _ = solver.tdoa_solve_tracked(net_flat, _toa_of(net_flat, truth),
-                                         4, None, None, trk3)
-    ck.check("mirror: with no measured height the plane is the reference",
-             res_f["z_reference"] == 1 and res_f["z_valid"] == 0
-             and abs(res_f["z_cm"] - 200.0) < 1e-3,
-             "z=%.2f z_ref=%s" % (res_f["z_cm"], res_f["z_reference"]))
+    worst8 = 0.0
+    sum8 = 0.0
+    ok8 = 0
+    refused8 = 0
+    far8 = None
+    for _j in range(7):
+        for _i in range(7):
+            _tx = _i * 350.0
+            _ty = _j * 350.0
+            _res, _st = solver.tdoa_solve_seeded_w(net8, _toa8(_tx, _ty),
+                                                  8, None, None)
+            if _res is None:
+                refused8 += 1
+                continue
+            _e = _math.sqrt((_res["x_cm"] - _tx) ** 2
+                            + (_res["y_cm"] - _ty) ** 2)
+            ok8 += 1
+            sum8 += _e
+            if _e > worst8:
+                worst8 = _e
+            if _i == 6 and _j == 6:
+                far8 = _e
+    ck.check("cold start: the far corner of the grid is found",
+             far8 is not None and far8 < 50.0,
+             "err=%.1f cm" % (far8 if far8 is not None else -1.0))
+    ck.check("cold start: the mean error of the grid is under 50 cm",
+             ok8 > 0 and sum8 / ok8 < 50.0,
+             "mean=%.1f cm over %d points" % (sum8 / max(ok8, 1), ok8))
+    ck.check("cold start: every point but the two degenerate ones is solved",
+             ok8 >= 47,
+             "solved=%d refused=%d" % (ok8, refused8))
+    # the two points that are refused are the ones where the tag is
+    # collinear with a row of anchors: the y is not observable there, and
+    # a refused frame is the honest answer
+    ck.check("cold start: the refused points are the degenerate ones",
+             refused8 <= 2,
+             "refused=%d" % refused8)
 
     # --------------------------------------------------------------- #
     # 4. the frame codec must round-trip
@@ -467,7 +647,7 @@ def run():
                  "txjitter", "txjitter_mid", "one_down", "two_down",
                  "net_not_ready", "unidirectional", "no_twr_corr",
                  "wrong_coords", "tag_out_of_reach", "nlos_bias",
-                 "moving_tag", "moving_fast"):
+                 "moving_tag", "moving_fast2", "moving_fast"):
         ck.check("scenario %s exists" % name,
                  name in scenarios.SCENARIOS, "")
 
@@ -493,6 +673,35 @@ def run():
             ck.check("scenario %s tag really moved" % name,
                      abs(m["v_cm_s"][0]) + abs(m["v_cm_s"][1]) > 0,
                      "v=%s" % m["v_cm_s"])
+
+    # the 2 m/s tier: speed must be exactly 2 m/s, and it must keep
+    # moving_fast's heading (so the two tiers differ by speed alone).
+    sim, rep = scenarios.SCENARIOS["moving_fast2"](duration_ms=1500)
+    motion = rep.get("motion") or {}
+    m = motion.get("tag0") or {}
+    ck.check("scenario moving_fast2 reports a moving tag",
+             bool(motion), "motion=%s" % list(motion))
+    ck.check("scenario moving_fast2 speed == 200.0 cm/s",
+             abs(m.get("speed_cm_s", 0.0) - 200.0) < 0.05,
+             "got=%s" % m.get("speed_cm_s"))
+    v2 = list(m.get("v_cm_s") or (0.0, 0.0))
+    # (the report rounds the vector to 0.1 cm/s, so compare the
+    #  normalized cross product -- the sine of the angle between them)
+    _sin = abs(v2[0] * 60.0 - v2[1] * 250.0) / (200.0 * 257.0992)
+    ck.check("scenario moving_fast2 keeps moving_fast's heading",
+             _sin < 1e-3, "sin=%s v2=%s" % (_sin, v2))
+    ck.check("scenario moving_fast2 window age == 175 ms",
+             abs(m.get("window_age_ms", 0.0) - 175.0) < 1e-6,
+             "got=%s" % m.get("window_age_ms"))
+
+    # no moving scenario may exceed the realism cap
+    for name in ("moving_tag", "moving_fast2", "moving_fast"):
+        _s, _r = scenarios.SCENARIOS[name](duration_ms=0)
+        _m = (_r.get("motion") or {}).get("tag0") or {}
+        ck.check("scenario %s stays under MAX_TAG_SPEED_CM_S" % name,
+                 _m.get("speed_cm_s", 0.0) <= scenarios.MAX_TAG_SPEED_CM_S + 1e-6,
+                 "speed=%s cap=%s" % (_m.get("speed_cm_s"),
+                                      scenarios.MAX_TAG_SPEED_CM_S))
 
     # the reflection maths must keep the tag inside its bounds
     sim, _rep = scenarios.SCENARIOS["moving_tag"](duration_ms=0)

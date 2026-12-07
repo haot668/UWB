@@ -1397,6 +1397,15 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
  *   there.  The fit therefore never gets worse than the seed it started
  *   from -- which is what makes it safe to publish a HEIGHT.
  *
+ * DL_TDOA_TRUST_MAX_CM -- the ceiling of the trust region (R7-M2 / P0-A).
+ *   DL_TDOA_STEP_MAX_CM alone makes a COLD START physically impossible: the
+ *   iteration begins at the centroid of the anchors, which can be 20 m from
+ *   the tag, and 30 cm x 12 iterations is 3.6 m of travel.  The measured
+ *   error at the far corner of a 7 m grid was 392 cm for that reason.
+ *   The region therefore grows with the step that was actually taken (the
+ *   line search keeps it honest: a step that does not improve the fit is
+ *   rejected), and this constant is the ceiling of that growth.
+ *
  * DL_TDOA_3D_GAIN_SQ -- the gain test of the 3D solve.  A 3D solution is
  *   only published when it explains the data clearly better than the
  *   hypothesis "the height is the plane of the anchors":  rms3^2 has to
@@ -1414,6 +1423,7 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
  *==========================================================================*/
 #define DL_TDOA_STEP_MAX_CM      30.0f
 #define DL_TDOA_BACKTRACKS       6u
+#define DL_TDOA_TRUST_MAX_CM   1000.0f
 #define DL_TDOA_3D_GAIN_SQ       0.6f
 
 /*============================================================================

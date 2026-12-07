@@ -13,9 +13,10 @@
 两半都过 = 一致；少一半 = 报警。
 
 注意：这些规则**复现固件现有的毛病也是对的**。比如 TDOA 窗口的 3σ 门限
-在固件里一旦拒绝就再也不恢复，Python 端必须同样地"卡死"——如果只有
-Python 端修好了，那这两边就不可能再互相验证了。真正要修的时候，固件和
-Python 一起改，改完这条规则会重新变绿。
+必须**既挡住野值、又不能把自己锁死**：固件里连拒若干次之后会强制把样本
+收进窗口，Python 端必须一模一样。如果只有 Python 端修好了，那这两边就
+不可能再互相验证了。真正要修的时候，固件和 Python 一起改，改完这条
+规则会重新变绿。
 """
 
 import io
@@ -243,11 +244,26 @@ def _r_three_guards():
 
 
 def _r_win_gate():
-    """TDOA 窗口的 3σ 门限：拒绝之后漂移量冻结（固件现在的行为）。"""
+    """TDOA 窗口的 3σ 门限：可以拒绝，但不能把自己锁死（R7-M4 / P0-M4）。
+
+    门限的职责是挡掉配错帧的野值；它不能变成"从此再也不收样本"。
+    标签改变运动状态时，窗口里的漂移估计会过期，预测跟着错，于是每一个
+    后续样本都撞上门限——门限把自己锁死，窗口冻结在几秒前的旧序列上，
+    解出来的坐标就成了标签几秒前的位置。
+
+    固件里现在有两道保险（Python 端必须一模一样）：
+      * 漂移估计跟着被拒的样本走（DL_TDOA_INC_ADAPT_K）；
+      * 连拒 DL_TDOA_REJ_STREAK_MAX 次之后，样本强制收进窗口。
+    """
     if not _has(WINDOW_C, r"DL_TDOA_REJ_K"):
         return False, "C 里找不到 DL_TDOA_REJ_K"
     if not _has(WINDOW_C, r"w->inc"):
         return False, "C 里找不到预测里的漂移量 w->inc"
+    if not _has(WINDOW_C, r"DL_TDOA_REJ_STREAK_MAX"):
+        return False, "C 里找不到 DL_TDOA_REJ_STREAK_MAX（连续拒绝的上限）"
+    if not _has(WINDOW_C, r"DL_TDOA_INC_ADAPT_K"):
+        return False, "C 里找不到 DL_TDOA_INC_ADAPT_K（漂移自适应系数）"
+
     w = sysmodel.TdoaWindow()
     for x in (1000, 1010, 1020):
         w.push(x)
@@ -255,11 +271,30 @@ def _r_win_gate():
     accepted = w.push(1020 + 10000)      # 跳变 10000 DTU，门限一定拒绝
     if accepted:
         return False, "3σ 门限没有拒绝跳变样本（固件里是会拒绝的）"
-    if w.inc != inc_before:
-        return False, ("拒绝之后漂移量变了（%d -> %d）；固件里 inc 不会更新，"
-                       "pred 因此冻结" % (inc_before, w.inc))
-    return True, ("3σ 门限拒绝跳变样本后 inc 冻结在 %d（复现固件现状："
-                  "被拒后没有恢复机制）" % w.inc)
+    if w.inc == inc_before:
+        return False, ("拒绝之后漂移量没有跟着走（还是 %d）；固件里 inc 会"
+                       "朝被拒样本的方向自适应" % inc_before)
+    if w.rej_streak != 1:
+        return False, ("拒绝之后连续计数不是 1（rej_streak=%d）"
+                       % w.rej_streak)
+    inc_adapted = w.inc
+
+    # 连拒到上限之后，门限必须放弃：样本强制收进窗口，窗口不再冻结
+    n_before = w.n
+    accepted2 = w.push(12000)
+    if not accepted2:
+        return False, ("连续拒绝 %d 次之后样本还是被挡住了；固件里到了上限"
+                       "就把样本收进窗口（门限不能锁死）"
+                       % sysmodel.TdoaWindow.REJ_STREAK_MAX)
+    if w.n != n_before + 1:
+        return False, ("强制收进来的样本没有进窗口（n=%d -> %d）"
+                       % (n_before, w.n))
+    if w.rej_streak != 0:
+        return False, "强制收样之后连续计数没有清零（rej_streak=%d）" % w.rej_streak
+    return True, ("3σ 门限拒绝跳变样本，但不会锁死：漂移自适应（inc %d -> %d）、"
+                  "连拒 %d 次之后样本强制收进窗口"
+                  % (inc_before, inc_adapted,
+                     sysmodel.TdoaWindow.REJ_STREAK_MAX))
 
 
 def _r_win_arithmetic():
@@ -350,6 +385,40 @@ def _r_gate_matches_firmware():
     return True, ("固件=%s 判据，模拟器默认策略 %r 一致"
                    % (want, solver.FIRMWARE_POLICY))
 
+def _r_cold_start():
+    """冷启动：信任域会长大，水平分支也有同样的上限（R7-M2 / P0-A + P1-B）。
+
+    冷启动从锚点质心起步，可能离标签二十米。步长上限写死 30 cm、迭代
+    预算只有 12 次的话，迭代最多走 3.6 m —— 走不过一个房间，停在房间
+    中间，把几百厘米的误差当成答案发出去（实测：7 m 网格的远角差 328 cm，
+    平均差 124 cm）。
+
+    固件现在：信任域随**实际走出的步长**一起长大（天花板
+    DL_TDOA_TRUST_MAX_CM），迭代预算 24 次，水平分支和 3D 分支共用同一
+    个上限。Python 端必须一模一样。
+    """
+    if not _has(SOLVER_C, r"gn_trust_grow"):
+        return False, "C 里找不到 gn_trust_grow（信任域不会长大）"
+    if not _has(PROTO_C, r"DL_TDOA_TRUST_MAX_CM"):
+        return False, "C 里找不到 DL_TDOA_TRUST_MAX_CM（信任域的天花板）"
+    if not _has(SOLVER_C, r"gn_cap_step\(delta, 2,"):
+        return False, "C 里水平分支没有步长上限"
+    if not _has(SOLVER_C, r"capped = gn_cap_step\(delta, 2,"):
+        return False, "C 里水平分支的线搜索没有跟着上限走"
+
+    # the mirror's trust region has to grow the same way
+    grew = solver._trust_grow(solver.STEP_MAX_CM, 500.0)
+    want = min(2.0 * 500.0, solver.TRUST_MAX_CM)
+    if abs(grew - want) > 1e-6:
+        return False, ("Python 端的信任域长大规则和固件不一致（%f != %f）"
+                       % (grew, want))
+    if solver._trust_grow(solver.TRUST_MAX_CM,
+                           solver.TRUST_MAX_CM) != solver.TRUST_MAX_CM:
+        return False, "Python 端的信任域越过了天花板"
+    return True, ("信任域天花板 %d cm、迭代预算 %d 次、水平分支同样有上限"
+                  % (solver.TRUST_MAX_CM, solver.MAX_ITER))
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -362,7 +431,8 @@ RULES = (
     ("solver", "旧 n<5 规则已删除", _r_legacy_gone),
     ("solver", "三条守卫都在", _r_three_guards),
     ("solver", "3D 接受判据与固件一致", _r_gate_matches_firmware),
-    ("window", "3σ 门限与漂移冻结", _r_win_gate),
+    ("solver", "冷启动信任域与上限一致", _r_cold_start),
+    ("window", "3σ 门限不会锁死", _r_win_gate),
     ("window", "窗口均值/漂移/噪声", _r_win_arithmetic),
     ("window", "权重上下限截断", _r_win_weight),
     ("window", "int32 溢出保护", _r_win_overflow),

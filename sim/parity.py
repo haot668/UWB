@@ -179,6 +179,10 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_STEP_MAX_CM", 1),
         ("solver.BACKTRACKS", solver.BACKTRACKS,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_BACKTRACKS", 1),
+        # R7-M2 / P0-A: the ceiling of the trust region.  The 30 cm of
+        # DL_TDOA_STEP_MAX_CM alone makes a cold start impossible.
+        ("solver.TRUST_MAX_CM", solver.TRUST_MAX_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_TRUST_MAX_CM", 1),
         ("solver.GAIN_SQ", solver.GAIN_SQ,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_3D_GAIN_SQ", 1),
         # R7-M3 / P0-M3: the hysteresis of the height state machine.
@@ -186,13 +190,13 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_ENTER_FRAMES", 1),
         ("solver.Z_EXIT_FRAMES", solver.Z_EXIT_FRAMES,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_EXIT_FRAMES", 1),
+        # R7-M2 / P0-B: the absolute residual gate and the convergence flag.
         ("solver.RMS_ABS_MAX_CM", solver.RMS_ABS_MAX_CM,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_RMS_ABS_MAX_CM", 1),
         ("solver.RMS_ABS_SIGMA_K", solver.RMS_ABS_SIGMA_K,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_RMS_ABS_SIGMA_K", 1),
         ("solver.CONV_STEP_CM", solver.CONV_STEP_CM,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_CONV_STEP_CM", 1),
-
 
         # --- TDOA window (shared/shared_data/tdoa_window.h) ---------------- #
         ("sysmodel.TdoaWindow.N", TW.N,
@@ -205,6 +209,13 @@ def _checks():
          "shared/shared_data/tdoa_window.h", "DL_TDOA_REJ_K", 1),
         ("sysmodel.TdoaWindow.SIGMA_MIN_SAMPLES", TW.SIGMA_MIN_SAMPLES,
          "shared/shared_data/tdoa_window.h", "DL_TDOA_SIGMA_MIN_SAMPLES", 1),
+        # R7-M4 / P0-M4: the gate has to be able to give up.  These two
+        # constants are what keep the 3-sigma gate from locking itself out
+        # (see algo_rules._r_win_gate).
+        ("sysmodel.TdoaWindow.REJ_STREAK_MAX", TW.REJ_STREAK_MAX,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_REJ_STREAK_MAX", 1),
+        ("sysmodel.TdoaWindow.INC_ADAPT_K", TW.INC_ADAPT_K,
+         "shared/shared_data/tdoa_window.h", "DL_TDOA_INC_ADAPT_K", 1),
 
         # --- clock model (shared/shared_data/clock_sync.h) ----------------- #
         ("clkmodel.CS_DEFAULT_FACTOR_PROC_VAR",

@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "downlink_protocol.h"
+#include "tdoa_window.h"
 
 #define MAXA  DL_MAX_ANCHORS
 
@@ -683,6 +684,14 @@ int main(void)
      * the plane of the anchors, a jump of 140 cm on a tag that did not
      * move.
      *
+     * (R7-M2 / P0-A) Network B is the TEN-metre room of case 18, not the
+     * four-metre one this case used before: with the cold start fixed
+     * (P0-A) the 3D fit of the small room CONVERGES -- it finds the right
+     * height, it is only that the height is not observable there, so the
+     * frame is no longer a REFUSED one but an "uncertain height" one.
+     * The refused frame is the nearly coplanar one in the big room, and
+     * that is the frame the grace period is about.
+     *
      * The seed is reset before every frame on purpose: the state machine
      * must not depend on the seed, and a seed carried over from the other
      * network would change the fit (and with it the mode) of the frame. */
@@ -699,10 +708,10 @@ int main(void)
         good[1] = (dl_anchor_entry_t){ 2,  400,   0, 200 };
         good[2] = (dl_anchor_entry_t){ 3,  400, 300, 280 };
         good[3] = (dl_anchor_entry_t){ 4,    0, 300, 220 };
-        bad[0]  = (dl_anchor_entry_t){ 1,    0,   0, 215 };
-        bad[1]  = (dl_anchor_entry_t){ 2,  400,   0, 200 };
-        bad[2]  = (dl_anchor_entry_t){ 3,  400, 300, 200 };
-        bad[3]  = (dl_anchor_entry_t){ 4,    0, 300, 200 };
+        bad[0]  = (dl_anchor_entry_t){ 1,    0,    0, 215 };
+        bad[1]  = (dl_anchor_entry_t){ 2, 1000,    0, 200 };
+        bad[2]  = (dl_anchor_entry_t){ 3, 1000, 1000, 200 };
+        bad[3]  = (dl_anchor_entry_t){ 4,    0, 1000, 200 };
         flat[0] = (dl_anchor_entry_t){ 1,    0,   0, 200 };
         flat[1] = (dl_anchor_entry_t){ 2,  400,   0, 200 };
         flat[2] = (dl_anchor_entry_t){ 3,  400, 300, 200 };
@@ -712,7 +721,7 @@ int main(void)
             float d;
             d = dist_cm(&good[i], 130, 80, 60) - dist_cm(&good[0], 130, 80, 60);
             toa_good[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
-            d = dist_cm(&bad[i], 130, 80, 60) - dist_cm(&bad[0], 130, 80, 60);
+            d = dist_cm(&bad[i], 300, 400, 60) - dist_cm(&bad[0], 300, 400, 60);
             toa_bad[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
             d = dist_cm(&flat[i], 130, 80, 60) - dist_cm(&flat[0], 130, 80, 60);
             toa_flat[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
@@ -806,7 +815,80 @@ int main(void)
                "case 22: with no measured height the plane is the reference");
     }
 
-        /* ── Case 24: the ABSOLUTE RESIDUAL GATE (R7-M2 / P0-B) ─────────────
+    /* ── Case 23: the TDOA window's gate must not lock itself out ─────
+     *
+     * The gate throws away the samples that miss the prediction of the
+     * next one -- that is its job.  But when the tag changes its motion
+     * the window's drift estimate goes stale, the prediction goes wrong,
+     * and then EVERY following sample misses it too: the gate locks
+     * itself out, the window freezes on an old series, and the reported
+     * position is the place where the tag was seconds ago.
+     *
+     * Two guards prevent that (R7-M4 / P0-M4):
+     *   - the drift estimate FOLLOWS the rejected sample, and
+     *   - after DL_TDOA_REJ_STREAK_MAX rejections in a row the sample
+     *     goes into the window ANYWAY.
+     *
+     * Before the fix the second guard did not exist and the moving
+     * scenarios lost the tag completely (176 cm of error in the
+     * simulator, and the position frozen several seconds behind). */
+    {
+        dl_tdoa_window_t w;
+        int r1, r2, n0;
+        int32_t inc0;
+
+        printf("\n--- case 23: the TDOA window's 3-sigma gate must not lock out\n");
+
+        dl_tdoa_win_clear(&w);
+        dl_tdoa_win_push(&w, 1000);
+        dl_tdoa_win_push(&w, 1010);
+        dl_tdoa_win_push(&w, 1020);
+        inc0 = w.inc;
+        expect(w.inc == 10,
+               "case 23: the window's drift should be 10 DTU");
+
+        /* a jump of 10000 DTU: the gate has to reject it ... */
+        r1 = dl_tdoa_win_push(&w, 11020);
+        expect(r1 == 0, "case 23: the gate must reject a jumping sample");
+        expect(w.rej == 1, "case 23: the rejected sample must be counted");
+        expect(w.rej_streak == 1, "case 23: one rejection in a row");
+        expect(w.inc != inc0,
+               "case 23: the drift must follow the rejected sample");
+
+        /* ... but the second rejection in a row ends the lock-out */
+        n0 = (int)w.n;
+        r2 = dl_tdoa_win_push(&w, 12000);
+        expect(r2 == 1,
+               "case 23: the gate must give up after the streak limit");
+        expect((int)w.n == n0 + 1,
+               "case 23: the forced sample must enter the window");
+        expect(w.rej_streak == 0,
+               "case 23: the streak must be cleared after the forced sample");
+
+        /* a normal sample is accepted and clears the counter */
+        expect(dl_tdoa_win_push(&w,
+                (int64_t)w.hist[(w.head + DL_TDOA_WIN_N - 1u) % DL_TDOA_WIN_N]
+                + (int64_t)w.inc) == 1,
+                "case 23: a normal sample must be accepted");
+        expect(w.rej_streak == 0,
+               "case 23: an accepted sample must clear the streak");
+
+        /* the weight's clamps are still the firmware's ones (and the
+         * function is used here so that the compiler does not warn) */
+        expect(fabsf(dl_tdoa_win_weight(0.0f) - 1.0f) < 1e-6f,
+               "case 23: an unknown noise must give the neutral weight");
+        expect(fabsf(dl_tdoa_win_weight(1.0f) - 1.0f / 9.0f) < 1e-6f,
+               "case 23: the noise floor must clamp the weight");
+        expect(fabsf(dl_tdoa_win_weight(1000.0f) - 1.0f / 10000.0f) < 1e-9f,
+               "case 23: the noise ceiling must clamp the weight");
+
+        /* and clear() wipes everything */
+        dl_tdoa_win_clear(&w);
+        expect(w.rej_streak == 0 && w.rej == 0 && w.n == 0,
+               "case 23: clear() must reset the window");
+    }
+
+    /* ── Case 24: the ABSOLUTE RESIDUAL GATE (R7-M2 / P0-B) ─────────────
      *
      * A 3D candidate whose residual is metres is the aftermath of a failed
      * iteration, whatever its geometry says.  Such a candidate must be
@@ -841,6 +923,7 @@ int main(void)
         a[4] = (dl_anchor_entry_t){ 5,  600,  600, 800 };
         a[5] = (dl_anchor_entry_t){ 6,  300,  900, 400 };
 
+        toa[0] = 0;   /* the reference anchor: its own delay is the origin */
         for (i = 1; i < 6; i++)
         {
             float d = dist_cm(&a[i], 500, 500, 30) - dist_cm(&a[0], 500, 500, 30);
@@ -859,8 +942,8 @@ int main(void)
                "case 24: the frame is still published (by the horizontal candidate)");
         expect(res.rej3 == DL_TDOA_REJ_RMS,
                "case 24: the 3D candidate must be refused by the residual gate");
-        expect(res.rej3_rms_cm > 100.0f,
-               "case 24: the refused 3D candidate must have a residual over 100 cm");
+        expect(res.rej3_rms_cm > DL_TDOA_RMS_ABS_MAX_CM,
+               "case 24: the refused 3D candidate must be over the absolute gate");
         expect(res.mode == DL_SOLVE_MODE_2D_FALLBACK,
                "case 24: the published mode must be the horizontal fallback");
 
@@ -894,5 +977,93 @@ int main(void)
                "case 24: a good 3D fit must be under the absolute gate");
     }
 
-printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
+    /* ── case 25: the COLD START (R7-M2 / P0-A + P1-B) ─────────────────
+     *
+     * The first frame of a zone has no previous solution: the solve starts
+     * at the centroid of the anchors, which can be ten metres away from the
+     * tag.  With a FIXED step limit of 30 cm and twelve iterations the
+     * iteration could travel 3.6 m at most, so it stopped in the middle of
+     * the room and published a position that was hundreds of centimetres
+     * off -- with a residual that passed every gate.
+     *
+     * The fix (P0-A): the trust region GROWS with the step that was actually
+     * taken (up to DL_TDOA_TRUST_MAX_CM), the iteration budget went from 12
+     * to 24, and the horizontal branch got the same step limit as the 3D one
+     * (P1-B).
+     *
+     * The acceptance: eight anchors on a 7 m grid, a tag somewhere in a
+     * 7 x 7 grid of points, NO seed at all -- and the first frame has to
+     * land within 50 cm. */
+    {
+        dl_anchor_entry_t net[8];
+        uint64_t toa[8];
+        int i, j, k;
+        int n_ok = 0, n_refused = 0;
+        float sum = 0.0f, worst = 0.0f;
+        float far_err = -1.0f;      /* the far corner (2100, 2100) */
+
+        net[0] = (dl_anchor_entry_t){ 1,    0,    0, 200 };
+        net[1] = (dl_anchor_entry_t){ 2,  700,    0, 200 };
+        net[2] = (dl_anchor_entry_t){ 3, 1400,    0, 200 };
+        net[3] = (dl_anchor_entry_t){ 4,    0,  700, 200 };
+        net[4] = (dl_anchor_entry_t){ 5,  700,  700, 200 };
+        net[5] = (dl_anchor_entry_t){ 6, 1400,  700, 200 };
+        net[6] = (dl_anchor_entry_t){ 7,    0, 1400, 200 };
+        net[7] = (dl_anchor_entry_t){ 8,  700, 1400, 200 };
+
+        for (j = 0; j < 7; j++)
+        {
+            for (i = 0; i < 7; i++)
+            {
+                float tx = (float)i * 350.0f;
+                float ty = (float)j * 350.0f;
+                float x = 0.0f, y = 0.0f, z = 0.0f, rms = 0.0f;
+                uint8_t ninl = 0, mode = 0;
+                float err;
+                int ret;
+
+                toa[0] = 0;   /* the reference anchor: its delay is the origin */
+                for (k = 1; k < 8; k++)
+                {
+                    float d = dist_cm(&net[k], tx, ty, 100.0f)
+                            - dist_cm(&net[0], tx, ty, 100.0f);
+                    toa[k] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+                }
+
+                /* NO seed at all: this is the very first frame of a zone. */
+                ret = tdoa_solve_seeded_w(net, toa, 8, NULL, NULL,
+                                          &x, &y, &z, &rms, &ninl, &mode);
+                if (ret < 0)
+                {
+                    n_refused++;
+                    continue;
+                }
+                err = sqrtf((x - tx) * (x - tx) + (y - ty) * (y - ty));
+                n_ok++;
+                sum += err;
+                if (err > worst) worst = err;
+                if (i == 6 && j == 6) far_err = err;
+            }
+        }
+
+        printf("\n--- case 25: the cold start (8 anchors, 7 x 7 grid, no seed)\n"
+               "    solved %d / refused %d   mean xy err %.1f cm   worst %.1f cm"
+               "   far corner %.1f cm\n",
+               n_ok, n_refused,
+               (n_ok > 0) ? sum / (float)n_ok : 0.0f,
+               (double)worst, (double)far_err);
+
+        expect(n_ok >= 47,
+               "case 25: the cold start must solve at least 47 of the 49 points");
+        expect(n_refused <= 2,
+               "case 25: the cold start must not refuse more than 2 points");
+        expect(far_err >= 0.0f && far_err < 50.0f,
+               "case 25: the far corner of the grid must be within 50 cm");
+        expect((n_ok > 0) && (sum / (float)n_ok) < 50.0f,
+               "case 25: the mean error of the cold start must be under 50 cm");
+        expect(worst < 60.0f,
+               "case 25: the worst point of the cold start must be under 60 cm");
+    }
+
+    printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
 }
