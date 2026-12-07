@@ -806,5 +806,93 @@ int main(void)
                "case 22: with no measured height the plane is the reference");
     }
 
-    printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
+        /* ── Case 24: the ABSOLUTE RESIDUAL GATE (R7-M2 / P0-B) ─────────────
+     *
+     * A 3D candidate whose residual is metres is the aftermath of a failed
+     * iteration, whatever its geometry says.  Such a candidate must be
+     * thrown away BEFORE the gain test compares it with the horizontal
+     * reference: a gain test that compares a residual of 113 cm with a
+     * residual of 168 cm is comparing two failures.
+     *
+     * The network is four anchors on the ground plus two raised ones, so a
+     * 3D fit is possible at all.  The measurements carry a growing
+     * per-anchor bias (bias * i), which is what a drifting clock or a
+     * wrong calibration looks like.
+     *
+     * At bias = 64 cm the 3D candidate comes out with a residual of
+     * ~113 cm -- and it WOULD have won the gain test
+     * (113^2 <= 0.6 * 168^2 + 0.25), so only the absolute gate stops it.
+     * The gate is therefore before the gain test, and the test below
+     * checks exactly that. */
+    {
+        dl_tdoa_seed_t seed;
+        dl_tdoa_track_t track;
+        dl_tdoa_result_t res;
+        uint64_t toa[MAXA];
+        float r3, r2;
+        int i, ret;
+
+        printf("\n--- case 24: the absolute residual gate refuses the 3D candidate\n");
+
+        a[0] = (dl_anchor_entry_t){ 1,    0,    0,    0 };
+        a[1] = (dl_anchor_entry_t){ 2, 1200,    0,    0 };
+        a[2] = (dl_anchor_entry_t){ 3, 1200, 1200,    0 };
+        a[3] = (dl_anchor_entry_t){ 4,    0, 1200,    0 };
+        a[4] = (dl_anchor_entry_t){ 5,  600,  600, 800 };
+        a[5] = (dl_anchor_entry_t){ 6,  300,  900, 400 };
+
+        for (i = 1; i < 6; i++)
+        {
+            float d = dist_cm(&a[i], 500, 500, 30) - dist_cm(&a[0], 500, 500, 30);
+            d += 64.0f * (float)i;
+            toa[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+        }
+        memset(&seed, 0, sizeof(seed));
+        memset(&track, 0, sizeof(track));
+        memset(&res, 0, sizeof(res));
+        ret = tdoa_solve_tracked(a, toa, 6, &seed, NULL, &track, &res);
+        printf("    biased: ret=%d mode=%s rej3=%u rej3rms=%.2f rms=%.2f\n",
+               ret, mode_name(res.mode), (unsigned)res.rej3,
+               (double)res.rej3_rms_cm, (double)res.rms_cm);
+
+        expect(ret == 0,
+               "case 24: the frame is still published (by the horizontal candidate)");
+        expect(res.rej3 == DL_TDOA_REJ_RMS,
+               "case 24: the 3D candidate must be refused by the residual gate");
+        expect(res.rej3_rms_cm > 100.0f,
+               "case 24: the refused 3D candidate must have a residual over 100 cm");
+        expect(res.mode == DL_SOLVE_MODE_2D_FALLBACK,
+               "case 24: the published mode must be the horizontal fallback");
+
+        /* the refused candidate would have WON the gain test -- so the
+         * gate, not the gain test, is what stopped it */
+        r3 = res.rej3_rms_cm;
+        r2 = res.rms_cm;
+        expect((r3 * r3) <= (DL_TDOA_3D_GAIN_SQ * r2 * r2 + 0.25f),
+               "case 24: the refused 3D candidate would have won the gain test");
+
+        /* the same network WITHOUT the bias: the 3D candidate fits, it is
+         * published, and nothing is refused */
+        for (i = 1; i < 6; i++)
+        {
+            float d = dist_cm(&a[i], 500, 500, 30) - dist_cm(&a[0], 500, 500, 30);
+            toa[i] = (uint64_t)(int64_t)(d / CM_PER_DTU);
+        }
+        memset(&seed, 0, sizeof(seed));
+        memset(&track, 0, sizeof(track));
+        memset(&res, 0, sizeof(res));
+        ret = tdoa_solve_tracked(a, toa, 6, &seed, NULL, &track, &res);
+        printf("    clean:  ret=%d mode=%s rej3=%u rej3rms=%.2f rms=%.2f\n",
+               ret, mode_name(res.mode), (unsigned)res.rej3,
+               (double)res.rej3_rms_cm, (double)res.rms_cm);
+
+        expect(res.rej3 == DL_TDOA_REJ_NONE,
+               "case 24: a good 3D fit must not be refused");
+        expect(res.mode == DL_SOLVE_MODE_3D,
+               "case 24: a good 3D fit must be published as 3D");
+        expect(res.rms_cm <= DL_TDOA_RMS_ABS_MAX_CM,
+               "case 24: a good 3D fit must be under the absolute gate");
+    }
+
+printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
 }

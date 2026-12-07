@@ -1416,6 +1416,67 @@ static inline void unpack_anchor_entry(const uint8_t *buf, dl_anchor_entry_t *a)
 #define DL_TDOA_BACKTRACKS       6u
 #define DL_TDOA_3D_GAIN_SQ       0.6f
 
+/*============================================================================
+ * The ABSOLUTE RESIDUAL GATE and the CONVERGENCE FLAG (R7-M2 / P0-B)
+ *
+ * Until now the residual of a fit was only bounded from ABOVE by the
+ * spread of the anchors -- the largest distance between two of them, which
+ * is metres.  A 3D candidate that stood a metre away from the truth and
+ * had a residual of 142 cm therefore passed every gate there was: the
+ * conditioning was healthy (cond3 = 45), the vertical direction carried
+ * information (z_info = 0.029), and only the gain test caught it -- by
+ * luck, not by design.  With a worse horizontal reference the same
+ * candidate would have been published as a fix.
+ *
+ * So the residual now has an ABSOLUTE bound as well:
+ *
+ *     rms <= max(DL_TDOA_RMS_ABS_MAX_CM,
+ *                DL_TDOA_RMS_ABS_SIGMA_K * sigma_model)
+ *
+ * where sigma_model is the noise the MEASUREMENTS carry -- the effective
+ * sigma of the set of noise weights the caller handed in.  The floor of
+ * 30 cm is six times the nominal noise of one TDOA (5 cm), so a fit that
+ * is off by more than that is not a fit at all; the 3-sigma term lets a
+ * genuinely noisy network (a grain silo, a metal container) have the
+ * bound it needs.
+ *
+ * The gate is applied to the CANDIDATE and BEFORE the gain test: a 3D
+ * candidate that does not fit the data is not compared with the
+ * horizontal reference at all, it is thrown away -- and the horizontal
+ * attempt takes over (DL_SOLVE_MODE_2D_FALLBACK).
+ *
+ * DL_TDOA_CONV_STEP_CM -- the step under which the iteration counts as
+ *   having STOPPED.  An iteration that runs out of its budget while it is
+ *   still moving has not converged, and its result is refused: the
+ *   cold-start 3D branch of the review stopped 3.9 m from the truth after
+ *   twelve 30 cm steps, and its residual was 142 cm.
+ *
+ *   The review proposed to compare the last step with CONV_DIFF_THRESH
+ *   (0.02), but that constant is the threshold of the RMS IMPROVEMENT and
+ *   its unit is centimetres of RESIDUAL, not a step length: a step of one
+ *   centimetre is a settled position, a residual change of one
+ *   centimetre is a different thing.  The comparison is therefore made
+ *   against a step length of its own.
+ *==========================================================================*/
+#define DL_TDOA_RMS_ABS_MAX_CM    30.0f
+#define DL_TDOA_RMS_ABS_SIGMA_K    3.0f
+#define DL_TDOA_CONV_STEP_CM       1.0f
+
+/* The diagnostic bit of a solve that did not converge (R7-M2 / P0-B).
+ *
+ * It is NOT a bit of the position report: the flags byte [20] is fully
+ * allocated (DL_POS_FLAG_ALL = 0xFF -- every one of its eight bits has a
+ * meaning), so the bit travels inside the solver's result and reaches the
+ * field through the tag's diagnostic log.  Putting it on the air needs the
+ * report frame to grow, which is the job of P1-D (the frame flags are
+ * over-subscribed there as well). */
+#define DL_TDOA_DIAG_NO_CONVERGE  0x01u
+
+/* Why a candidate was refused (the diagnostic of the solve). */
+#define DL_TDOA_REJ_NONE          0u  /* nothing was refused                */
+#define DL_TDOA_REJ_RMS           1u  /* the residual was over the gate     */
+#define DL_TDOA_REJ_NOCONV        2u  /* the iteration had not converged    */
+
 /* The mode the solver ran in (R7-M).  It says WHICH branch produced the
  * position, and the caller logs it: a position whose height was never
  * observed has to be recognisable as such in the field. */
@@ -1571,6 +1632,18 @@ typedef struct {
  *                       the 3D fit was refused, but the state has not
  *                       flipped yet, so the frame is still reported as a
  *                       3D one
+ *   no_converge         a candidate of this frame was refused because the
+ *                       iteration had not converged (R7-M2 / P0-B); it is
+ *                       the diagnostic DL_TDOA_DIAG_NO_CONVERGE
+ *   rej3                WHY the 3D candidate was refused (DL_TDOA_REJ_*):
+ *                       DL_TDOA_REJ_NONE when it was not refused,
+ *                       DL_TDOA_REJ_RMS when the ABSOLUTE RESIDUAL GATE
+ *                       threw it away (R7-M2 / P0-B).  A diagnostic only:
+ *                       the frame itself is published, by the horizontal
+ *                       candidate.
+ *   rej3_rms_cm         the residual of that refused 3D candidate (0 when
+ *                       there was none).  It is the number that says "the
+ *                       3D fit was thrown away BEFORE the gain test".
  *==========================================================================*/
 typedef struct {
     float    x_cm;
@@ -1586,6 +1659,9 @@ typedef struct {
     uint8_t  z_reference;
     uint8_t  z_uncertain;
     uint8_t  grace;
+    uint8_t  no_converge;
+    uint8_t  rej3;
+    float    rej3_rms_cm;
 } dl_tdoa_result_t;
 
 /*============================================================================

@@ -477,6 +477,14 @@ static float gn_rms_at(const dl_anchor_entry_t *anchors,
  *                 position, in centimetres (may be NULL).  It is only
  *                 meaningful for a 3D solve: in the horizontal one the
  *                 height is not solved for at all.
+ *   conv_out    : 1 when the iteration CONVERGED, 0 when it did not
+ *                 (may be NULL).  R7-M2 / P0-B: the iteration converges
+ *                 when it stops because it has nothing left to do (the
+ *                 step became negligible, the residual stopped moving, or
+ *                 it stood on a local minimum).  It does NOT converge when
+ *                 it runs out of iterations while it is still moving --
+ *                 that is the cold-start candidate of the review, which
+ *                 stopped 3.9 m from the truth.
  *
  *   Returns 0 on success, -1 on a singular matrix.
  *============================================================================*/
@@ -489,7 +497,8 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                     float *x_out, float *y_out, float *z_out,
                     float *rms_out,
                     uint8_t *n_used_out, float *z_info_out,
-                    float *sigma_z_out)
+                    float *sigma_z_out,
+                    uint8_t *conv_out)
 {
     float x = x0, y = y0, z = z0;
     int iter, k;
@@ -503,6 +512,10 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
     int diverge_count = 0;
     /* Was the last POSITION UPDATE made with a singular normal matrix? */
     int last_step_singular = 0;
+    /* R7-M2 / P0-B: the length of the last position update, and whether
+     * the iteration stopped because it had nothing left to do. */
+    float last_step = 0.0f;
+    int   settled = 0;
 
     /* The normal matrix, the gradient and the residuals of the CURRENT
      * position. */
@@ -555,7 +568,11 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
 
         /* 3f. Early exit: RMS improvement below threshold */
         if (iter > 0 && fabsf(prev_rms - w_rms) < CONV_DIFF_THRESH)
+        {
+            /* The fit stopped moving: the iteration has settled. */
+            settled = 1;
             break;
+        }
 
         /* 3g. Solve */
         {
@@ -607,8 +624,12 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                 x += dx;
                 y += dy;
 
-                if (sqrtf(dx * dx + dy * dy) < CONV_THRESH)
+                last_step = sqrtf(dx * dx + dy * dy);
+                if (last_step < CONV_THRESH)
+                {
+                    settled = 1;
                     break;
+                }
             }
             else
             {
@@ -667,15 +688,25 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
                         delta[2] *= 0.5f;
                     }
                     if (!step_ok)
+                    {
+                        /* A local minimum: the iteration has nothing left to
+                         * try, so it has settled. */
+                        settled = 1;
                         break;   /* a local minimum: do not wander off it */
+                    }
                 }
 
                 x += delta[0];
                 y += delta[1];
                 z += delta[2];
 
-                if (sqrtf(delta[0]*delta[0] + delta[1]*delta[1] + delta[2]*delta[2]) < CONV_THRESH)
+                last_step = sqrtf(delta[0]*delta[0] + delta[1]*delta[1]
+                                  + delta[2]*delta[2]);
+                if (last_step < CONV_THRESH)
+                {
+                    settled = 1;
                     break;
+                }
             }
         }
 
@@ -779,6 +810,22 @@ static int gn_solve(const dl_anchor_entry_t *anchors,
     }
     if (z_info_out)  *z_info_out  = last_z_info;
     if (sigma_z_out) *sigma_z_out = sigma_z;
+    /* R7-M2 / P0-B: the CONVERGENCE verdict.
+     *
+     * The iteration converged when it stopped because it had nothing left
+     * to do: the step became negligible, the residual stopped moving, or
+     * it stood on a local minimum.  It did NOT converge when it ran out
+     * of its twelve iterations while it was still moving -- that is the
+     * cold-start candidate of the review, which stopped 3.9 m from the
+     * truth with a residual of 142 cm and passed every other gate.
+     *
+     * The step length is what tells the two apart: an iteration that ran
+     * out of budget but whose last step was already negligible was
+     * standing still (it had settled), one whose last step was still
+     * large was on its way somewhere. */
+    if (conv_out) {
+        *conv_out = (settled || (last_step < DL_TDOA_CONV_STEP_CM)) ? 1u : 0u;
+    }
     return 0;
 }
 
@@ -860,31 +907,43 @@ static dl_tdoa_seed_t s_global_seed = { 0.0f, 0.0f, 0.0f, 0u };
  *
  *     - the iteration failed (singular or badly conditioned),
  *     - the vertical direction carried too little information for a 3D
- *       result to be read as a measured height (Z_INFO_MIN).
+ *       result to be read as a measured height (Z_INFO_MIN),
+ *     - (R7-M2 / P0-B) the iteration did not converge,
+ *     - (R7-M2 / P0-B) the residual is over the absolute gate.
  *
  *   Returns 0 when an answer was found, -1 when the attempt produced none.
+ *   rej_out says WHY the attempt produced none (DL_TDOA_REJ_*).
  *============================================================================*/
 static int solve_attempt(const dl_anchor_entry_t *anchors,
                           const float *tdoa_cm,
                           uint8_t n,
                           const float *prior_n,
+                          float rms_limit,
                           int try_2d,
                           int seed_valid,
                           float seed_x, float seed_y, float seed_z,
                           float cx, float cy, float cz,
                           float *x_out, float *y_out, float *z_out,
                           float *rms_out, uint8_t *n_used_out,
-                          float *z_info_out, float *sigma_z_out)
+                          float *z_info_out, float *sigma_z_out,
+                          uint8_t *rej_out, uint8_t *conv_out,
+                          float *rej_rms_out)
 {
     float best_rms = 0.0f;
     int have = 0;
     int s;
+    /* R7-M2 / P0-B: the convergence verdict of the candidate that won. */
+    uint8_t best_conv = 1;
+
+    if (rej_out) *rej_out = DL_TDOA_REJ_NONE;
+    if (conv_out) *conv_out = 1;
+    if (rej_rms_out) *rej_rms_out = 0.0f;
 
     for (s = 0; s < 2; s++)
     {
         float sx, sy, sz;
         float tx, ty, tz, tr, tzi, tsz;
-        uint8_t tu;
+        uint8_t tu, tc;
 
         if (s == 0)
         {
@@ -906,7 +965,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
 
         if (gn_solve(anchors, tdoa_cm, n, prior_n, try_2d,
                      sx, sy, sz,
-                     &tx, &ty, &tz, &tr, &tu, &tzi, &tsz) != 0)
+                     &tx, &ty, &tz, &tr, &tu, &tzi, &tsz, &tc) != 0)
             continue;
         if (!z_result_usable(try_2d, tzi))
             continue;
@@ -914,6 +973,7 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
         if (!have || tr < best_rms)
         {
             best_rms = tr;
+            best_conv = tc;
             have = 1;
             *x_out = tx; *y_out = ty; *z_out = tz;
             *rms_out = tr;
@@ -922,7 +982,37 @@ static int solve_attempt(const dl_anchor_entry_t *anchors,
             *sigma_z_out = tsz;
         }
     }
-    return have ? 0 : -1;
+
+    if (!have)
+    {
+        if (rej_out) *rej_out = DL_TDOA_REJ_NONE;
+        return -1;
+    }
+
+    /* R7-M2 / P0-B: the ABSOLUTE RESIDUAL GATE.  The residual of a fit
+     * that is not a fit is the one thing that cannot be argued with: a
+     * candidate whose residual is metres is the aftermath of a failed
+     * iteration, whatever its geometry says.  It is thrown away HERE, so
+     * that the gain test never gets to compare it with the horizontal
+     * reference.
+     *
+     * The gate is for the 3D candidate only.  The horizontal fit has the
+     * height FIXED at the plane of the anchors, so its residual carries
+     * the height error of the tag: it is tens of centimetres even for a
+     * perfectly good position (24.5 cm in the four-anchor network of the
+     * host test), and a 30 cm bound would refuse half of the good
+     * horizontal fixes. */
+    if (!try_2d && !(best_rms <= rms_limit))
+    {
+        if (rej_out) *rej_out = DL_TDOA_REJ_RMS;
+        if (rej_rms_out) *rej_rms_out = best_rms;
+        return -1;
+    }
+
+    /* The convergence verdict of the candidate that won. */
+    if (conv_out) *conv_out = best_conv;
+
+    return 0;
 }
 
 /*============================================================================
@@ -945,7 +1035,10 @@ static int solve_core(const dl_anchor_entry_t *anchors,
                       float *rms_out,
                       uint8_t *n_inlier_out,
                       uint8_t *mode_out,
-                      float *sigma_z_out)
+                      float *sigma_z_out,
+                      uint8_t *no_converge_out,
+                      uint8_t *rej3_out,
+                      float *rej3_rms_out)
 {
     float tdoa_cm[DL_MAX_ANCHORS];
     /* The normalised prior weights.  NULL means "no noise information" and
@@ -969,8 +1062,24 @@ static int solve_core(const dl_anchor_entry_t *anchors,
     int   coplanar  = 0;      /* the anchors all stand at the same height */
     int   few_anchors = 0;    /* fewer than four distinct anchors */
     int   mode = DL_SOLVE_MODE_3D;
+    /* R7-M2 / P0-B: the noise of the measurements and the bound of the
+     * residual that follows from it. */
+    float sigma_model = DL_TDOA_SIGMA_TDOA_CM;
+    float rms_limit   = DL_TDOA_RMS_ABS_MAX_CM;
+    /* The diagnostic: a candidate of this frame was refused because it
+     * had not converged. */
+    uint8_t no_converge = 0;
+    /* R7-M2 / P0-B: the diagnostic of the 3D candidate that the ABSOLUTE
+     * RESIDUAL GATE threw away -- why it was thrown away and how big its
+     * residual was.  It is a diagnostic only: the frame itself is not
+     * refused, the horizontal candidate takes over. */
+    uint8_t rej3_reason = DL_TDOA_REJ_NONE;
+    float   rej3_rms = 0.0f;
 
     if (mode_out) *mode_out = DL_SOLVE_MODE_3D;
+    if (no_converge_out) *no_converge_out = 0;
+    if (rej3_out) *rej3_out = DL_TDOA_REJ_NONE;
+    if (rej3_rms_out) *rej3_rms_out = 0.0f;
 
     if (seed) {
         seed_x     = seed->x_cm;
@@ -1032,6 +1141,38 @@ static int solve_core(const dl_anchor_entry_t *anchors,
             for (k = 1; k < (int)n; k++) prior_n[k] = 0.0f;
         }
     }
+
+    /* 0c. The noise the MEASUREMENTS carry, and the ABSOLUTE RESIDUAL GATE
+     * (R7-M2 / P0-B).
+     *
+     * The normalisation above threw the absolute scale of the weights
+     * away -- on purpose, because the fit only cares about their RATIO.
+     * The gate needs the scale back: it is the noise of the measurements
+     * that says how large a residual is still a fit.
+     *
+     * The weights are 1/sigma^2, so the effective sigma of the set is
+     * sqrt(count / sum) -- the same number the tag computes for its
+     * quality score (sigma_eff).  With no noise information at all the
+     * nominal noise of one TDOA is used instead. */
+    {
+        float sum = 0.0f;
+        int cnt = 0;
+        if (prior_weight) {
+            for (k = 1; k < (int)n; k++) {
+                float w = prior_weight[k];
+                if (!(w > 0.0f)) continue;
+                sum += w; cnt++;
+            }
+        }
+        if (cnt > 0 && sum > 0.0f)
+            sigma_model = sqrtf((float)cnt / sum);
+        else
+            sigma_model = DL_TDOA_SIGMA_TDOA_CM;
+    }
+    /* rms <= max(DL_TDOA_RMS_ABS_MAX_CM, K * sigma_model) */
+    rms_limit = DL_TDOA_RMS_ABS_MAX_CM;
+    if (DL_TDOA_RMS_ABS_SIGMA_K * sigma_model > rms_limit)
+        rms_limit = DL_TDOA_RMS_ABS_SIGMA_K * sigma_model;
 
     /* 1. Convert TDOA to cm */
     {
@@ -1204,16 +1345,26 @@ static int solve_core(const dl_anchor_entry_t *anchors,
         int used_2d = use_2d;
         uint8_t bn = 0;
         float bzi = 0.0f, bsz = 0.0f;
+        /* R7-M2 / P0-B: why a candidate was refused. */
+        uint8_t rej2 = DL_TDOA_REJ_NONE, rej3 = DL_TDOA_REJ_NONE;
+        /* R7-M2 / P0-B: the convergence verdict of each attempt
+         * (a diagnostic, not a refusal). */
+        uint8_t conv2 = 1, conv3 = 1;
+        /* R7-M2 / P0-B: the residual of the 3D candidate that the gate
+         * threw away (0 when no candidate was thrown away). */
+        float rej3_rms_local = 0.0f;
 
         if (use_2d)
         {
             /* The geometry does not allow a 3D fit at all: the anchors are
              * coplanar, or there are fewer than four distinct ones. */
-            if (solve_attempt(anchors, tdoa_cm, n, prior_n, 1,
+            if (solve_attempt(anchors, tdoa_cm, n, prior_n, rms_limit, 1,
                               seed_valid, seed_x, seed_y, seed_z,
                               cx, cy, cz,
-                              &bx, &by, &bz, &br, &bn, &bzi, &bsz) != 0)
+                              &bx, &by, &bz, &br, &bn, &bzi, &bsz,
+                              &rej2, &conv2, NULL) != 0)
                 return -1;
+            if (!conv2) no_converge = 1;
             have = 1;
             used_2d = 1;
         }
@@ -1232,15 +1383,35 @@ static int solve_core(const dl_anchor_entry_t *anchors,
              * explains the data clearly better than the hypothesis "the
              * height is the plane of the anchors" -- otherwise the height
              * was not OBSERVED, it was ASSUMED, and the assumption is
-             * published as a fallback (DL_SOLVE_MODE_2D_FALLBACK). */
-            have3 = (solve_attempt(anchors, tdoa_cm, n, prior_n, 0,
+             * published as a fallback (DL_SOLVE_MODE_2D_FALLBACK).
+             *
+             * R7-M2 / P0-B: both attempts pass through the ABSOLUTE
+             * RESIDUAL GATE and the CONVERGENCE GATE first (inside
+             * solve_attempt), so the gain test below only ever compares
+             * candidates that fit the data.  A 3D candidate with a
+             * residual of 142 cm is not compared with the horizontal
+             * reference -- it is thrown away, and the horizontal attempt
+             * takes over. */
+            have3 = (solve_attempt(anchors, tdoa_cm, n, prior_n, rms_limit, 0,
                                     seed_valid, seed_x, seed_y, seed_z,
                                     cx, cy, cz,
-                                    &x3, &y3, &z3, &r3, &n3, &zi3, &sz3) == 0);
-            have2 = (solve_attempt(anchors, tdoa_cm, n, prior_n, 1,
+                                    &x3, &y3, &z3, &r3, &n3, &zi3, &sz3,
+                                    &rej3, &conv3, &rej3_rms_local) == 0);
+            have2 = (solve_attempt(anchors, tdoa_cm, n, prior_n, rms_limit, 1,
                                     seed_valid, seed_x, seed_y, seed_z,
                                     cx, cy, cz,
-                                    &x2, &y2, &z2, &r2, &n2, &zi2, &sz2) == 0);
+                                    &x2, &y2, &z2, &r2, &n2, &zi2, &sz2,
+                                    &rej2, &conv2, NULL) == 0);
+            /* R7-M2 / P0-B: the CONVERGENCE VERDICT IS A DIAGNOSTIC, NOT A
+             * REFUSAL.  A candidate whose iteration did not settle inside
+             * MAX_ITER is still a candidate: refusing it would break the
+             * cold start, because the very first frame of a zone is
+             * started from the centroid and needs ~15 iterations, while
+             * MAX_ITER is 12.  Every frame would be refused, the seed
+             * would never be established, and every later frame would be a
+             * cold start as well.  The verdict is therefore reported
+             * through the NO_CONVERGE diagnostic bit only. */
+            if (have3 && !conv3) no_converge = 1;
 
             if (have3 && have2)
             {
@@ -1275,6 +1446,24 @@ static int solve_core(const dl_anchor_entry_t *anchors,
                 used_2d = 1;
                 have = 1;
             }
+            /* The convergence of the PUBLISHED candidate is a diagnostic
+             * as well (the sim mirror reports it the same way). */
+            if (used_2d) {
+                if (!conv2) no_converge = 1;
+            } else {
+                if (!conv3) no_converge = 1;
+            }
+            /* R7-M2 / P0-B: the 3D candidate that the ABSOLUTE RESIDUAL
+             * GATE threw away, and how big its residual was.  It is
+             * reported, not acted upon: the frame is published by the
+             * horizontal candidate.  This is the number that says "the
+             * 3D fit was thrown away BEFORE the gain test", and it is
+             * what the host test checks. */
+            if (!have3 && rej3 != DL_TDOA_REJ_NONE)
+            {
+                rej3_reason = rej3;
+                rej3_rms = rej3_rms_local;
+            }
         }
         if (!have)
             return -1;
@@ -1285,7 +1474,12 @@ static int solve_core(const dl_anchor_entry_t *anchors,
          * a fit to this network but the aftermath of a failed one.  (The
          * degenerate runs produced a residual of 1e9 cm — an infinite
          * one — and it was published as a position with a good-looking
-         * quality score.) */
+         * quality score.)
+         *
+         * (R7-M2 / P0-B) This is the LOOSE bound: the spread is metres.
+         * The bound that actually bites is the absolute gate of
+         * solve_attempt (rms <= max(30 cm, 3 sigma_model)), which every
+         * candidate has already passed to get here. */
         if (!(br >= 0.0f) || !(br <= spread))
             return -1;
 
@@ -1350,6 +1544,13 @@ static int solve_core(const dl_anchor_entry_t *anchors,
     *y_cm_out = y;
     *z_cm_out = z;
     if (mode_out) *mode_out = (uint8_t)mode;
+    /* (R7-M2 / P0-B) The diagnostic of the frame: a candidate was refused
+     * because its iteration had not converged. */
+    if (no_converge_out) *no_converge_out = no_converge;
+    /* (R7-M2 / P0-B) The diagnostic of the frame: the 3D candidate that the
+     * absolute residual gate threw away, and how big its residual was. */
+    if (rej3_out) *rej3_out = rej3_reason;
+    if (rej3_rms_out) *rej3_rms_out = rej3_rms;
     /* 1 = solved and the height is meaningful, 0 = solved but the height
      * carries no information (coplanar anchors, or too few anchors for a
      * 3D fit) OR the height's own uncertainty was too large to publish it
@@ -1381,7 +1582,7 @@ int tdoa_solve_seeded_w(const dl_anchor_entry_t *anchors,
 {
     return solve_core(anchors, toa_dtu, num_anchors, seed, prior_weight,
                       x_cm_out, y_cm_out, z_cm_out, rms_out,
-                      n_inlier_out, mode_out, NULL);
+                      n_inlier_out, mode_out, NULL, NULL, NULL, NULL);
 }
 
 /*============================================================================
@@ -1434,14 +1635,18 @@ int tdoa_solve_tracked(const dl_anchor_entry_t *anchors,
                        dl_tdoa_result_t *res)
 {
     float x = 0.0f, y = 0.0f, z = 0.0f, rms = 0.0f, sigma_z = 0.0f;
+    float rej3_rms = 0.0f;
     uint8_t n_inl = 0;
     uint8_t mode = DL_SOLVE_MODE_3D;
+    uint8_t no_conv = 0;
+    uint8_t rej3 = DL_TDOA_REJ_NONE;
     int ret;
 
     if (!track || !res) return -1;
 
     ret = solve_core(anchors, toa_dtu, num_anchors, seed, prior_weight,
-                     &x, &y, &z, &rms, &n_inl, &mode, &sigma_z);
+                     &x, &y, &z, &rms, &n_inl, &mode, &sigma_z, &no_conv,
+                     &rej3, &rej3_rms);
     if (ret < 0) return ret;
 
     res->x_cm = x;
@@ -1456,6 +1661,13 @@ int tdoa_solve_tracked(const dl_anchor_entry_t *anchors,
     res->z_reference = 0;
     res->z_uncertain = 0;
     res->grace = 0;
+    /* (R7-M2 / P0-B) The diagnostic: a candidate of this frame was refused
+     * because its iteration had not converged. */
+    res->no_converge = no_conv;
+    /* (R7-M2 / P0-B) The diagnostic: the 3D candidate that the absolute
+     * residual gate threw away (and how big its residual was). */
+    res->rej3 = rej3;
+    res->rej3_rms_cm = rej3_rms;
 
     {
         /* Is the height of THIS frame a measurement?

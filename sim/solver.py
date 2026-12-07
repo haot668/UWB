@@ -47,6 +47,45 @@ SIGMA_Z_MAX_CM = 40.0      # DL_TDOA_SIGMA_Z_MAX_CM (measured, see the docs)
 Z_ENTER_FRAMES = 2         # DL_TDOA_Z_ENTER_FRAMES
 Z_EXIT_FRAMES = 6          # DL_TDOA_Z_EXIT_FRAMES
 
+# R7-M2 / P0-B: the ABSOLUTE RESIDUAL GATE and the CONVERGENCE FLAG.
+#
+# The residual of a fit was only bounded from above by the spread of the
+# anchors -- the largest distance between two of them, which is metres.  A
+# 3D candidate that stood a metre away from the truth and had a residual of
+# 142 cm therefore passed every gate there was, and only the gain test
+# caught it -- by luck, not by design.
+#
+# So the residual now has an absolute bound as well:
+#     rms <= max(RMS_ABS_MAX_CM, RMS_ABS_SIGMA_K * sigma_model)
+# where sigma_model is the noise the MEASUREMENTS carry (the effective
+# sigma of the set of noise weights the caller handed in).  The floor of
+# 30 cm is six times the nominal noise of one TDOA (5 cm); the 3-sigma
+# term lets a genuinely noisy network have the bound it needs.
+#
+# The gate is applied to the CANDIDATE and BEFORE the gain test.
+#
+# CONV_STEP_CM is the step under which the iteration counts as having
+# stopped: an iteration that runs out of its budget while it is still
+# moving has not converged, and that verdict is REPORTED (the NO_CONVERGE
+# diagnostic) but it does not refuse the candidate -- see below.
+RMS_ABS_MAX_CM = 30.0      # DL_TDOA_RMS_ABS_MAX_CM
+RMS_ABS_SIGMA_K = 3.0      # DL_TDOA_RMS_ABS_SIGMA_K
+CONV_STEP_CM = 1.0         # DL_TDOA_CONV_STEP_CM
+
+# Why a candidate was refused (DL_TDOA_REJ_*).
+REJ_NONE = 0
+REJ_RMS = 1
+REJ_NOCONV = 2
+
+# The gate belongs to the firmware that has it.  The policies below emulate
+# OLDER firmwares for the shadow comparison, and the older ones had
+# neither the absolute residual gate nor the convergence flag.
+POLICY_ABS_GATE = {
+    "legacy": False,
+    "r7m":    False,
+    "r7m2":   True,
+}
+
 # The states of the height (DL_TDOA_ZSTATE_*).
 ZSTATE_NONE = 0            # no height has ever been measured
 ZSTATE_MEASURED = 1        # the height is measured, frame after frame
@@ -342,6 +381,10 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
     prev_rms = 1e9
     diverge_count = 0
     last_step_singular = False
+    # R7-M2 / P0-B: the length of the last position update, and whether
+    # the iteration stopped because it had nothing left to do.
+    last_step = 0.0
+    settled = False
 
     for it in range(MAX_ITER):
         ev = _gn_eval(anchors, tdoa_cm, n, prior_w, weight, x, y, z)
@@ -374,6 +417,8 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             diverge_count = 0
 
         if it > 0 and abs(prev_rms - w_rms) < CONV_DIFF_THRESH:
+            # the fit stopped moving: the iteration has settled
+            settled = True
             break
 
         if use_2d:
@@ -397,7 +442,9 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             dy *= damp
             x += dx
             y += dy
-            if math.sqrt(dx * dx + dy * dy) < CONV_THRESH:
+            last_step = math.sqrt(dx * dx + dy * dy)
+            if last_step < CONV_THRESH:
+                settled = True
                 break
         else:
             delta = _solve_3x3([row[:] for row in H], g[:])
@@ -424,12 +471,15 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
             if not step_ok:
                 # no step improves the fit -- the iteration is at a local
                 # minimum and must not wander off it
+                settled = True
                 break
 
             x += delta[0]
             y += delta[1]
             z += delta[2]
-            if math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2) < CONV_THRESH:
+            last_step = math.sqrt(delta[0] ** 2 + delta[1] ** 2 + delta[2] ** 2)
+            if last_step < CONV_THRESH:
+                settled = True
                 break
 
         prev_rms = w_rms
@@ -507,6 +557,12 @@ def gn_solve(anchors, tdoa_cm, num_anchors, use_2d, x0, y0, z0, prior_w=None):
         "x": x, "y": y, "z": z, "rms": ev["w_rms"],
         "n_used": clean, "z_info": last_z_info, "cond3": cond3,
         "sigma_z": sigma_z, "z_too_uncertain": z_too_uncertain,
+        # R7-M2 / P0-B: the CONVERGENCE verdict.  The iteration converged
+        # when it stopped because it had nothing left to do (the step became
+        # negligible, the residual stopped moving, or it stood on a local
+        # minimum); it did NOT converge when it ran out of its twelve
+        # iterations while it was still moving.
+        "converged": bool(settled or last_step < CONV_STEP_CM),
     }
 
 
@@ -646,6 +702,35 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
     #
     # Two starts per branch: the previous solution and the centroid of the
     # anchors.  The start with the smaller residual wins.
+    #
+    # R7-M2 / P0-B: the ABSOLUTE RESIDUAL GATE and the CONVERGENCE VERDICT.
+    # The gate is applied to the CANDIDATE, before the gain test: a 3D
+    # candidate that does not fit the data is not compared with the
+    # horizontal reference at all, it is thrown away -- and the horizontal
+    # attempt takes over.
+    abs_gate = POLICY_ABS_GATE.get(POLICY, True)
+
+    # The noise the MEASUREMENTS carry, and the bound of the residual that
+    # follows from it.  The weights are 1/sigma^2, so the effective sigma
+    # of the set is sqrt(count / sum) -- the same number the tag computes
+    # for its quality score.  With no noise information at all the nominal
+    # noise of one TDOA is used instead.
+    sigma_model = SIGMA_TDOA_CM
+    if prior_weight is not None:
+        wsum = 0.0
+        wcnt = 0
+        for k in range(1, n):
+            w = prior_weight[k]
+            if not (w > 0.0):
+                continue
+            wsum += w
+            wcnt += 1
+        if wcnt > 0 and wsum > 0.0:
+            sigma_model = math.sqrt(float(wcnt) / wsum)
+    rms_limit = RMS_ABS_MAX_CM
+    if RMS_ABS_SIGMA_K * sigma_model > rms_limit:
+        rms_limit = RMS_ABS_SIGMA_K * sigma_model
+
     def _attempt(try_2d):
         best = None
         starts = []
@@ -663,20 +748,36 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
                 continue
             if best is None or r["rms"] < best["rms"]:
                 best = r
-        return best
+        if best is None:
+            return None, REJ_NONE, 0.0
+        # the ABSOLUTE RESIDUAL GATE: a candidate whose residual is metres
+        # is the aftermath of a failed iteration, whatever its geometry says.
+        # It is applied to the 3D candidate ONLY: the horizontal fit has the
+        # height FIXED at the plane of the anchors, so its residual carries
+        # the height error of the tag -- tens of centimetres even for a
+        # perfectly good position.
+        if abs_gate and not try_2d:
+            if not (best["rms"] <= rms_limit):
+                return None, REJ_RMS, best["rms"]
+        return best, REJ_NONE, 0.0
 
     used_2d = True
     best = None
+    rej2 = REJ_NONE
+    rej3 = REJ_NONE
+    rej3_rms = 0.0
+    r3 = None
+    r2 = None
     if use_2d:
         # coplanar anchors, or too few of them for a 3D fit
-        best = _attempt(1)
+        best, rej2, _ = _attempt(1)
     elif POLICY == "legacy":
         # the rule of before R7-M: the 3D attempt first, the horizontal one
         # only when the 3D one could not produce an answer
-        best = _attempt(0)
+        best, rej3, rej3_rms = _attempt(0)
         used_2d = False
         if best is None:
-            best = _attempt(1)
+            best, rej2, _ = _attempt(1)
             used_2d = True
     else:
         # R7-M: the 3D attempt AND the horizontal reference are both run.
@@ -684,8 +785,8 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
         # clearly better than the "the height is the plane of the anchors"
         # hypothesis -- otherwise the height was not observed, it was
         # assumed, and the assumption is published as a fallback.
-        r3 = _attempt(0)
-        r2 = _attempt(1)
+        r3, rej3, rej3_rms = _attempt(0)
+        r2, rej2, _ = _attempt(1)
         if r3 is not None and r2 is not None:
             if r3["rms"] * r3["rms"] <= GAIN_SQ * r2["rms"] * r2["rms"] + 0.25:
                 best = r3
@@ -702,6 +803,15 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
 
     if best is None:
         return None, -1
+
+    # R7-M2 / P0-B: the diagnostic of the frame -- a candidate of this frame
+    # came out of an iteration that had not converged.
+    no_converge = 0
+    if abs_gate:
+        if r3 is not None and not r3["converged"]:
+            no_converge = 1
+        if best is not None and not best["converged"]:
+            no_converge = 1
 
     bx, by, bz, br, bn = best["x"], best["y"], best["z"], best["rms"], best["n_used"]
     if not (br >= 0.0) or not (br <= spread):
@@ -750,6 +860,13 @@ def tdoa_solve_seeded_w(anchors, toa_dtu, num_anchors, seed=None, prior_weight=N
         # position (cm), and whether it was too large to be published.
         "sigma_z": best.get("sigma_z", 0.0),
         "z_too_uncertain": (1 if best.get("z_too_uncertain") else 0),
+        # R7-M2 / P0-B: the diagnostic of the frame.
+        "no_converge": no_converge,
+        "rms_limit": rms_limit,
+        # R7-M2 / P0-B: WHY the 3D candidate was refused and how big its
+        # residual was (0 when it was not refused).
+        "rej3": (rej3 if r3 is None else REJ_NONE),
+        "rej3_rms_cm": (rej3_rms if r3 is None else 0.0),
     }, (1 if z_valid else 0)
 
 

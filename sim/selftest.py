@@ -249,6 +249,89 @@ def run():
                 res4["z_cm"], 65.63, 0.05)
 
     # --------------------------------------------------------------- #
+    # 3f. the ABSOLUTE RESIDUAL GATE (R7-M2 / P0-B)
+    #
+    # The residual of a fit was only bounded from above by the spread of
+    # the anchors -- metres.  A 3D candidate that stood a metre away from
+    # the truth with a residual of 142 cm therefore passed every gate and
+    # was caught by the gain test only by luck.
+    #
+    # Now the residual has an absolute bound as well
+    #     rms <= max(30 cm, 3 * sigma_model)
+    # and it is applied to the CANDIDATE, BEFORE the gain test.
+    #
+    # The network below is the firmware's own case 24: four anchors on the
+    # ground plus two raised ones, with a growing per-anchor bias in the
+    # measurements.  The 3D candidate comes out with a residual of ~113 cm
+    # -- and it WOULD have won the gain test, so only the gate stops it.
+    # --------------------------------------------------------------- #
+    ck.eq("solver.RMS_ABS_MAX_CM", solver.RMS_ABS_MAX_CM, 30.0)
+    ck.eq("solver.RMS_ABS_SIGMA_K", solver.RMS_ABS_SIGMA_K, 3.0)
+    ck.eq("solver.CONV_STEP_CM", solver.CONV_STEP_CM, 1.0)
+    hits = _grep("shared/shared_data/downlink_protocol.h",
+                 r"DL_TDOA_RMS_ABS_MAX_CM")
+    ck.check("firmware: DL_TDOA_RMS_ABS_MAX_CM present", bool(hits),
+             "line %s" % hits)
+    hits = _grep("shared/shared_data/downlink_protocol.h",
+                 r"DL_TDOA_RMS_ABS_SIGMA_K")
+    ck.check("firmware: DL_TDOA_RMS_ABS_SIGMA_K present", bool(hits),
+             "line %s" % hits)
+    hits = _grep("shared/shared_data/downlink_protocol.h",
+                 r"DL_TDOA_CONV_STEP_CM")
+    ck.check("firmware: DL_TDOA_CONV_STEP_CM present", bool(hits),
+             "line %s" % hits)
+
+    A6 = solver.Anchor
+    net6 = [A6(1, 0, 0, 0), A6(2, 1200, 0, 0), A6(3, 1200, 1200, 0),
+            A6(4, 0, 1200, 0), A6(5, 600, 600, 800), A6(6, 300, 900, 400)]
+    truth6 = (500.0, 500.0, 30.0)
+
+    def _toa6(bias):
+        out = [0]
+        r0 = _r(net6[0], truth6)
+        for a in net6[1:]:
+            d = _r(a, truth6) - r0 + bias * len(out)
+            out.append(int(d / solver.CM_PER_DTU))
+        return out
+
+    res6, st6 = solver.tdoa_solve_seeded_w(net6, _toa6(64.0), 6, None, None)
+    ck.check("gate: the biased frame is still solved", res6 is not None,
+             "status=%s" % st6)
+    if res6:
+        ck.eq("gate: the 3D candidate is refused (REJ_RMS)",
+              res6["rej3"], solver.REJ_RMS)
+        ck.check("gate: the refused candidate had a residual over 100 cm",
+                 res6["rej3_rms_cm"] > 100.0,
+                 "rej3_rms_cm=%.2f" % res6["rej3_rms_cm"])
+        ck.eq("gate: the published mode is the horizontal fallback",
+              res6["mode"], solver.SOLVE_MODE_2D_FALLBACK)
+        # the gate comes BEFORE the gain test: the refused candidate
+        # would have won the gain test, so only the gate stopped it
+        ck.check("gate: the refused candidate would have won the gain test",
+                 res6["rej3_rms_cm"] ** 2
+                 <= solver.GAIN_SQ * res6["rms"] ** 2 + 0.25,
+                 "r3=%.2f r2=%.2f" % (res6["rej3_rms_cm"], res6["rms"]))
+
+    res6c, st6c = solver.tdoa_solve_seeded_w(net6, _toa6(0.0), 6, None, None)
+    ck.check("gate: the clean frame is solved", res6c is not None,
+             "status=%s" % st6c)
+    if res6c:
+        ck.eq("gate: a good 3D fit is not refused", res6c["rej3"],
+              solver.REJ_NONE)
+        ck.eq("gate: a good 3D fit is published as 3D",
+              res6c["mode"], solver.SOLVE_MODE_3D)
+        ck.check("gate: a good 3D fit is under the absolute bound",
+                 res6c["rms"] <= solver.RMS_ABS_MAX_CM,
+                 "rms=%.2f" % res6c["rms"])
+
+    # the convergence verdict is a DIAGNOSTIC, not a refusal: the cold
+    # start from the centroid needs ~15 iterations and the budget is 12,
+    # so refusing the non-converged candidates would refuse every frame
+    ck.check("gate: the convergence verdict never refuses a frame",
+             res6 is not None and res6c is not None,
+             "both frames must be published")
+
+    # --------------------------------------------------------------- #
     # 3d. the state machine of the HEIGHT (R7-M3 / P0-M3)
     #
     # The height is a MEASUREMENT, a HELD one, a REFERENCE one or an

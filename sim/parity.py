@@ -186,6 +186,13 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_ENTER_FRAMES", 1),
         ("solver.Z_EXIT_FRAMES", solver.Z_EXIT_FRAMES,
          "shared/shared_data/downlink_protocol.h", "DL_TDOA_Z_EXIT_FRAMES", 1),
+        ("solver.RMS_ABS_MAX_CM", solver.RMS_ABS_MAX_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_RMS_ABS_MAX_CM", 1),
+        ("solver.RMS_ABS_SIGMA_K", solver.RMS_ABS_SIGMA_K,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_RMS_ABS_SIGMA_K", 1),
+        ("solver.CONV_STEP_CM", solver.CONV_STEP_CM,
+         "shared/shared_data/downlink_protocol.h", "DL_TDOA_CONV_STEP_CM", 1),
+
 
         # --- TDOA window (shared/shared_data/tdoa_window.h) ---------------- #
         ("sysmodel.TdoaWindow.N", TW.N,

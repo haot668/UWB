@@ -1381,10 +1381,12 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         } else if (res.z_reference) {
             mname = "2D-z^";
         }
-        { char dbg[128];
-          sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f\r\n",
+        { char dbg[160];
+          sprintf(dbg, "TSLV Z=%u mode=%s n=%d inl=%d rms=%.1f x=%.0f y=%.0f z=%.0f nc=%u rj=%u/%.0f\r\n",
                   z->zone_id, mname, n_valid, n_inlier, (double)rms,
-                  (double)x_cm, (double)y_cm, (double)z_cm);
+                  (double)x_cm, (double)y_cm, (double)z_cm,
+                  (unsigned)(res.no_converge ? 1u : 0u),
+                  (unsigned)res.rej3, (double)res.rej3_rms_cm);
           TAG_DIAG_SOLVE(dbg); }
     }
 
@@ -1544,6 +1546,13 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             out->flags |= DL_POS_FLAG_2D_FALLBACK;
         }
     }
+    /* (R7-M2 / P0-B) The diagnostic NO_CONVERGE has NO bit in this byte:
+     * all eight of them are spoken for (DL_POS_FLAG_ALL = 0xFF), and the
+     * frame is 26 bytes long with no room to grow.  The bit therefore
+     * travels in the solver's result and shows up in the solve log
+     * ("nc=1" in the TSLV line above), not in the report.  Putting it on
+     * the air needs the frame to grow -- that is P1-D, where the frame
+     * flags are over-subscribed as well. */
     out->valid = true;
     (void)now_ms;
     return true;
