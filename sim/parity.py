@@ -77,6 +77,13 @@ def _parse_number(raw):
         return ("alias", raw)
     # cut at the first whitespace-separated comment remnant
     raw = raw.split("/*")[0].strip()
+    # a HEX literal (0x01u) -- the flag bytes of the protocol are written
+    # in hex, and without this branch they were read as 0, which made
+    # every flag constant compare as a drift.
+    mh = re.match(r"^([-+]?)0[xX]([0-9a-fA-F]+)([uUlL]*)$", raw)
+    if mh:
+        sign = -1 if mh.group(1) == "-" else 1
+        return sign * int(mh.group(2), 16)
     m = re.match(r"^([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)"
                  r"([uUlLfF]*)", raw)
     if not m:
@@ -311,6 +318,52 @@ def _checks():
          "shared/shared_data/shared_defines.h", "CM_PER_DTU_F", 1),
         ("proto.DTU_PER_CM_MILLI", proto.DTU_PER_CM_MILLI,
          "shared/shared_data/shared_defines.h", "DTU_PER_CM_MILLI", 1),
+
+        # --- the tag's position report (P2-4) --------------------------- #
+        # The frame the tag publishes: its length, the offsets of the
+        # fields and the two flag bytes.  A change in any of them has to
+        # change the mirror with it, or the simulator packs a frame the
+        # gateway cannot read.
+        ("proto.DL_POS_REPORT_LEN", proto.DL_POS_REPORT_LEN,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_REPORT_LEN", 1),
+        ("proto.DL_POS_ZONE_IDX", proto.DL_POS_ZONE_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_ZONE_IDX", 1),
+        ("proto.DL_POS_FLAGS2_IDX", proto.DL_POS_FLAGS2_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAGS2_IDX", 1),
+        ("proto.DL_POS_VX_IDX", proto.DL_POS_VX_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_VX_IDX", 1),
+        ("proto.DL_POS_VY_IDX", proto.DL_POS_VY_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_VY_IDX", 1),
+        ("proto.DL_POS_AGE_MS_IDX", proto.DL_POS_AGE_MS_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_AGE_MS_IDX", 1),
+        ("proto.DL_POS_TAIL_PAD_IDX", proto.DL_POS_TAIL_PAD_IDX,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_TAIL_PAD_IDX", 1),
+        ("proto.DL_POS_FLAG_Z_VALID", proto.DL_POS_FLAG_Z_VALID,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_Z_VALID", 1),
+        ("proto.DL_POS_FLAG_SOLVE_VALID", proto.DL_POS_FLAG_SOLVE_VALID,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_SOLVE_VALID", 1),
+        ("proto.DL_POS_FLAG_3D_SOLVED", proto.DL_POS_FLAG_3D_SOLVED,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_3D_SOLVED", 1),
+        ("proto.DL_POS_FLAG_DEGRADED", proto.DL_POS_FLAG_DEGRADED,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_DEGRADED", 1),
+        ("proto.DL_POS_FLAG_2D_FALLBACK", proto.DL_POS_FLAG_2D_FALLBACK,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_2D_FALLBACK", 1),
+        ("proto.DL_POS_FLAG_Z_UNCERTAIN", proto.DL_POS_FLAG_Z_UNCERTAIN,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_Z_UNCERTAIN", 1),
+        ("proto.DL_POS_FLAG_Z_HELD", proto.DL_POS_FLAG_Z_HELD,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_Z_HELD", 1),
+        ("proto.DL_POS_FLAG_Z_REFERENCE", proto.DL_POS_FLAG_Z_REFERENCE,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_Z_REFERENCE", 1),
+        ("proto.DL_POS2_FLAG_EXTRAPOLATED", proto.DL_POS2_FLAG_EXTRAPOLATED,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_EXTRAPOLATED", 1),
+        ("proto.DL_POS2_FLAG_SPEED_CAPPED", proto.DL_POS2_FLAG_SPEED_CAPPED,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_SPEED_CAPPED", 1),
+        ("proto.DL_POS2_FLAG_VEL_VALID", proto.DL_POS2_FLAG_VEL_VALID,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_VEL_VALID", 1),
+        ("proto.DL_POS_FLAG_ALL", proto.DL_POS_FLAG_ALL,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_ALL", 1),
+        ("proto.DL_POS2_FLAG_ALL", proto.DL_POS2_FLAG_ALL,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_ALL", 1),
 
         # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
         # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.

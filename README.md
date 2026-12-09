@@ -300,8 +300,8 @@ cd sim
 & "<python>" run.py --list              # 列出全部场景
 & "<python>" run.py --scenario nominal   # 跑单个场景
 & "<python>" run.py --all                # 跑全部场景
-& "<python>" run.py --selftest           # 自检（216 项）：常量 + 20 条算法规则是否漂移
-& "<python>" run.py --parity             # parity：69 个常量 + 15 条算法规则，逐项列出 OK / DRIFT / MISSING
+& "<python>" run.py --selftest           # 自检（242 项）：常量 + 21 条算法规则是否漂移
+& "<python>" run.py --parity             # parity：101 个常量 + 21 条算法规则，逐项列出 OK / DRIFT / MISSING
 & "<python>" run.py --baseline           # 建立/刷新回归基线 sim/baseline.json
 & "<python>" run.py --regress            # 与基线对比，worse>0 时退出码非零（可直接进 CI）
 & "<python>" run.py --compare-gates      # 对比旧判据(cond3) 与现判据(σ_z)

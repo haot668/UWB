@@ -17,8 +17,11 @@ extern "C" {
 
 /* === Edit these two macros to bump the version === */
 /* NO 'u' suffix — used in stringification via VER_STR() */
+/* V2.8 (P2-4): the position report grew (32 bytes): it carries the second
+ * flag byte, the velocity and the age of the extrapolation, so a consumer
+ * can tell a carried-forward fix from a measured one. */
 #define FW_VERSION_MAJOR  2
-#define FW_VERSION_MINOR  7
+#define FW_VERSION_MINOR  8
 
 /* Packed version for embedding in frames (2 bytes) */
 #define FW_VERSION_U16 \

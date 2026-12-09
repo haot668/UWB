@@ -1890,7 +1890,7 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
 {
     uint8_t func = frame[9];
     uint16_t src_addr = (uint16_t)(frame[7] | (frame[8] << 8));
-    char out[80];
+    char out[160];   /* P2-4: the +POS line grew (the motion fields) */
     int pos;
     (void)len;  /* unused — frame length checked by caller */
 
@@ -1986,6 +1986,15 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * systems.  A report from an older tag does not carry it, and then
          * the zone stays "none". */
         uint8_t  pos_zone = DL_ZONE_ID_NONE;
+        /* P2-4: the MOTION of the tag.  A position that was CARRIED FORWARD
+         * to the present (P0-M1) is a different kind of number than one
+         * that was measured where it stands, and the consumer has to be
+         * able to tell them apart.  A report from an older tag does not
+         * carry these fields, and then the motion is "none". */
+        uint8_t  pos_flags2 = 0;
+        int16_t  pos_vx_cm_s = 0;
+        int16_t  pos_vy_cm_s = 0;
+        uint16_t pos_age_ms  = 0;
 
         /* P0: the coordinates and the quality are read from bytes 10..17.
          * A truncated frame (the caller only guarantees the 10-byte
@@ -2005,6 +2014,23 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         }
         if (len >= (uint16_t)(DL_POS_ZONE_IDX + 1)) {
             pos_zone = frame[DL_POS_ZONE_IDX];
+        }
+        /* P2-4: the motion fields live at the end of the (now 32-byte)
+         * report.  The frame the gateway receives IS the tag's frame, so
+         * the DL_POS_* offsets are absolute — the same way the zone above
+         * is read.
+         *
+         * A tag that runs the old firmware sends 26 bytes, and then the
+         * report carries no motion at all — which is exactly what the
+         * missing bytes mean. */
+        if (len >= (uint16_t)(DL_POS_TAIL_PAD_IDX + 1)) {
+            pos_flags2 = frame[DL_POS_FLAGS2_IDX];
+            pos_vx_cm_s = (int16_t)(frame[DL_POS_VX_IDX] |
+                            ((uint16_t)frame[DL_POS_VX_IDX + 1] << 8));
+            pos_vy_cm_s = (int16_t)(frame[DL_POS_VY_IDX] |
+                            ((uint16_t)frame[DL_POS_VY_IDX + 1] << 8));
+            pos_age_ms  = (uint16_t)(frame[DL_POS_AGE_MS_IDX] |
+                            ((uint16_t)frame[DL_POS_AGE_MS_IDX + 1] << 8));
         }
         /* Mark tag online + extract firmware version */
         {
@@ -2059,6 +2085,20 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * old firmware sends. */
         out[pos++] = ',';
         pos += fmt_dec(&out[pos], (int)pos_zone);
+        /* P2-4: the MOTION, appended last for the same reason.  The
+         * second flag byte says whether the position was CARRIED FORWARD
+         * to the present (and whether a velocity fit hit the speed
+         * ceiling); the velocity is in cm/s and the age in ms.  A tag
+         * that runs the old firmware sends 0 here, which is right: it
+         * never extrapolates. */
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)pos_flags2);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)pos_vx_cm_s);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)pos_vy_cm_s);
+        out[pos++] = ',';
+        pos += fmt_dec(&out[pos], (int)pos_age_ms);
         out[pos] = '\0';
         test_run_info((unsigned char *)out);
 

@@ -484,7 +484,11 @@ class Sim(object):
                       "used_2d", "n_distinct", "quality", "mode",
                       "dz_spread", "sigma_z", "z_valid",
                       "raw_mode", "z_held", "z_reference", "z_uncertain",
-                      "grace"):
+                      "grace",
+                      # P2-4: the MOTION of the tag (the flags the tag
+                      # publishes, and the numbers behind them).
+                      "extrap", "speed_capped", "vx_cm_s", "vy_cm_s",
+                      "motion_age_ms"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}

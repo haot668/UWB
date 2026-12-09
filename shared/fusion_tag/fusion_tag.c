@@ -503,6 +503,17 @@ static int16_t  s_solve_z_cm    = 0;
 static uint16_t s_solve_q       = TAG_REPORT_QUALITY_NONE;
 static uint16_t s_solve_rms_cm  = 0;
 static uint8_t  s_solve_flags   = 0;
+/* P2-4: the MOTION of the tag, published with the position.
+ *
+ * The position of a moving tag is not a measurement of where the tag is:
+ * it is the solution of an older window carried forward by the fitted
+ * velocity (P0-M1).  A consumer that cannot tell the two apart draws a
+ * path the tag never walked -- so the report says which it is, and says
+ * how fast the tag is going and how far the position was carried. */
+static uint8_t  s_solve_flags2  = 0;    /* DL_POS2_FLAG_*                  */
+static int16_t  s_solve_vx_cm_s = 0;    /* the velocity, cm/s              */
+static int16_t  s_solve_vy_cm_s = 0;
+static uint16_t s_solve_age_ms  = 0;    /* how far it was carried, ms       */
 /* The zone the published fix was solved in (M2).  DL_ZONE_ID_NONE means
  * "no valid zone" — the consumer must not draw the position.  M4 replaces
  * this with the real per-bucket solve; until then it says which zone the
@@ -547,6 +558,10 @@ static void tag_build_pos_report(uint8_t *pkt)
     uint16_t q;
     uint8_t  flags;
     uint8_t  rms_mm;
+    /* P2-4: the motion of the tag (see s_solve_flags2). */
+    uint8_t  flags2 = 0;
+    int16_t  vx = 0, vy = 0;
+    uint16_t age_ms = 0;
 
     /* The payload: the last solution, or the "no solution" marker. */
     x = s_solve_x_cm; y = s_solve_y_cm; z = s_solve_z_cm;
@@ -586,18 +601,27 @@ static void tag_build_pos_report(uint8_t *pkt)
         flags = DL_POS_FLAG_DEGRADED;
         rms_mm = 0;
         zone = DL_ZONE_ID_NONE;
+        flags2 = 0; vx = 0; vy = 0; age_ms = 0;
     } else if (!s_solve_valid) {
         x = 0; y = 0; z = 0;
         q = TAG_REPORT_QUALITY_NONE;
         flags = 0;
         rms_mm = 0;
         zone = DL_ZONE_ID_NONE;
+        flags2 = 0; vx = 0; vy = 0; age_ms = 0;
     } else if ((HAL_GetTick() - s_solve_ms) > 500u) {
         /* The solution is stale — the tag is alive but no longer solving. */
         q = TAG_REPORT_QUALITY_NONE;
         flags = 0;
         rms_mm = 0;
         zone = DL_ZONE_ID_NONE;
+        flags2 = 0; vx = 0; vy = 0; age_ms = 0;
+    } else {
+        /* P2-4: the motion of the fix goes out with the fix. */
+        flags2 = s_solve_flags2;
+        vx    = s_solve_vx_cm_s;
+        vy    = s_solve_vy_cm_s;
+        age_ms = s_solve_age_ms;
     }
 
     memset(pkt, 0, DL_POS_REPORT_LEN);
@@ -629,9 +653,24 @@ static void tag_build_pos_report(uint8_t *pkt)
      * position because the same (x,y) means different things in different
      * zones; a consumer that ignores it mixes two coordinate systems. */
     pkt[DL_POS_ZONE_IDX] = zone;
-    /* [23..24] pad — the last two bytes of a received frame are corrupted
-     * by a DW3210, so they carry nothing but the absorber. */
-    pkt[23] = 0xCC; pkt[24] = 0xDD;
+    /* P2-4: the MOTION of the tag.  The position of a moving tag is
+     * carried forward to the present (P0-M1), and a consumer that cannot
+     * tell a carried-forward fix from a measured one draws a path the tag
+     * never walked -- so the frame says which it is, how fast the tag is
+     * going and how far the position was carried. */
+    pkt[DL_POS_FLAGS2_IDX] = flags2;
+    pkt[DL_POS_VX_IDX]     = (uint8_t)((uint16_t)vx & 0xFF);
+    pkt[DL_POS_VX_IDX + 1] = (uint8_t)(((uint16_t)vx >> 8) & 0xFF);
+    pkt[DL_POS_VY_IDX]     = (uint8_t)((uint16_t)vy & 0xFF);
+    pkt[DL_POS_VY_IDX + 1] = (uint8_t)(((uint16_t)vy >> 8) & 0xFF);
+    pkt[DL_POS_AGE_MS_IDX]     = (uint8_t)(age_ms & 0xFF);
+    pkt[DL_POS_AGE_MS_IDX + 1] = (uint8_t)((age_ms >> 8) & 0xFF);
+    /* [30..31] pad — the last two bytes of a received frame are corrupted
+     * by a DW3210, so they carry nothing but the absorber.  The pad MOVED
+     * with the growth of the frame (P2-4): it has to be the last two
+     * bytes of the frame, and the frame grew by six bytes. */
+    pkt[DL_POS_TAIL_PAD_IDX]     = 0xCC;
+    pkt[DL_POS_TAIL_PAD_IDX + 1] = 0xDD;
 }
 static uint32_t s_n_report_tx   = 0;    /* reports actually transmitted      */
 static uint32_t s_n_report_skip = 0;    /* reports dropped (too late)        */
@@ -713,6 +752,10 @@ typedef struct {
     uint8_t  flags;
     uint8_t  zone;
     int      n_valid;
+    /* P2-4: the motion of the tag (see s_solve_flags2). */
+    uint8_t  flags2;
+    int16_t  vx_cm_s, vy_cm_s;
+    uint16_t age_ms;
 } TagZoneFix;
 
 /*============================================================================
@@ -1472,6 +1515,7 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * model does not describe the data -- nothing is moved: a stale
      * position is better than a confidently wrong one. */
     float motion_vx = 0.0f, motion_vy = 0.0f, motion_age_ms = 0.0f;
+    uint8_t motion_flags2 = 0;
     {
         float ax[DL_MAX_TRACKED_ANCHORS];
         float ay[DL_MAX_TRACKED_ANCHORS];
@@ -1491,11 +1535,20 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             ds[k3] = s_trackers[tidx].tdoa_win.drift_sig_cms;
             wn[k3] = s_trackers[tidx].tdoa_win.n;
         }
-        if (use_avg &&
-            dl_motion_estimate(ax, ay, az, dr, ds, wn, (uint8_t)n_valid,
-                                x_cm, y_cm, z_cm,
-                                res.z_valid ? 1 : 0, &mv, NULL, NULL))
-        {
+        /* P2-4: the fit is asked for even when it is going to be refused,
+         * because a refusal is worth REPORTING: a fit that says the tag
+         * goes faster than a robot can is a fit that does not describe
+         * the data, and the operator has to be able to see that it
+         * happened (DL_POS2_FLAG_SPEED_CAPPED). */
+        if (use_avg) {
+            int fit_ok = dl_motion_estimate(ax, ay, az, dr, ds, wn,
+                                            (uint8_t)n_valid,
+                                            x_cm, y_cm, z_cm,
+                                            res.z_valid ? 1 : 0, &mv,
+                                            NULL, NULL);
+            if (mv.overflow) motion_flags2 |= DL_POS2_FLAG_SPEED_CAPPED;
+            if (fit_ok)
+            {
             /* The age is ONE value (P1-4/P1-5): the epoch of the window
              * with the MOST samples -- the best-conditioned measurement
              * of the frame.  When several windows have the same number of
@@ -1523,6 +1576,10 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 motion_vy = mv.vy_cm_s;
                 x_cm += motion_vx * motion_age_ms / 1000.0f;
                 y_cm += motion_vy * motion_age_ms / 1000.0f;
+                /* P2-4: the position was CARRIED FORWARD.  Say so. */
+                motion_flags2 |= DL_POS2_FLAG_EXTRAPOLATED |
+                                 DL_POS2_FLAG_VEL_VALID;
+            }
             }
         }
     }
@@ -1685,6 +1742,15 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
     out->z_cm    = (int16_t)z_cm;
     out->rms_cm  = (uint16_t)((rms > 0.0f) ? rms : 0.0f);
     out->n_valid = n_valid;
+    /* P2-4: the motion goes with the position.  The velocity is rounded
+     * to whole cm/s and clamped to what the field can hold (an int16
+     * reaches 32767 cm/s, which no fit gets past: the ceiling of the
+     * fit is 1000 cm/s). */
+    out->flags2      = motion_flags2;
+    out->vx_cm_s     = (int16_t)motion_vx;
+    out->vy_cm_s     = (int16_t)motion_vy;
+    out->age_ms      = (uint16_t)((motion_age_ms > 65535.0f)
+                                    ? 65535.0f : motion_age_ms);
 
     /* The flags say what the numbers mean.  Z_VALID is the honest answer
      * to "was the height measured, or is it just the plane of the
@@ -1920,6 +1986,12 @@ static void tag_solve(void)
         s_solve_zone  = DL_ZONE_ID_NONE;
         s_solve_q     = TAG_REPORT_QUALITY_NONE;
         s_solve_flags = 0;
+        /* P2-4: no position, no motion -- the flags of the last fix must
+         * not travel with a report that carries no fix. */
+        s_solve_flags2   = 0;
+        s_solve_vx_cm_s  = 0;
+        s_solve_vy_cm_s  = 0;
+        s_solve_age_ms   = 0;
         s_solve_ms    = HAL_GetTick();
         { char dbg[88]; int pos = 0;
           pos += sprintf(dbg + pos, "TSUM NO_ZONE n_act=%d zones=", n_active);
@@ -1940,6 +2012,11 @@ static void tag_solve(void)
     s_solve_rms_cm = fixes[pick].rms_cm;
     s_solve_q      = fixes[pick].q;
     s_solve_flags  = fixes[pick].flags;
+    /* P2-4: the motion travels with the position. */
+    s_solve_flags2   = fixes[pick].flags2;
+    s_solve_vx_cm_s  = fixes[pick].vx_cm_s;
+    s_solve_vy_cm_s  = fixes[pick].vy_cm_s;
+    s_solve_age_ms   = fixes[pick].age_ms;
     /* The zone travels WITH the position: the same (x,y) means different
      * things in different zones, so a consumer that ignores the zone mixes
      * two coordinate systems. */
@@ -1968,17 +2045,22 @@ static void tag_report_publish(void)
     tag_build_pos_report(s_report_buf);
 
 #if TAG_DEBUG_OUTPUT
-    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>
+    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>,EX=<0|1>,V=<vx>/<vy>,A=<ms>,SC=<0|1>
      *
      * Q is the SCORE (bigger is better), R is the residual in metres, ZV
      * says whether the height was measured at all and M says whether the
      * solve ran in 2D or in 3D.  Z must be ignored when ZV = 0 -- it is then
      * the height of the anchor plane.
      *
+     * EX/V/A/SC are the MOTION (P2-4): EX=1 says the position was carried
+     * forward to the present, V is the velocity in cm/s, A the age that was
+     * carried in ms, and SC=1 that a velocity fit hit the speed ceiling and
+     * was refused.
+     *
      * Every field is read back OUT OF THE PUBLISHED FRAME, so the line and
      * the frame on the air can never tell different stories. */
     {
-        char out[96]; int pos = 0;
+        char out[160]; int pos = 0;
         uint8_t  seq    = s_report_buf[2];
         int16_t  x_cm   = (int16_t)(uint16_t)(s_report_buf[10] |
                             ((uint16_t)s_report_buf[11] << 8));
@@ -2039,12 +2121,39 @@ static void tag_report_publish(void)
         out[pos++] = ','; out[pos++] = 'Z'; out[pos++] = 'N'; out[pos++] = '=';
         p = sprintf(tmp, "%u", (unsigned)s_report_buf[DL_POS_ZONE_IDX]);
         for (k = 0; k < p; k++) out[pos++] = tmp[k];
+        /* P2-4: the MOTION of the tag.  "EX=1" means the position was
+         * CARRIED FORWARD to the present (the solution of an older window
+         * plus the fitted velocity times the age) -- it is not a
+         * measurement of where the tag is right now.  "V=" is the velocity
+         * in cm/s and "A=" the age in ms that was carried.  "SC=1" means a
+         * velocity fit was refused because it said the tag goes faster than
+         * a robot can. */
+        {
+            uint8_t fl2 = s_report_buf[DL_POS_FLAGS2_IDX];
+            int16_t vx = (int16_t)(uint16_t)(s_report_buf[DL_POS_VX_IDX] |
+                                ((uint16_t)s_report_buf[DL_POS_VX_IDX + 1] << 8));
+            int16_t vy = (int16_t)(uint16_t)(s_report_buf[DL_POS_VY_IDX] |
+                                ((uint16_t)s_report_buf[DL_POS_VY_IDX + 1] << 8));
+            uint16_t age = (uint16_t)(s_report_buf[DL_POS_AGE_MS_IDX] |
+                                ((uint16_t)s_report_buf[DL_POS_AGE_MS_IDX + 1] << 8));
+            out[pos++] = ','; out[pos++] = 'E'; out[pos++] = 'X'; out[pos++] = '=';
+            out[pos++] = (fl2 & DL_POS2_FLAG_EXTRAPOLATED) ? '1' : '0';
+            out[pos++] = ','; out[pos++] = 'V'; out[pos++] = '=';
+            p = sprintf(tmp, "%d/%d", (int)vx, (int)vy);
+            for (k = 0; k < p; k++) out[pos++] = tmp[k];
+            out[pos++] = ','; out[pos++] = 'A'; out[pos++] = '=';
+            p = sprintf(tmp, "%u", (unsigned)age);
+            for (k = 0; k < p; k++) out[pos++] = tmp[k];
+            out[pos++] = ','; out[pos++] = 'S'; out[pos++] = 'C'; out[pos++] = '=';
+            out[pos++] = (fl2 & DL_POS2_FLAG_SPEED_CAPPED) ? '1' : '0';
+        }
         out[pos++] = '\r'; out[pos++] = '\n'; out[pos] = 0;
         test_run_info((unsigned char *)out);
     }
 #else
-    /* P2-3: the local UART carries the SAME 24-byte report as the radio.
-     * One format, one parser -- and the height is no longer dropped. */
+    /* P2-3: the local UART carries the SAME report as the radio.
+     * One format, one parser -- and the height is no longer dropped.
+     * (P2-4 made the report 32 bytes: it carries the motion now too.) */
     HAL_UART_Transmit(&huart2, s_report_buf, DL_POS_REPORT_LEN, 10);
 #endif
 }

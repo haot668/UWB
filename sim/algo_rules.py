@@ -38,6 +38,8 @@ WINDOW_C = "shared/shared_data/tdoa_window.h"
 PROTO_C = "shared/shared_data/downlink_protocol.h"
 MOTION_C = "shared/shared_data/tdoa_motion.h"
 TAG_C = "shared/fusion_tag/fusion_tag.c"
+GW_C = "uwb_gateway/Src/gateway_cmd.c"
+TAGMODEL_PY = "sim/tagmodel.py"
 
 _C_CACHE = {}
 
@@ -66,6 +68,58 @@ def _c_text(rel):
 def _has(rel, pattern):
     """True when the pattern is in the EXECUTABLE code of that C file."""
     return re.search(pattern, _c_text(rel)) is not None
+
+
+def _py_text(rel):
+    """Read a Python source of the project (cached)."""
+    if rel not in _C_CACHE:
+        full = os.path.join(_ROOT, rel)
+        if os.path.exists(full):
+            with io.open(full, "r", encoding="utf-8", errors="replace") as fh:
+                _C_CACHE[rel] = fh.read()
+        else:
+            _C_CACHE[rel] = ""
+    return _C_CACHE[rel]
+
+
+def _in_guard(rel, guard_pat, target_pat):
+    """True when the target sits INSIDE the braces of the guard.
+
+    A literal "use_avg && dl_motion_estimate" is not enough: the firmware
+    may write the guard as "if (use_avg) { ... }" and the check has to
+    survive that.  So the guard is found, the braces are counted from
+    there, and the target has to show up before the depth returns to
+    zero -- i.e. inside the guarded block and not after it.
+    """
+    text = _c_text(rel)
+    # there may be several guards with the same spelling in the file
+    # (the tag has more than one "if (use_avg)"), so every one of them
+    # is tried before giving up
+    for m in re.finditer(guard_pat, text):
+        tail = text[m.end():].lstrip()
+        if not tail.startswith("{"):
+            # a guard WITHOUT braces: the body is the single statement
+            # that follows it -- "if (mv.overflow) motion_flags2 |= ...;"
+            semi = tail.find(";")
+            body = tail if semi < 0 else tail[:semi]
+            if re.search(target_pat, body):
+                return True
+            continue
+        depth = 0
+        i = m.start()
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth <= 0:
+                    break
+            elif depth > 0 and re.search(target_pat, text[i:i + 200]):
+                return True
+            i += 1
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -483,9 +537,17 @@ def _r_motion_compensation():
         return False, "C 里找不到 dl_motion_estimate"
     if not _has(MOTION_C, r"DL_MOTION_SIG_K"):
         return False, "C 里找不到 DL_MOTION_SIG_K（速度的显著性判据）"
-    if not _has(TAG_C, r"use_avg\s*&&\s*dl_motion_estimate"):
+    if not _has(TAG_C, r"dl_motion_estimate"):
+        return False, "C 里找不到 tag 对 dl_motion_estimate 的调用"
+    # The compensation happens ONLY on the windowed path: the extrapolation
+    # has to sit INSIDE the "if (use_avg)" block.  (The guard is checked
+    # structurally -- the firmware may write it as "if (use_avg) { ... }",
+    # and a literal "use_avg && dl_motion_estimate" would not survive
+    # that rewrite.)
+    if not _in_guard(TAG_C, r"if\s*\(\s*use_avg\s*\)",
+                     r"motion_vx\s*\*\s*motion_age_ms"):
         return False, ("tag 不是只在有窗口的路径上补偿"
-                       "（use_avg && dl_motion_estimate 不见了）")
+                       "（外推不在 use_avg 的守卫里面）")
     if not _has(TAG_C, r"motion_vx\s*\*\s*motion_age_ms"):
         return False, "tag 没有把位置按 速度×滞后 外推"
     # --- the refusals the review asked for (P1-1 / P1-2 / P2-3) -------- #
@@ -761,6 +823,75 @@ def _r_motion_horizontal_dirs():
                   % abs(m3["vx_cm_s"] - m4["vx_cm_s"]))
 
 
+def _r_motion_report_flags():
+    """P2-4: the position report has to say WHETHER the fix was carried
+    forward -- otherwise the operator cannot tell a measured fix from an
+    extrapolated one, and the extrapolation is the whole point of the
+    motion compensation.
+    """
+    # --- the contract: a second flag byte + the velocity + the age ---- #
+    for name in ("DL_POS2_FLAG_EXTRAPOLATED", "DL_POS2_FLAG_SPEED_CAPPED",
+                 "DL_POS2_FLAG_VEL_VALID"):
+        if not _has(PROTO_C, name):
+            return False, "协议里没有 %s" % name
+    for name in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
+                 "DL_POS_AGE_MS_IDX", "DL_POS_REPORT_LEN"):
+        if not _has(PROTO_C, name):
+            return False, "协议里没有 %s" % name
+
+    # --- the flag has to be raised EXACTLY where the position moves --- #
+    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+                     r"DL_POS2_FLAG_EXTRAPOLATED"):
+        return False, ("tag 的外推标志不在 age_n > 0 的守卫里面"
+                       "（位置没被外推的时候也会被标成外推？）")
+    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+                     r"motion_vx\s*\*\s*motion_age_ms"):
+        return False, "tag 的外推量和外推标志不在同一个守卫里面"
+    # --- a REFUSED (too fast) fit still has to be visible ------------ #
+    if not _in_guard(TAG_C, r"if\s*\(\s*mv\s*\.\s*overflow\s*\)",
+                     r"DL_POS2_FLAG_SPEED_CAPPED"):
+        return False, "tag 没有把超速的拟合标成 SPEED_CAPPED"
+
+    # --- the frame has to carry them, tag writes / gateway reads ------ #
+    for name in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
+                 "DL_POS_AGE_MS_IDX"):
+        if not _has(TAG_C, r"pkt\s*\[\s*%s\s*\]" % name):
+            return False, "tag 的位置报里没有写 %s" % name
+        if not _has(GW_C, r"frame\s*\[\s*%s\s*\]" % name):
+            return False, "网关没有从 %s 读" % name
+
+    # --- the Python codec: the same contract on the third side -------- #
+    try:
+        rep = proto.PosReport(
+            x_cm=123, y_cm=-45, z_cm=60,
+            flags2=(proto.DL_POS2_FLAG_EXTRAPOLATED |
+                    proto.DL_POS2_FLAG_VEL_VALID),
+            vx_cm_s=250, vy_cm_s=-120, age_ms=175)
+        buf = rep.pack()
+        back = proto.PosReport.unpack(buf)
+    except Exception as exc:                     # pragma: no cover
+        return False, "Python 端的位置报编解码跑挂了: %r" % (exc,)
+    if len(buf) != proto.DL_POS_REPORT_LEN:
+        return False, ("Python 端的位置报长度 %d，协议说 %d"
+                       % (len(buf), proto.DL_POS_REPORT_LEN))
+    if not (back.flags2 & proto.DL_POS2_FLAG_EXTRAPOLATED):
+        return False, "Python 端的外推标志在打包/解包之后丢了"
+    if back.vx_cm_s != 250 or back.vy_cm_s != -120:
+        return False, ("Python 端的速度在打包/解包之后不对"
+                       "（%d / %d）" % (back.vx_cm_s, back.vy_cm_s))
+    if back.age_ms != 175:
+        return False, "Python 端的滞后在打包/解包之后不对（%d）" % back.age_ms
+
+    # --- the simulator has to mark the same thing the firmware marks --- #
+    tm = _py_text(TAGMODEL_PY)
+    if 'info["extrap"] = 1' not in tm:
+        return False, "模拟器没有把外推标出来（info[\"extrap\"]）"
+    if 'info["speed_capped"] = 1' not in tm:
+        return False, "模拟器没有把超速标出来（info[\"speed_capped\"]）"
+    return True, ("外推标志只在外推真正发生的地方置位；速度与滞后在"
+                  "帧里往返一致（250/-120 cm/s，175 ms）")
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -782,6 +913,7 @@ RULES = (
     ("motion", "运动补偿与固件一致", _r_motion_compensation),
     ("motion", "统一历元（P1-4）", _r_motion_common_epoch),
     ("motion", "降级态用水平方向（P2-1）", _r_motion_horizontal_dirs),
+    ("motion", "位置报带外推标志与速度（P2-4）", _r_motion_report_flags),
 )
 
 

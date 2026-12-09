@@ -1117,6 +1117,95 @@ def run():
              "hor=%s 3d=%s" % (_mh_below and _mh_below["n_used"],
                                _m3_below and _m3_below["n_used"]))
 
+    # --------------------------------------------------------------- #
+    # 3j. the report says WHETHER the fix was carried forward (P2-4)
+    #
+    # The motion compensation moves the reported position forward by
+    # (velocity x lag).  A position that was moved is not a MEASUREMENT
+    # of where the tag is -- it is an inference.  The operator has to be
+    # able to tell the two apart, so the position report carries a
+    # second flag byte (the first one is full), the velocity and the age
+    # of the measurement.
+    #
+    # The frame is a CONTRACT between three sides -- the tag builds it,
+    # the gateway reads it, the host draws it -- so the codec is
+    # mirrored here and the offsets are checked against the firmware.
+    # --------------------------------------------------------------- #
+    ck.eq("report: the position report is 32 bytes",
+          proto.DL_POS_REPORT_LEN, 32)
+    ck.eq("report: the second flag byte sits at 23",
+          proto.DL_POS_FLAGS2_IDX, 23)
+    ck.eq("report: vx sits at 24", proto.DL_POS_VX_IDX, 24)
+    ck.eq("report: vy sits at 26", proto.DL_POS_VY_IDX, 26)
+    ck.eq("report: the age sits at 28", proto.DL_POS_AGE_MS_IDX, 28)
+    ck.eq("report: the absorber bytes are the last two",
+          proto.DL_POS_TAIL_PAD_IDX + 2, proto.DL_POS_REPORT_LEN)
+    ck.check("report: the first flag byte is FULL (a second one is needed)",
+             proto.DL_POS_FLAG_ALL == 0xFF,
+             "ALL=0x%02X" % proto.DL_POS_FLAG_ALL)
+
+    _rep = proto.PosReport(seq=7, src_id=0x0102, x_cm=120, y_cm=-45, z_cm=60,
+                           quality=90, fw_version=0x0208, flags=0x03,
+                           rms_mm=25, zone=2,
+                           flags2=(proto.DL_POS2_FLAG_EXTRAPOLATED |
+                                   proto.DL_POS2_FLAG_VEL_VALID),
+                           vx_cm_s=250, vy_cm_s=-120, age_ms=175)
+    _raw = _rep.pack()
+    ck.eq("report: the packed frame is 32 bytes",
+          len(_raw), proto.DL_POS_REPORT_LEN)
+    _back = proto.PosReport.unpack(_raw)
+    ck.eq("report: the position round-trips", _back.x_cm, 120)
+    ck.eq("report: the second flag byte round-trips",
+          _back.flags2 & proto.DL_POS2_FLAG_EXTRAPOLATED,
+          proto.DL_POS2_FLAG_EXTRAPOLATED)
+    ck.eq("report: the velocity round-trips", (_back.vx_cm_s, _back.vy_cm_s),
+          (250, -120))
+    ck.eq("report: the age round-trips", _back.age_ms, 175)
+    ck.eq("report: the absorber bytes are the last two of the frame",
+          (_raw[proto.DL_POS_TAIL_PAD_IDX],
+           _raw[proto.DL_POS_TAIL_PAD_IDX + 1]), (0xCC, 0xDD))
+    # a MEASURED fix carries no motion at all
+    _meas = proto.PosReport(x_cm=10, y_cm=20)
+    _mback = proto.PosReport.unpack(_meas.pack())
+    ck.eq("report: a measured fix has no motion flags", _mback.flags2, 0)
+    ck.eq("report: a measured fix has no age", _mback.age_ms, 0)
+
+    # the firmware has to write the same fields at the same places
+    _fw = _read("shared/fusion_tag/fusion_tag.c")
+    for _sym in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
+                 "DL_POS_AGE_MS_IDX"):
+        ck.check("report: the tag writes %s" % _sym,
+                 ("pkt[%s]" % _sym) in _fw, "")
+    _gw = _read("uwb_gateway/Src/gateway_cmd.c")
+    for _sym in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
+                 "DL_POS_AGE_MS_IDX"):
+        ck.check("report: the gateway reads %s" % _sym,
+                 ("frame[%s]" % _sym) in _gw, "")
+
+    # the SEMANTICS: a moving tag is marked, a standing one is not
+    _sim_m, _rep_m = scenarios.SCENARIOS["moving_tag"](duration_ms=3000)
+    _marks = [(_r.get("info") or {}).get("extrap")
+              for _r in _sim_m.solutions.get("tag0", [])]
+    _rate_m = (float(sum(1 for m in _marks if m == 1)) /
+               max(1, len(_marks)))
+    ck.check("report: a moving tag IS marked as extrapolated",
+             _rate_m > 0.0,
+             "rate=%.1f%% of %d frames" % (100.0 * _rate_m, len(_marks)))
+    _sim_s, _rep_s = scenarios.SCENARIOS["nominal"](duration_ms=1500)
+    _smarks = [(_r.get("info") or {}).get("extrap")
+               for _r in _sim_s.solutions.get("tag0", [])]
+    _rate_s = (float(sum(1 for m in _smarks if m == 1)) /
+               max(1, len(_smarks)))
+    # a standing tag must be marked only by the NOISE of the fit (the
+    # 4-sigma gate lets a few frames through) -- never as a rule
+    ck.check("report: a standing tag is marked only rarely",
+             _rate_s <= 0.10,
+             "rate=%.1f%% of %d frames" % (100.0 * _rate_s, len(_smarks)))
+    ck.check("report: the moving tag is marked more often than the standing one",
+             _rate_m > _rate_s,
+             "moving=%.1f%% standing=%.1f%%" % (100.0 * _rate_m,
+                                                100.0 * _rate_s))
+
     return ck
 
 def main():

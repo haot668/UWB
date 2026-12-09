@@ -565,6 +565,64 @@ check("D a foreign version reaches the thresholds in use, stricter",
       and H.S.q_thresholds["calib_mismatch"] is True,
       f"got {H.S.q_thresholds}")
 
+# ── E: the MOTION of the tag (P2-4) ─────────────────────────────────────────
+#
+# The tag carries the position of a moving tag FORWARD to the present
+# (P0-M1).  A position that was carried forward is not a measurement of
+# where the tag is right now, and a consumer that cannot tell the two
+# apart draws a path the tag never walked.  The report says which it is
+# (the second flag byte), and the host has to keep that distinction.
+H.S.devices = {"T200": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.S.last_update = {}
+H.S.timed_out = set()
+
+
+def _pos_motion(uid, x, y, flags2, vx=0, vy=0, age=0, seq=1):
+    return ["+POS", uid, str(x), str(y), "0.0", "800",
+            "1", "10", str(seq), "255",
+            str(flags2), str(vx), str(vy), str(age)]
+
+
+# a carried-forward position is marked as such, and the velocity comes
+# with it
+H.handle_pos(_pos_motion("T200", 5.0, 5.0, 0x05, 250, -30, 175))
+d = H.S.devices["T200"]
+check("E a carried-forward fix is marked as extrapolated",
+      d.get("extrap") is True, f"got {d.get('extrap')}")
+check("E the velocity and the age come with it",
+      d.get("vx") == 250 and d.get("vy") == -30 and d.get("age_ms") == 175,
+      f"got vx={d.get('vx')} vy={d.get('vy')} age={d.get('age_ms')}")
+check("E the trail point carries the mark",
+      len(d["trail"]) == 1 and len(d["trail"][0]) > 2 and d["trail"][0][2] == 1,
+      f"got {d.get('trail')}")
+
+# a plain measured fix is NOT extrapolated, and its trail point says so
+H.handle_pos(_pos_motion("T200", 5.1, 5.1, 0x00, seq=2))
+d = H.S.devices["T200"]
+check("E a measured fix is not extrapolated",
+      d.get("extrap") is False, f"got {d.get('extrap')}")
+check("E its trail point carries no mark",
+      len(d["trail"]) == 2 and d["trail"][1][2] == 0, f"got {d.get('trail')}")
+
+# a velocity fit that hit the speed ceiling is a DIAGNOSTIC: the fit was
+# refused, so the position was not moved -- but the operator has to be
+# able to see that it happened
+H.handle_pos(_pos_motion("T200", 5.2, 5.2, 0x02, seq=3))
+d = H.S.devices["T200"]
+check("E a refused (over-speed) velocity fit is reported",
+      d.get("speed_capped") is True, f"got {d.get('speed_capped')}")
+check("E a refused fit does not mark the fix as extrapolated",
+      d.get("extrap") is False, f"got {d.get('extrap')}")
+
+# an OLD gateway sends no motion field at all: the motion is then "none",
+# which is right -- an old tag never extrapolates
+H.S.devices = {"T300": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(["+POS", "T300", "1.0", "2.0", "0.0", "800", "1", "10", "1", "255"])
+d = H.S.devices["T300"]
+check("E an old gateway line means no motion at all",
+      d.get("extrap") is False and d.get("vx") == 0 and d.get("age_ms") == 0,
+      f"got {d.get('extrap')} {d.get('vx')} {d.get('age_ms')}")
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")

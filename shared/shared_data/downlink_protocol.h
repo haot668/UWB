@@ -964,7 +964,12 @@ typedef char dl_zone_role_polarity_check[
  *   [21]    uint8 rms_mm  (the residual in millimetres, 255 = saturated)
  *   [22]    uint8 zone_id (M2: the zone this fix was solved in,
  *                          DL_ZONE_ID_NONE = no valid zone)
- *   [23-24] pad 0xCC 0xDD (DW3210 RX corruption)
+ *   [23]    uint8 flags2  (see DL_POS2_FLAG_* below — the MOTION flags)
+ *   [24-25] int16 vx_cm_s (P2-4: the velocity of the tag, cm/s)
+ *   [26-27] int16 vy_cm_s
+ *   [28-29] uint16 age_ms (P2-4: how far the position was carried forward,
+ *                          in milliseconds)
+ *   [30-31] pad 0xCC 0xDD (DW3210 RX corruption)
  *
  * THE QUALITY SCALE
  * ------------------
@@ -1005,6 +1010,20 @@ typedef char dl_zone_role_polarity_check[
  * zone_id.  A DW3210 receiver corrupts the LAST TWO
  * BYTES of a received frame, so the pad has to stay at the very end.
  *
+ * P2-4: it grew again, to 32 bytes, for the MOTION of the tag: the
+ * position of a moving tag is carried forward to the present (P0-M1), and
+ * a consumer that cannot tell a measured fix from a carried-forward one
+ * is drawing a path the tag never walked.  So the report now carries the
+ * second flag byte (DL_POS2_FLAG_*), the velocity and the age of the
+ * extrapolation.  The old flags byte was FULL (all eight bits spoken
+ * for), which is why the motion flags went into a byte of their own
+ * instead of stealing bits from the height flags.
+ *
+ * The pad moved with the growth: it is at [30-31], the last two bytes of
+ * the frame, which is where the DW3210 corrupts.  (Before this change it
+ * sat at [23-24] of a 26-byte frame, so one of the two corrupt bytes
+ * fell on the payload's tail and not on the absorber.)
+ *
  * The tag is a pure receiver in the TDMA grid.  Its report goes out in the
  * GUARD TIME OF SLOT 0: slot 0 belongs to the Root alone, so the interval
  * between the end of the Root's beacon and slot 1's beacon is guaranteed to
@@ -1027,7 +1046,14 @@ typedef char dl_zone_role_polarity_check[
  * accuracy of the position at all — the delayed TX exists only to place the
  * frame inside the guard window.
  *==========================================================================*/
-#define DL_POS_REPORT_LEN          26u
+#define DL_POS_REPORT_LEN          32u
+/* P2-4: the MOTION part of the report.  The offsets are absolute (from the
+ * first byte of the frame), the way DL_POS_ZONE_IDX is. */
+#define DL_POS_FLAGS2_IDX          23u
+#define DL_POS_VX_IDX              24u   /* int16 LE, cm/s */
+#define DL_POS_VY_IDX              26u   /* int16 LE, cm/s */
+#define DL_POS_AGE_MS_IDX          28u   /* uint16 LE, ms */
+#define DL_POS_TAIL_PAD_IDX        30u   /* the two absorber bytes         */
 /* The zone the fix was solved in (M2).  DL_ZONE_ID_NONE means "this report
  * carries no position" — the consumer must not draw it. */
 #define DL_POS_ZONE_IDX            22u
@@ -1218,6 +1244,47 @@ typedef char dl_zone_role_polarity_check[
                                          * this is a reference, not a
                                          * measurement.  (R7-M3 / P0-M3)    */
 #define DL_POS_FLAG_ALL          0xFFu
+
+/* The SECOND flag byte of the position report ([23]).
+ *
+ * The first byte was full — all eight of its bits are spoken for (see
+ * above) — and stealing a bit from the HEIGHT flags would have taken
+ * away the answer to "is this height a measurement?", which is a question
+ * that has to keep being answerable.  So the motion flags got a byte of
+ * their own (P2-4).
+ *
+ * WHY THEY EXIST: the tag carries the position of a MOVING tag forward
+ * to the present (P0-M1).  A position that was carried forward is a
+ * different kind of number than one that was measured where it stands:
+ * it is the solution of an older window plus a velocity times an age,
+ * and it is least trustworthy exactly where it matters most — when the
+ * tag turns or changes speed.  A consumer that cannot tell the two
+ * apart draws a path the tag never walked, and a navigation stack that
+ * does not know will treat the carried-forward point as a measured one.
+ *
+ * A tag that runs the old firmware sends a 26-byte report: there is no
+ * second flag byte, and the gateway reads the missing bytes as "no
+ * motion", which is the right default (an old tag never extrapolates). */
+#define DL_POS2_FLAG_EXTRAPOLATED 0x01u  /* the position was CARRIED FORWARD:
+                                         *   it is the solution of an older
+                                         *   window moved by the fitted
+                                         *   velocity.  The consumer must not
+                                         *   treat it as a measurement of
+                                         *   where the tag is right now.     */
+#define DL_POS2_FLAG_SPEED_CAPPED 0x02u  /* a velocity fit said the tag goes
+                                         *   faster than DL_MOTION_MAX_SPEED_CMS
+                                         *   (1000 cm/s), so the fit was
+                                         *   REFUSED and the position was NOT
+                                         *   moved.  It is a diagnostic: it
+                                         *   says the drift of the TDOA series
+                                         *   was not describable as the motion
+                                         *   of a tag.  (P0-M1 / P1-1)       */
+#define DL_POS2_FLAG_VEL_VALID    0x04u  /* vx, vy and age_ms carry real
+                                         *   numbers.  Without this bit they
+                                         *   are zero, and the consumer must
+                                         *   not divide by them or draw a
+                                         *   velocity arrow of length zero.  */
+#define DL_POS2_FLAG_ALL          0xFFu
 
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */

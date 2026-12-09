@@ -1863,6 +1863,21 @@ def handle_pos(parts):
         # systems.  255 (DL_ZONE_ID_NONE) = "solved in no zone", which is
         # what a tag running the old firmware sends.
         zone = int(parts[9]) if len(parts) > 9 else 255
+        # P2-4: the MOTION of the tag.  The position of a moving tag is
+        # CARRIED FORWARD to the present by the tag itself, so it is not a
+        # measurement of where the tag is right now -- and a consumer that
+        # cannot tell the two apart draws a path the tag never walked.
+        #
+        # flags2 bit 0 = the position was carried forward,
+        #          bit 1 = a velocity fit hit the speed ceiling (refused),
+        #          bit 2 = vx/vy/age carry real numbers.
+        # A gateway that runs the old firmware sends no such field, and the
+        # motion is then "none" -- which is right: an old tag never
+        # extrapolates.
+        flags2 = int(parts[10]) if len(parts) > 10 else 0
+        vx     = int(parts[11]) if len(parts) > 11 else 0
+        vy     = int(parts[12]) if len(parts) > 12 else 0
+        age_ms = int(parts[13]) if len(parts) > 13 else 0
     except (ValueError, IndexError):
         return
     if uid not in S.devices:
@@ -2057,12 +2072,25 @@ def handle_pos(parts):
     # position is still the 3D fit.
     d["z_uncertain"] = bool(flags & 0x20)
     d["no_fix"] = no_fix
+    # P2-4: the MOTION of the tag.  "extrap" says that this position was
+    # CARRIED FORWARD to the present by the tag (the solution of an older
+    # window plus the fitted velocity times the age) -- it is not a
+    # measurement of where the tag is right now, and the trail draws it
+    # differently for that reason.
+    d["extrap"] = bool(flags2 & 0x01)
+    d["speed_capped"] = bool(flags2 & 0x02)
+    d["vel_valid"] = bool(flags2 & 0x04)
+    d["vx"] = vx
+    d["vy"] = vy
+    d["age_ms"] = age_ms
     S.last_update[uid] = time.time()
     S.timed_out.discard(uid)
 
     if not no_fix and not worthless:
-        # Trail uses smoothed position
-        d["trail"].append((d["x"], d["y"]))
+        # Trail uses smoothed position.  P2-4: the point carries the
+        # "carried forward" mark, so the trail can show which part of the
+        # path is an extrapolation and which part is measured.
+        d["trail"].append((d["x"], d["y"], 1 if d.get("extrap") else 0))
         if len(d["trail"]) > 300:
             d["trail"].pop(0)
 
@@ -7590,9 +7618,24 @@ def draw_trail(c, d):
     # crosses the zone border is a trail the operator must be able to
     # read as "this part belongs to zone 1, that part to zone 2".
     zc = zone_color(d.get("zone"))
+    # P2-4: a segment whose point was CARRIED FORWARD to the present (the
+    # tag extrapolated it) is drawn DASHED.  It is not a measurement of
+    # where the tag was -- it is the solution of an older window moved by
+    # the fitted velocity -- and on a turn or a change of speed that is
+    # exactly the part of the path that is least trustworthy.  A solid
+    # line would claim a precision the number does not have.
     for i in range(1, n):
         p0, p1 = w2s(trail[i-1][0], trail[i-1][1]), w2s(trail[i][0], trail[i][1])
-        c.create_line(p0[0], p0[1], p1[0], p1[1], fill=zc, width=2, capstyle="round")
+        ex = 0
+        for p in (trail[i-1], trail[i]):
+            if len(p) > 2 and p[2]:
+                ex = 1
+        if ex:
+            c.create_line(p0[0], p0[1], p1[0], p1[1], fill=zc, width=2,
+                          dash=(4, 3))
+        else:
+            c.create_line(p0[0], p0[1], p1[0], p1[1], fill=zc, width=2,
+                          capstyle="round")
 
 def draw_scale(c, w, h):
     mpp = S.grid_w / (S.scale * w)

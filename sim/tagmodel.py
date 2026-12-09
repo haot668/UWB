@@ -724,6 +724,12 @@ class SimTag(object):
         info["vx_cm_s"] = 0.0
         info["vy_cm_s"] = 0.0
         info["motion_age_ms"] = 0.0
+        # P2-4: the flags the tag publishes about the motion.
+        #   extrap       the position was CARRIED FORWARD to the present
+        #   speed_capped a velocity fit hit the speed ceiling and was
+        #                REFUSED (the position was NOT moved)
+        info["extrap"] = 0
+        info["speed_capped"] = 0
         # The position as the SOLVER returned it (the epoch of the window's
         # middle) -- kept so that the report can still say how good the
         # geometry was, separately from the compensation.
@@ -733,6 +739,10 @@ class SimTag(object):
         # The reference anchor carries no equation, so a fit needs three
         # equations ON TOP of it: four anchors in all.
         if use_avg and len(anch_trk) >= motion.MIN_EQUATIONS + 1:
+            # P2-4: the fit is asked for even when it is going to be
+            # refused -- a refusal is worth REPORTING (the C asks for the
+            # fit the same way and reads the diagnostics out of it).
+            diag = {}
             mv = motion.estimate([a.x_cm for a in anchors],
                                  [a.y_cm for a in anchors],
                                  [a.z_cm for a in anchors],
@@ -740,7 +750,10 @@ class SimTag(object):
                                  [t.tdoa_win.drift_sig_cms for t in anch_trk],
                                  [t.tdoa_win.n for t in anch_trk],
                                  res["x_cm"], res["y_cm"], res["z_cm"],
+                                 out=diag,
                                  use_3d=1 if res.get("z_valid", 0) else 0)
+            if diag.get("overflow"):
+                info["speed_capped"] = 1
             if mv is not None:
                 # The age is ONE value (P1-4/P1-5): the epoch of the window
                 # with the MOST samples; among equally long windows, the
@@ -763,6 +776,8 @@ class SimTag(object):
                     info["motion_age_ms"] = age
                     info["motion_resid_cm_s"] = mv["resid_cm_s"]
                     info["motion_n_used"] = mv["n_used"]
+                    # P2-4: the position was carried forward.
+                    info["extrap"] = 1
 
         info["rms_cm"] = res["rms"]
         info["n_inlier"] = res["n_inlier"]

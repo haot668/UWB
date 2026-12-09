@@ -12,6 +12,7 @@ Mirrors:
 
 import os
 import re
+import struct
 
 _HDR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "..", "shared", "shared_data")
@@ -159,6 +160,7 @@ DL_Q_CALIB_ID = _q("DL_Q_CALIB_ID", 3)
 DL_Q_JUMP_MIN = _q("DL_Q_JUMP_MIN", 4)
 
 FUNC_DOWNLINK_BEACON = _c("FUNC_DOWNLINK_BEACON", 0xEE)
+FUNC_DL_POS_REPORT = _c("FUNC_DL_POS_REPORT", 0xE3)
 
 FUNC_TWR_CORR = _c("FUNC_TWR_CORR", 0xE7)
 DL_TWR_CORR_HDR_LEN = _c("DL_TWR_CORR_HDR_LEN", 12)
@@ -173,6 +175,131 @@ DL_TWR_CORR_MAX_AGE_CYCLES = _c("DL_TWR_CORR_MAX_AGE_CYCLES", 2)
 
 #: DX_TIME can only express multiples of this many DTU
 DX_TIME_GRANULARITY_DTU = 256
+
+
+# ── the tag's position report (P2-4) ───────────────────────────────────────
+#
+# The frame the tag publishes: 32 bytes, of which the last two are the
+# absorber pad (a DW3210 corrupts the last two bytes of a frame it
+# receives).  The layout is mirrored here so that the simulator and the
+# firmware cannot disagree about it -- the offsets are read out of the
+# header, not written down here.
+DL_POS_REPORT_LEN = _c("DL_POS_REPORT_LEN", 32)
+DL_POS_ZONE_IDX = _c("DL_POS_ZONE_IDX", 22)
+DL_POS_FLAGS2_IDX = _c("DL_POS_FLAGS2_IDX", 23)
+DL_POS_VX_IDX = _c("DL_POS_VX_IDX", 24)
+DL_POS_VY_IDX = _c("DL_POS_VY_IDX", 26)
+DL_POS_AGE_MS_IDX = _c("DL_POS_AGE_MS_IDX", 28)
+DL_POS_TAIL_PAD_IDX = _c("DL_POS_TAIL_PAD_IDX", 30)
+
+#: the first flag byte -- the height and the mode of the solve
+DL_POS_FLAG_Z_VALID = _c("DL_POS_FLAG_Z_VALID", 0x01)
+DL_POS_FLAG_SOLVE_VALID = _c("DL_POS_FLAG_SOLVE_VALID", 0x02)
+DL_POS_FLAG_3D_SOLVED = _c("DL_POS_FLAG_3D_SOLVED", 0x04)
+DL_POS_FLAG_DEGRADED = _c("DL_POS_FLAG_DEGRADED", 0x08)
+DL_POS_FLAG_2D_FALLBACK = _c("DL_POS_FLAG_2D_FALLBACK", 0x10)
+DL_POS_FLAG_Z_UNCERTAIN = _c("DL_POS_FLAG_Z_UNCERTAIN", 0x20)
+DL_POS_FLAG_Z_HELD = _c("DL_POS_FLAG_Z_HELD", 0x40)
+DL_POS_FLAG_Z_REFERENCE = _c("DL_POS_FLAG_Z_REFERENCE", 0x80)
+#: all eight bits of the first byte are spoken for -- a second byte is needed
+DL_POS_FLAG_ALL = _c("DL_POS_FLAG_ALL", 0xFF)
+
+#: the second flag byte -- the MOTION of the tag
+DL_POS2_FLAG_EXTRAPOLATED = _c("DL_POS2_FLAG_EXTRAPOLATED", 0x01)
+DL_POS2_FLAG_SPEED_CAPPED = _c("DL_POS2_FLAG_SPEED_CAPPED", 0x02)
+DL_POS2_FLAG_VEL_VALID = _c("DL_POS2_FLAG_VEL_VALID", 0x04)
+DL_POS2_FLAG_ALL = _c("DL_POS2_FLAG_ALL", 0xFF)
+
+
+class PosReport(object):
+    """The tag's position report -- mirror of tag_build_pos_report().
+
+    The simulator does not put the tag's report on the air, but the frame
+    is mirrored here anyway: it is the CONTRACT between the tag, the
+    gateway and the host, and a contract that only exists on one side is
+    a contract that drifts (P2-6).
+    """
+
+    __slots__ = ("seq", "src_id", "x_cm", "y_cm", "z_cm", "quality",
+                 "fw_version", "flags", "rms_mm", "zone", "flags2",
+                 "vx_cm_s", "vy_cm_s", "age_ms")
+
+    def __init__(self, seq=0, src_id=0, x_cm=0, y_cm=0, z_cm=0, quality=0,
+                 fw_version=0, flags=0, rms_mm=0, zone=0xFF, flags2=0,
+                 vx_cm_s=0, vy_cm_s=0, age_ms=0):
+        self.seq = seq
+        self.src_id = src_id
+        self.x_cm = x_cm
+        self.y_cm = y_cm
+        self.z_cm = z_cm
+        self.quality = quality
+        self.fw_version = fw_version
+        self.flags = flags
+        self.rms_mm = rms_mm
+        self.zone = zone
+        self.flags2 = flags2
+        self.vx_cm_s = vx_cm_s
+        self.vy_cm_s = vy_cm_s
+        self.age_ms = age_ms
+
+    def pack(self):
+        pkt = bytearray(DL_POS_REPORT_LEN)
+        pkt[0] = 0x41; pkt[1] = 0x88
+        pkt[2] = self.seq & 0xFF
+        pkt[3] = 0xCA; pkt[4] = 0xDE
+        pkt[5] = 0xFF; pkt[6] = 0xFF
+        pkt[7] = self.src_id & 0xFF
+        pkt[8] = (self.src_id >> 8) & 0xFF
+        pkt[9] = FUNC_DL_POS_REPORT
+        for off, val in ((10, self.x_cm), (12, self.y_cm), (14, self.z_cm)):
+            v = val & 0xFFFF
+            pkt[off] = v & 0xFF
+            pkt[off + 1] = (v >> 8) & 0xFF
+        q = self.quality & 0xFFFF
+        pkt[16] = q & 0xFF
+        pkt[17] = (q >> 8) & 0xFF
+        fv = self.fw_version & 0xFFFF
+        pkt[18] = fv & 0xFF
+        pkt[19] = (fv >> 8) & 0xFF
+        pkt[20] = self.flags & 0xFF
+        pkt[21] = self.rms_mm & 0xFF
+        pkt[DL_POS_ZONE_IDX] = self.zone & 0xFF
+        pkt[DL_POS_FLAGS2_IDX] = self.flags2 & 0xFF
+        v = self.vx_cm_s & 0xFFFF
+        pkt[DL_POS_VX_IDX] = v & 0xFF
+        pkt[DL_POS_VX_IDX + 1] = (v >> 8) & 0xFF
+        v = self.vy_cm_s & 0xFFFF
+        pkt[DL_POS_VY_IDX] = v & 0xFF
+        pkt[DL_POS_VY_IDX + 1] = (v >> 8) & 0xFF
+        a = self.age_ms & 0xFFFF
+        pkt[DL_POS_AGE_MS_IDX] = a & 0xFF
+        pkt[DL_POS_AGE_MS_IDX + 1] = (a >> 8) & 0xFF
+        pkt[DL_POS_TAIL_PAD_IDX] = 0xCC
+        pkt[DL_POS_TAIL_PAD_IDX + 1] = 0xDD
+        return bytes(pkt)
+
+    @staticmethod
+    def unpack(buf):
+        def s16(off):
+            return struct.unpack_from("<h", buf, off)[0]
+        def u16(off):
+            return struct.unpack_from("<H", buf, off)[0]
+        r = PosReport()
+        r.seq = buf[2]
+        r.src_id = buf[7] | (buf[8] << 8)
+        r.x_cm = s16(10)
+        r.y_cm = s16(12)
+        r.z_cm = s16(14)
+        r.quality = u16(16)
+        r.fw_version = u16(18)
+        r.flags = buf[20]
+        r.rms_mm = buf[21]
+        r.zone = buf[DL_POS_ZONE_IDX]
+        r.flags2 = buf[DL_POS_FLAGS2_IDX]
+        r.vx_cm_s = s16(DL_POS_VX_IDX)
+        r.vy_cm_s = s16(DL_POS_VY_IDX)
+        r.age_ms = u16(DL_POS_AGE_MS_IDX)
+        return r
 
 
 def pack_40bit_ts(buf, offset, value):
