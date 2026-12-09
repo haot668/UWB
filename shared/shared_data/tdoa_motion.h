@@ -45,12 +45,16 @@
 #include "shared_defines.h"
 #include "downlink_protocol.h"
 
-/* How many measurements a velocity is fitted from.  The reference carries
- * no equation of its own (its TDOA is zero), so three other anchors are
- * the minimum: two would leave the fit with no redundancy at all, and a
- * two-equation fit is exactly determined — the first wrong measurement
- * would move the velocity without any residual to show it. */
-#define DL_MOTION_MIN_ANCHORS     4u
+/* How many EQUATIONS a velocity is fitted from.  The reference carries
+ * no equation of its own (its TDOA is zero), so every other anchor gives
+ * one equation; two of them would leave the fit with no redundancy at all,
+ * and a two-equation fit is exactly determined — the first wrong
+ * measurement would move the velocity without any residual to show it.
+ *
+ * (This is the same thing as "four anchors", one of which is the
+ * reference; it is counted as equations because that is what the fit
+ * actually uses.) */
+#define DL_MOTION_MIN_EQUATIONS   3u
 
 /* The window needs this many samples before its drift (its `inc`) says
  * anything about the motion: with fewer, the mean increment is computed
@@ -59,13 +63,23 @@
 
 /* The ceiling on the speed.  A robot that rides on a warehouse floor does
  * not go faster than this; a fit that says it does is a fit that is
- * wrong, and a wrong speed is multiplied by the lag before it is used. */
+ * wrong, and a wrong speed is multiplied by the lag before it is used.
+ *
+ * A fit ABOVE the ceiling is REFUSED, not scaled down: scaling it down
+ * would keep a velocity that the measurements do not support and would
+ * still drag the position by (the clamped speed × the lag) — 175 cm at
+ * the ceiling — which is a hard pull towards a place the tag never was. */
 #define DL_MOTION_MAX_SPEED_CMS   1000.0f
 
 /* The residual of the least-squares fit, in cm/s.  The model is linear
  * (the tag goes in a straight line); a tag that turns, or a geometry that
  * is nearly one-dimensional, does not fit it — and such a fit must not be
- * used to move the position. */
+ * used to move the position.
+ *
+ * The residual is a WEIGHTED one (the same weights as the fit), because a
+ * plain sum of squares would let one noisy anchor veto a fit that the
+ * quiet anchors agree on: a noisy anchor has a large residual simply
+ * because it is noisy. */
 #define DL_MOTION_MAX_RESID_CMS   60.0f
 
 /* The geometry has to be good enough to tell the two components of the
@@ -75,11 +89,21 @@
  * apart and the fit is refused. */
 #define DL_MOTION_MIN_DET_FRAC    0.05f
 
-/* The drift of a TDOA series is stored as an INTEGER number of DTU, so
- * its quantisation alone is 0.29 DTU (0.7 cm) per round -- 5.8 cm/s.
- * That is the floor of the noise of every drift, even of a perfectly
- * quiet anchor, and it is what keeps a quiet anchor from claiming a
- * velocity it cannot see. */
+/* The drift of a TDOA series is stored as an INTEGER number of DTU per
+ * round, so the truncation of the drift alone is half a DTU per round --
+ * 0.23 cm per round, 4.7 cm/s.
+ *
+ * The floor below is 3.0 cm/s: it is DELIBERATELY CONSERVATIVE (a little
+ * below the 4.7 cm/s that the truncation alone would give) and it is the
+ * floor of the noise of every drift, even of a perfectly quiet anchor --
+ * it is what keeps a quiet anchor from claiming a velocity it cannot see.
+ * A larger floor would damp the fit, a smaller one would let the fit
+ * believe a quiet anchor more than it deserves.
+ *
+ * (When the window learns to normalise its drift by the REAL time that
+ * passed -- which is what the timestamps in the window are for -- the
+ * truncation spreads over the whole window and the true quantisation
+ * falls to about 1 DTU per window, well below this floor.) */
 #define DL_MOTION_DRIFT_QUANT_CMS 3.0f
 
 /* The velocity has to be SIGNIFICANT: this many times the speed that the
@@ -99,6 +123,9 @@ typedef struct {
     float   sigma_spd;    /* the speed that the noise alone gives    */
     uint8_t n_used;       /* the equations that went into the fit     */
     uint8_t ok;           /* 1 when the velocity may be used          */
+    uint8_t overflow;     /* 1 when the fit said the tag goes faster
+                           *   than physics allows -- the fit is refused
+                           *   and the position is NOT moved           */
 } dl_motion_t;
 
 /* How old the middle of a window of n samples is, in rounds.
@@ -159,9 +186,10 @@ static int dl_motion_estimate(const float *ax,
 {
     float ux[DL_MAX_TRACKED_ANCHORS];
     float uy[DL_MAX_TRACKED_ANCHORS];
+    float wv[DL_MAX_TRACKED_ANCHORS];   /* the weight of each equation */
     float saa = 0.0f, sab = 0.0f, sbb = 0.0f;
     float sag = 0.0f, sbg = 0.0f;
-    float rsum = 0.0f;
+    float rsum = 0.0f, wsum = 0.0f;
     uint8_t used = 0;
     uint8_t k;
     float det, vx, vy, speed;
@@ -174,8 +202,12 @@ static int dl_motion_estimate(const float *ax,
     out->resid_cm_s  = 0.0f;
     out->sigma_spd   = 0.0f;
     out->n_used      = 0;
+    out->overflow    = 0;
 
-    if (n < DL_MOTION_MIN_ANCHORS) return 0;
+    /* Two anchors are the smallest input that can be read at all (the
+     * reference and one other); whether there are enough EQUATIONS for a
+     * fit is decided below. */
+    if (n < 2u) return 0;
     if (n > DL_MAX_TRACKED_ANCHORS) return 0;
 
     /* The direction from every anchor to the tag.  An anchor that is
@@ -215,6 +247,7 @@ static int dl_motion_estimate(const float *ax,
         q  = DL_MOTION_DRIFT_QUANT_CMS * round_s;                 /* cm/round */
         sg = sqrtf(sd * sd + q * q) / round_s;                   /* cm/s */
         w = 1.0f / (sg * sg);
+        wv[k] = w;
         saa += w * a * a;
         sab += w * a * b;
         sbb += w * b * b;
@@ -222,7 +255,10 @@ static int dl_motion_estimate(const float *ax,
         sbg += w * b * g;
         used++;
     }
-    if (used < 3u) return 0;             /* see DL_MOTION_MIN_ANCHORS */
+    if (used < DL_MOTION_MIN_EQUATIONS) return 0;
+    /* How many equations the fit had -- reported also when the fit is
+     * refused, because the caller wants to know why. */
+    out->n_used = used;
 
     det = saa * sbb - sab * sab;
     if (!(det > 0.0f)) return 0;
@@ -231,9 +267,24 @@ static int dl_motion_estimate(const float *ax,
 
     vx = (sag * sbb - sab * sbg) / det;
     vy = (saa * sbg - sab * sag) / det;
+    speed = sqrtf(vx * vx + vy * vy);
+
+    /* A speed that no robot on a warehouse floor reaches means that the
+     * FIT is wrong, not that the tag is fast.  The flag is raised here,
+     * where the speed is known, and the fit is refused at the end. */
+    if (speed > DL_MOTION_MAX_SPEED_CMS) {
+        out->overflow   = 1;
+        out->speed_cm_s = speed;
+    }
 
     /* The residual of the fit: how far the measured drifts are from what
-     * the fitted velocity predicts. */
+     * the fitted velocity predicts.
+     *
+     * It is a WEIGHTED residual, with the same weights as the fit: a plain
+     * sum of squares would let one noisy anchor veto a fit that the quiet
+     * anchors agree on (a noisy anchor has a large residual simply
+     * because it is noisy, and the plain residual would then exceed the
+     * threshold and throw away a perfectly good velocity). */
     for (k = 1; k < n; k++) {
         float a, b, g, e;
         if (win_n[k] < DL_MOTION_MIN_SAMPLES) continue;
@@ -241,12 +292,11 @@ static int dl_motion_estimate(const float *ax,
         b = uy[k] - uy[0];
         g = (float)inc_dtu[k] * CM_PER_DTU_F / round_s;
         e = a * vx + b * vy - g;
-        rsum += e * e;
+        rsum += wv[k] * e * e;
+        wsum += wv[k];
     }
-    out->resid_cm_s = sqrtf(rsum / (float)used);
+    out->resid_cm_s = (wsum > 0.0f) ? sqrtf(rsum / wsum) : 0.0f;
     if (out->resid_cm_s > DL_MOTION_MAX_RESID_CMS) return 0;
-
-    speed = sqrtf(vx * vx + vy * vy);
 
     /* The velocity has to be SIGNIFICANT.  Under the hypothesis that the
      * tag does not move, the fit returns a velocity whose squared length
@@ -256,17 +306,14 @@ static int dl_motion_estimate(const float *ax,
     out->sigma_spd = sqrtf((saa + sbb) / det);
     if (speed < DL_MOTION_SIG_K * out->sigma_spd) return 0;
 
-    if (speed > DL_MOTION_MAX_SPEED_CMS) {
-        float sc = DL_MOTION_MAX_SPEED_CMS / speed;
-        vx *= sc;
-        vy *= sc;
-        speed = DL_MOTION_MAX_SPEED_CMS;
-    }
+    /* An absurd speed is refused, whatever the rest of the fit says:
+     * scaling it down to the ceiling would still drag the position by
+     * (ceiling x the lag) = 175 cm, towards a place the tag never was. */
+    if (out->overflow) return 0;
 
     out->vx_cm_s    = vx;
     out->vy_cm_s    = vy;
     out->speed_cm_s = speed;
-    out->n_used     = used;
     out->ok         = 1;
     return 1;
 }

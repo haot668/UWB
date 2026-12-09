@@ -23,7 +23,7 @@ cd D:\Work\UWB_project\UWB_V0.0.1\sim
 $env:PYTHONIOENCODING="utf-8"
 
 python run.py --list          # 列出全部场景
-python run.py --selftest      # 188 项一致性自检（推荐先跑这个）
+python run.py --selftest      # 202 项一致性自检（推荐先跑这个）
 python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
 python run.py --scenario nominal --duration 8000
 python run.py --all --duration 8000
@@ -407,12 +407,15 @@ d(TDOA_k)/dt = (û_k − û_ref) · v          (û = 锚点到标签的单位方
 
   | 判据 | 常量 | 为什么 |
   |---|---|---|
-  | 锚点 < 4 | `DL_MOTION_MIN_ANCHORS` | 两条方程定解、没有冗余，第一条错的就把速度带偏，而且没有残差能证明它错了 |
+  | 方程 < 3 | `DL_MOTION_MIN_EQUATIONS` | 两条方程定解、没有冗余，第一条错的就把速度带偏，而且没有残差能证明它错了（参考锚不产生方程，所以 4 个锚点 = 3 条方程） |
   | 窗口样本 < 4 | `DL_MOTION_MIN_SAMPLES` | 漂移只由一两个差分算出来，基本是量化 |
-  | 残差 > 60 cm/s | `DL_MOTION_MAX_RESID_CMS` | 模型是**直线**运动；拐弯、撞墙反弹、几何接近一维都不满足 |
+  | 残差 > 60 cm/s | `DL_MOTION_MAX_RESID_CMS` | 模型是**直线**运动；拐弯、撞墙反弹、几何接近一维都不满足（残差是**加权**的） |
   | `det < 0.05·saa·sbb` | `DL_MOTION_MIN_DET_FRAC` | 几何分不开两个速度分量 |
   | 速度 < 4·σ_speed | `DL_MOTION_SIG_K` | **显著性**：不动假设下拟合也会给出速度，其平方长度的期望是 `tr(S⁻¹) = (saa+sbb)/det`——低于这个的"速度"是噪声，**噪声不许推位置** |
-  | 速度 > 1000 cm/s | `DL_MOTION_MAX_SPEED_CMS` | 荒谬的速度要被夹住（夹了仍然用，但记进日志） |
+  | 速度 > 1000 cm/s | `DL_MOTION_MAX_SPEED_CMS` | 荒谬的速度 ⇒ **拒绝整个拟合**（`overflow=1`，**外推量为 0**）。**不是夹住**：夹到上限仍然会拖 `1000×0.175 = 175 cm`，把标签硬拽到一个它从没去过的地方 |
+
+  被拒绝时**诊断信息照常上报**（`n_used` / `resid_cm_s` / `sigma_spd` /
+  `overflow`），这样日志里能看出**为什么**没有补偿。
 
 * **补偿**：只动 **x/y**，不动 **z**：
 
@@ -451,6 +454,20 @@ d(TDOA_k)/dt = (û_k − û_ref) · v          (û = 锚点到标签的单位方
 * **没有速度历史**：速度是**逐帧**估计的，没有时间滤波，所以速度本身有噪声
   （一帧的速度误差会被乘上滞后再进位置）——补偿是"降误差"，不是"消误差"。
 * 只处理**水平**位移，**高度永远滞后**。
+
+**审查整改第 1 批（2026-12-09）**：审查文档
+`docs/UWB_P0M1_审查与整改方案.md` 的 P1-1 / P1-2 / P2-3 / P2-2 / P2-5
+**已落地**——速度上限从"夹住"改成"**拒绝**"（`overflow` 标志 + 外推量为 0）、
+残差改成**加权**（`√(Σ w e² / Σ w)`）、`DL_MOTION_MIN_ANCHORS` 合并成
+`DL_MOTION_MIN_EQUATIONS = 3`（**方程数**，参考锚不产生方程）、
+量化地板的注释与常量对齐（真实量化是**截断的半个 DTU ≈ 4.7 cm/s**，
+3.0 是**故意保守**的地板）。
+镜像 `sim/motion.py` 同步：`estimate()` 现在多一个可选的 `out` 字典，
+被拒绝时照样给出 `n_used` / `resid_cm_s` / `sigma_spd_cm_s` / `overflow`
+——和 C 的 `dl_motion_t` 一样。
+**第 2 批（窗口带真实时间戳、统一历元、降级态用水平 û、协议加"外推"标志）
+仍未做**。
+
 
 ### 5.9 影子对比：旧 2D 降级 vs 当前固件的 3D 求解
 
@@ -633,7 +650,7 @@ P1-M4）；`nominal8` 第 17 帧一次 **156 cm** 的跳变是"从未测到 → 
 >
 > 当前状态：固件用 `σ_z`（`DL_TDOA_SIGMA_Z_MAX_CM`），模拟器默认策略 = `r7m2` —— **一致**。
 
-`run.py --selftest` **已经把 parity 作为其中一项检查**（共 188 项，其中包含 81 个常量 + 17 条算法规则），所以：
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 202 项，其中包含 81 个常量 + 17 条算法规则），所以：
 
 > **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
 > 告诉你哪个常量、从哪个文件、改成了多少。**
@@ -777,13 +794,13 @@ better: 0   unchanged: 99   worse: 0
 ## 8. 自检
 
 ```powershell
-& $py run.py --selftest      # 188 项
+& $py run.py --selftest      # 202 项
 & $py run.py --parity        # 81 个常量的固件↔模拟器比对 + 17 条算法级规则
 & $py run.py --regress       # 与 sim/baseline.json 对比，worse>0 则退出码非零
 & $py run.py --shadow --all  # 求解器改动的验收：新旧策略的 RMSE 对比
 ```
 
-188 项检查，覆盖：
+202 项检查，覆盖：
 
 1. 头文件常量与模拟器宿主常量的一致性
 2. Python 端硬编码常量与头文件的一致性

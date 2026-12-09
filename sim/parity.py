@@ -314,8 +314,8 @@ def _checks():
 
         # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
         # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.
-        ("motion.MIN_ANCHORS", motion.MIN_ANCHORS,
-         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_ANCHORS", 1),
+        ("motion.MIN_EQUATIONS", motion.MIN_EQUATIONS,
+         "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_EQUATIONS", 1),
         ("motion.MIN_SAMPLES", motion.MIN_SAMPLES,
          "shared/shared_data/tdoa_motion.h", "DL_MOTION_MIN_SAMPLES", 1),
         ("motion.MAX_SPEED_CMS", motion.MAX_SPEED_CMS,

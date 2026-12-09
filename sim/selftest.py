@@ -897,6 +897,87 @@ def run():
              _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, [2] * 5,
                               _tx, _ty, _tz) is None, "")
 
+    # --- the boundaries of the fit (P0-M1 review) --------------------- #
+    # A velocity that the measurements do not support must NEVER move the
+    # position; the four refusals below are the ones that used to be
+    # unguarded, and the fifth check is the opposite one: a fit that a
+    # PLAIN residual would refuse but that the WEIGHTED residual accepts.
+
+    # (1) a speed no robot reaches: REFUSED, not scaled down.  Scaling it
+    # down would still drag the position by (ceiling x lag) = 175 cm.
+    _abs = list(_drifts(1.0))
+    for _k in range(1, 5):
+        _abs[_k] = 4000          # about 36800 cm/s
+    _out = {}
+    ck.check("motion: an absurd speed gives NO velocity",
+             _motion.estimate(_ax, _ay, _az, _abs, _sig, _wn,
+                              _tx, _ty, _tz, _out) is None, "")
+    ck.check("motion: an absurd speed is reported as an overflow",
+             _out.get("overflow") is True, "out=%s" % _out)
+    ck.check("motion: the refused speed is still reported",
+             _out.get("speed_cm_s", 0.0) > _motion.MAX_SPEED_CMS,
+             "speed=%s" % _out.get("speed_cm_s"))
+
+    # (2) a residual the model cannot explain: two anchors pulled apart
+    # in opposite directions.
+    _bad = list(_drifts(1.0))
+    _bad[1] += 11
+    _bad[2] -= 11
+    _out = {}
+    ck.check("motion: a residual over the limit gives NO velocity",
+             _motion.estimate(_ax, _ay, _az, _bad, _sig, _wn,
+                              _tx, _ty, _tz, _out) is None, "")
+    ck.check("motion: the refused residual is still reported",
+             _out.get("resid_cm_s", 0.0) > _motion.MAX_RESID_CMS,
+             "resid=%s" % _out.get("resid_cm_s"))
+
+    # (3) a geometry that cannot tell the two components apart.
+    _lax = [0.0, 100.0, 200.0, 300.0]
+    _lay = [0.0, 0.0, 0.0, 0.0]
+    _laz = [0.0, 0.0, 0.0, 0.0]
+    ck.check("motion: a one-dimensional geometry gives NO velocity",
+             _motion.estimate(_lax, _lay, _laz, [40] * 4, [5.0] * 4,
+                              [8] * 4, 150.0, 0.0, 60.0) is None, "")
+
+    # (4) a standing tag: the fit returns a velocity, but it is noise --
+    # and the noise level has to be reported so that the caller can see
+    # WHY the fit was refused.
+    _out = {}
+    ck.check("motion: a standing tag gives NO velocity (with diagnostics)",
+             _motion.estimate(_ax, _ay, _az, _drifts(0.0), _sig, _wn,
+                              _tx, _ty, _tz, _out) is None, "")
+    ck.check("motion: the speed the noise alone gives is reported",
+             _out.get("sigma_spd_cm_s", 0.0) > 0.0, "out=%s" % _out)
+    ck.eq("motion: the equations that went into the fit are counted",
+          _out.get("n_used"), 4)
+
+    # (5) the WEIGHTED residual: one noisy anchor (sigma = 40 cm) is out
+    # of line by 200 cm/s, the three quiet ones (sigma = 5 cm) are exact.
+    # A plain sum of squares would be 100 cm/s and would throw the fit
+    # away; the weighted residual is 15 cm/s and the fit is good.
+    _nsig = [5.0] * 5
+    _nsig[4] = 40.0
+    _noisy = list(_drifts(1.0))
+    _noisy[4] += 43
+    _mv2 = _motion.estimate(_ax, _ay, _az, _noisy, _nsig, _wn,
+                             _tx, _ty, _tz)
+    ck.check("motion: one noisy anchor does NOT veto the whole fit",
+             _mv2 is not None, "")
+    if _mv2 is not None:
+        ck.check("motion: the weighted residual stays under the limit",
+                 _mv2["resid_cm_s"] < _motion.MAX_RESID_CMS,
+                 "resid=%.1f" % _mv2["resid_cm_s"])
+        ck.near("motion: the x velocity survives the noisy anchor",
+                _mv2["vx_cm_s"], _vx, 30.0)
+        ck.near("motion: the y velocity survives the noisy anchor",
+                _mv2["vy_cm_s"], _vy, 30.0)
+
+    # (6) the boundary of the equation count: four anchors give three
+    # equations (the reference carries none) -- enough; three anchors
+    # give two -- not enough.
+    ck.eq("motion: three equations are enough",
+          _motion.MIN_EQUATIONS, 3)
+
     # the end-to-end effect: a tag that runs at 2 m/s must be reported
     # much closer to where it really is than it was before the
     # compensation (46.3 cm mean error without it).

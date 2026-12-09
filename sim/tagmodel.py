@@ -632,7 +632,9 @@ class SimTag(object):
         res["x_cm_solve"] = res["x_cm"]
         res["y_cm_solve"] = res["y_cm"]
         res["z_cm_solve"] = res["z_cm"]
-        if use_avg and len(anch_trk) >= motion.MIN_ANCHORS:
+        # The reference anchor carries no equation, so a fit needs three
+        # equations ON TOP of it: four anchors in all.
+        if use_avg and len(anch_trk) >= motion.MIN_EQUATIONS + 1:
             mv = motion.estimate([a.x_cm for a in anchors],
                                  [a.y_cm for a in anchors],
                                  [a.z_cm for a in anchors],

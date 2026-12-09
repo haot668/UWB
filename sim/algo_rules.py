@@ -447,6 +447,16 @@ def _r_motion_compensation():
                        "（use_avg && dl_motion_estimate 不见了）")
     if not _has(TAG_C, r"motion_vx\s*\*\s*motion_age_ms"):
         return False, "tag 没有把位置按 速度×滞后 外推"
+    # --- the refusals the review asked for (P1-1 / P1-2 / P2-3) -------- #
+    if not _has(MOTION_C, r"DL_MOTION_MIN_EQUATIONS"):
+        return False, "C 里找不到 DL_MOTION_MIN_EQUATIONS（方程数的门限）"
+    if not _has(MOTION_C, r"overflow"):
+        return False, "C 里没有 overflow 标志（超速的解必须被标出来）"
+    if not _has(MOTION_C, r"rsum\s*/\s*wsum|sqrtf\(rsum\s*/\s*wsum\)"):
+        return False, ("C 里的残差不是**加权**归一化的"
+                       "（rsum/wsum）")
+    if not _has(MOTION_C, r"if\s*\(out->overflow\)\s*return\s+0"):
+        return False, "C 里超速的拟合没有被拒绝（只标记不拒绝）"
 
     # --- the Python side: the same estimate, the same refusals ---------- #
     import motion
@@ -498,10 +508,49 @@ def _r_motion_compensation():
             is not None:
         return False, "Python 端在只有两个样本的窗口上拟合出了速度"
 
+    # --- the boundaries of the fit (P0-M1 review) --------------------- #
+    # a speed no robot reaches: REFUSED, not scaled down
+    absurd = drifts(1.0)
+    for k in range(1, 5):
+        absurd[k] = 4000
+    out = {}
+    if motion.estimate(ax, ay, az, absurd, sig, wn, tx, ty, tz, out) is not None:
+        return False, "Python 端在荒谬的速度上给出了速度（应拒绝）"
+    if not out.get("overflow"):
+        return False, "Python 端没有把超速标成 overflow"
+    if out.get("speed_cm_s", 0.0) <= motion.MAX_SPEED_CMS:
+        return False, "Python 端没有把被拒绝的速度报出来"
+
+    # a residual the model cannot explain
+    bad = drifts(1.0)
+    bad[1] += 11
+    bad[2] -= 11
+    out = {}
+    if motion.estimate(ax, ay, az, bad, sig, wn, tx, ty, tz, out) is not None:
+        return False, "Python 端在残差超限时给出了速度（应拒绝）"
+
+    # a geometry that cannot tell the two components apart
+    if motion.estimate([0.0, 100.0, 200.0, 300.0], [0.0] * 4, [0.0] * 4,
+                       [40] * 4, [5.0] * 4, [8] * 4,
+                       150.0, 0.0, 60.0) is not None:
+        return False, "Python 端在一维几何上给出了速度（应拒绝）"
+
+    # the WEIGHTED residual: one noisy anchor must not veto the fit
+    nsig = [5.0] * 5
+    nsig[4] = 40.0
+    noisy = drifts(1.0)
+    noisy[4] += 43
+    mv = motion.estimate(ax, ay, az, noisy, nsig, wn, tx, ty, tz)
+    if mv is None:
+        return False, ("Python 端被一个噪声锚点一票否决了"
+                       "（残差必须是加权的）")
+    if mv["resid_cm_s"] >= motion.MAX_RESID_CMS:
+        return False, "Python 端的加权残差超限"
+
     if abs(motion.age_ms(8) - 175.0) > 0.01:
         return False, "窗口中点的滞后不是 175 ms"
-    return True, ("速度由窗口漂移拟合、外推到 175 ms，静止/样本不足时拒绝"
-                  "（显著门限 %.0f 倍）" % motion.SIG_K)
+    return True, ("速度由窗口漂移拟合、外推到 175 ms，静止/样本不足/超速/"
+                  "残差超限时拒绝（显著门限 %.0f 倍）" % motion.SIG_K)
 
 
 RULES = (

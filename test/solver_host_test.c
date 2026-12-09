@@ -1180,6 +1180,162 @@ int main(void)
         ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
         expect(ok == 0,
                "case 26: a window of two samples must NOT give a velocity");
+
+        /* ── case 26b: the boundaries of the fit (P0-M1 review) ────────
+         *
+         * The four refusals below are the ones the review asked for: a
+         * speed no robot reaches, a residual that says the model does not
+         * describe the data, a geometry that cannot separate the two
+         * components of the velocity, and a fit that is nothing but noise.
+         *
+         * The fifth check is the opposite one: a fit that a PLAIN residual
+         * would refuse but that the WEIGHTED residual accepts, because
+         * only one noisy anchor is out of line and the quiet ones agree.
+         * A plain residual would let that one anchor veto the whole fit. */
+
+        /* From here on the windows are full again: a window that is not
+         * full has no trustworthy drift, and the fit would be refused
+         * before it was even made. */
+        for (k = 0; k < 5; k++) wn[k] = 8u;
+
+        /* (0) the boundary of the equation count (P2-3): the reference
+         * carries no equation, so four anchors give three equations --
+         * enough -- and three anchors give two -- not enough. */
+        for (k = 0; k < 5; k++) { inc[k] = 0; }
+        for (k = 1; k < 5; k++) {
+            float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+            float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+            float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+            float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+            float g;
+            if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
+            if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
+            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
+            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
+                               / CM_PER_DTU);
+        }
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 4, tx, ty, tz, &mv);
+        expect(ok == 1,
+               "case 26b: four anchors (three equations) must give a velocity");
+        expect(mv.n_used == 3u,
+               "case 26b: the reference carries no equation");
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 3, tx, ty, tz, &mv);
+        expect(ok == 0,
+               "case 26b: three anchors (two equations) must NOT give a velocity");
+
+        /* (1) a speed that no robot reaches: the fit is REFUSED, not
+         * scaled down.  Scaling it down would still drag the position by
+         * (ceiling x lag) = 175 cm towards a place the tag never was.
+         *
+         * 4000 DTU per round is 36800 cm/s -- an absurd drift that no
+         * robot on a warehouse floor produces. */
+        for (k = 1; k < 5; k++) inc[k] = 4000;
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        printf("    absurd speed: ok=%d overflow=%u speed=%.0f cm/s\n",
+               ok, (unsigned)mv.overflow, (double)mv.speed_cm_s);
+        expect(ok == 0,
+               "case 26b: a speed above the ceiling must NOT give a velocity");
+        expect(mv.overflow == 1u,
+               "case 26b: an absurd speed must be reported as an overflow");
+        expect(mv.speed_cm_s > DL_MOTION_MAX_SPEED_CMS,
+               "case 26b: the refused speed must still be reported");
+
+        /* (2) a residual that the model cannot explain.  The two anchors
+         * are pulled apart in opposite directions, which no single
+         * velocity can satisfy at the same time. */
+        for (k = 0; k < 5; k++) wn[k] = 8u;
+        for (k = 1; k < 5; k++) {
+            float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+            float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+            float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+            float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+            float g;
+            if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
+            if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
+            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
+            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
+                               / CM_PER_DTU);
+        }
+        inc[1] += 11;      /* the two are pulled apart  */
+        inc[2] -= 11;      /* by about 100 cm/s each   */
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        printf("    bad residual: ok=%d resid=%.1f cm/s\n",
+               ok, (double)mv.resid_cm_s);
+        expect(ok == 0,
+               "case 26b: a residual over the limit must NOT give a velocity");
+
+        /* (3) a geometry that cannot tell the two components apart: the
+         * anchors are on one line with the tag, so the directions are
+         * parallel and the determinant collapses. */
+        {
+            float lax[4], lay[4], laz[4];
+            int32_t linc[4];
+            float lsig[4];
+            uint8_t lwn[4];
+            lax[0] =   0.0f; lay[0] = 0.0f; laz[0] = 0.0f;
+            lax[1] = 100.0f; lay[1] = 0.0f; laz[1] = 0.0f;
+            lax[2] = 200.0f; lay[2] = 0.0f; laz[2] = 0.0f;
+            lax[3] = 300.0f; lay[3] = 0.0f; laz[3] = 0.0f;
+            for (k = 0; k < 4; k++) {
+                linc[k] = 40;
+                lsig[k] = 5.0f;
+                lwn[k]  = 8u;
+            }
+            ok = dl_motion_estimate(lax, lay, laz, linc, lsig, lwn, 4,
+                                    150.0f, 0.0f, 60.0f, &mv);
+            printf("    degenerate geometry: ok=%d\n", ok);
+            expect(ok == 0,
+                   "case 26b: a one-dimensional geometry must NOT give a velocity");
+        }
+
+        /* (4) the significance of the fit: a standing tag gives a
+         * velocity that is pure noise, and the noise level has to be
+         * reported so that the caller can see WHY the fit was refused. */
+        for (k = 1; k < 5; k++) inc[k] = 0;
+        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        expect(ok == 0,
+               "case 26b: a standing tag must NOT give a velocity");
+        expect(mv.sigma_spd > 0.0f,
+               "case 26b: the speed that the noise alone gives must be reported");
+        expect(mv.n_used == 4u,
+               "case 26b: the equations that went into the fit must be counted");
+
+        /* (5) the WEIGHTED residual: one noisy anchor (sigma = 40 cm) is
+         * out of line by 200 cm/s, the three quiet ones (sigma = 5 cm) are
+         * exact.  A plain sum of squares would be 100 cm/s and would
+         * throw the fit away; the weighted residual is 15 cm/s and the
+         * fit is good. */
+        {
+            float nsig[5];
+            float g_exact;
+            for (k = 1; k < 5; k++) {
+                float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+                float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+                float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+                float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+                if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
+                if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
+                g_exact = (dxk - dxr) * vx + (dyk - dyr) * vy;
+                inc[k] = (int32_t)(g_exact * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
+                                   / CM_PER_DTU);
+            }
+            inc[4] += 43;         /* about 200 cm/s out of line */
+            for (k = 0; k < 5; k++) nsig[k] = 5.0f;
+            nsig[4] = 40.0f;      /* and it is a noisy anchor         */
+            ok = dl_motion_estimate(ax, ay, az, inc, nsig, wn, 5, tx, ty, tz, &mv);
+            printf("    one noisy anchor: ok=%d resid=%.1f cm/s"
+                   "  v=(%.1f, %.1f) cm/s\n",
+                   ok, (double)mv.resid_cm_s,
+                   (double)mv.vx_cm_s, (double)mv.vy_cm_s);
+            expect(ok == 1,
+                   "case 26b: one noisy anchor must NOT veto the whole fit");
+            expect(mv.resid_cm_s < DL_MOTION_MAX_RESID_CMS,
+                   "case 26b: the weighted residual must stay under the limit");
+            expect(fabsf(mv.vx_cm_s - vx) < 30.0f,
+                   "case 26b: the x velocity must survive the noisy anchor");
+            expect(fabsf(mv.vy_cm_s - vy) < 30.0f,
+                   "case 26b: the y velocity must survive the noisy anchor");
+        }
     }
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
