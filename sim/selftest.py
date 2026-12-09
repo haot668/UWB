@@ -35,6 +35,7 @@ import parity                     # noqa: E402
 import scenarios                  # noqa: E402
 import algo_rules                  # noqa: E402
 import baseline                    # noqa: E402
+import host_smoothing              # noqa: E402
 
 
 class Checker(object):
@@ -737,7 +738,10 @@ def run():
     fake_rep = {"tag0": {"solves": 10, "solved": 10, "err_mean_cm": 12.5,
                          "err_rmse_cm": 20.0, "err_max_cm": 33.0,
                          "err_mean_3d_cm": 7.0, "err_win_mean_cm": 15.0,
-                         "degraded_pct": 10.0}}
+                         "degraded_pct": 10.0,
+                         # P0-1: the host's own view of the position
+                         "err_host_mean_cm": 14.0, "err_host_rmse_cm": 22.0,
+                         "err_host_max_cm": 35.0, "host_dropped": 2}}
     m = baseline.metrics_of(fake_rep)
     ck.eq("baseline: metrics_of keeps every metric",
           sorted(m.keys()), sorted(k for k, _ in baseline.METRICS))
@@ -1205,6 +1209,103 @@ def run():
              _rate_m > _rate_s,
              "moving=%.1f%% standing=%.1f%%" % (100.0 * _rate_m,
                                                 100.0 * _rate_s))
+
+    # --------------------------------------------------------------- #
+    #  3k. 上位机的平滑层（P0-1）
+    #
+    #  操作员看到的不是解算器的坐标，而是上位机**平滑之后**的坐标。
+    #  α = 0.3 的指数平滑对匀速直线有 (1−α)/α = 2.33 帧（117 ms）的
+    #  稳态滞后——正好把固件在 P0-M1 里用外推补回来的滞后又吃掉。
+    #
+    #  所以这一层必须建模（sim/host_smoothing.py），上位机也必须改：
+    #  帧里带着有效速度时，上位机先按速度把上一帧推到"此刻"（前馈），
+    #  再平滑——平滑的是 innovation，位置本身不再滞后。
+    # --------------------------------------------------------------- #
+    ck.eq("host: the model's alpha is the host's alpha",
+          host_smoothing.SMOOTH_ALPHA, 0.3)
+    ck.near("host: the steady-state lag of a plain EMA is 2.33 frames",
+            host_smoothing.steady_state_lag_frames(), 2.333, 0.01)
+
+    # --- the model on a clean ramp: the lag must go away -------------- #
+    def _ramp_lag(feed_forward):
+        hs = host_smoothing.HostSmoother(feed_forward=feed_forward)
+        v = 1.0            # m/s
+        dt = 0.05          # 20 Hz
+        t = 0.0
+        out = 0.0
+        for _i in range(300):
+            out = hs.apply(t_s=t, x_m=v * t, y_m=0.0, q=900,
+                           extrap=True, vel_valid=True,
+                           vx_cm_s=100.0)["x"]
+            t += dt
+        # the last frame was applied at t - dt
+        return (v * (t - dt) - out) / v * 1000.0
+
+    _lag_old = _ramp_lag(False)
+    _lag_new = _ramp_lag(True)
+    ck.check("host: a plain EMA lags 2.33 frames (117 ms)",
+             abs(_lag_old - 116.7) < 5.0,
+             "lag=%.1f ms" % _lag_old)
+    ck.check("host: with the feed-forward the lag is under one frame",
+             abs(_lag_new) < 50.0,
+             "lag=%.1f ms (%.2f frames)" % (_lag_new, _lag_new / 50.0))
+
+    # --- the jump guard is still there -------------------------------- #
+    _hs = host_smoothing.HostSmoother()
+    _hs.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=900)
+    _r1 = _hs.apply(t_s=0.05, x_m=5.0, y_m=0.0, q=2)
+    ck.check("host: a big jump with a bad quality is dropped",
+             not _r1["accepted"] and _r1["reason"] == "jump",
+             "reason=%s" % _r1["reason"])
+    _r2 = _hs.apply(t_s=0.10, x_m=5.0, y_m=0.0, q=900)
+    ck.check("host: the same jump with a good quality is taken",
+             _r2["accepted"], "reason=%s" % _r2["reason"])
+    _hs2 = host_smoothing.HostSmoother()
+    _hs2.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=900)
+    _r3 = _hs2.apply(t_s=0.05, x_m=0.0, y_m=0.0, q=0)
+    ck.check("host: a worthless fix is not taken at all",
+             not _r3["accepted"] and _r3["reason"] == "worthless",
+             "reason=%s" % _r3["reason"])
+
+    # --- the host's own code has to do the same ----------------------- #
+    _host_src = _read("uwb_gateway_py/uwb_host.py")
+    ck.check("host: the host smooths with a feed-forward",
+             ("px = prev_x + vx_mps * dt") in _host_src, "")
+    ck.check("host: the host keeps the last velocity for a refused fit",
+             ("VEL_REUSE_S" in _host_src), "")
+    ck.check("host: the model and the host agree on the alpha",
+             ("SMOOTH_ALPHA   = 0.3" in _host_src), "")
+
+    # --- end to end: the straight-line scenario ------------------------ #
+    _sim_h, _rep_h = scenarios.SCENARIOS["host_lag"](duration_ms=4000)
+    _hl = _rep_h["tag0"]["host_lag_ms"]
+    ck.check("host: the host's own lag is under one frame",
+             _hl is not None and abs(_hl) < 50.0,
+             "lag=%.1f ms (%.2f frames)" % (_hl, (_hl or 0.0) / 50.0))
+    ck.check("host: the host's error is not worse than the solver's",
+             _rep_h["tag0"]["err_host_mean_cm"] <=
+             _rep_h["tag0"]["err_mean_cm"] + 1.0,
+             "host=%.1f solver=%.1f" % (_rep_h["tag0"]["err_host_mean_cm"],
+                                        _rep_h["tag0"]["err_mean_cm"]))
+
+    # --- the three moving scenarios: the operator's error must be
+    #     below what it was BEFORE the compensation ------------------ #
+    for _nm, _pre in (("moving_tag", 26.2), ("moving_fast2", 46.3),
+                      ("moving_fast", 59.8)):
+        _s, _r = scenarios.SCENARIOS[_nm](duration_ms=8000)
+        _he = _r["tag0"]["err_host_mean_cm"]
+        ck.check("host: %s stays below the pre-compensation error" % _nm,
+                 _he is not None and _he < _pre,
+                 "host=%.1f cm (before the compensation: %.1f cm)"
+                 % (_he or -1.0, _pre))
+
+    # --- a standing tag must not get worse ---------------------------- #
+    _s, _r = scenarios.SCENARIOS["nominal"](duration_ms=3000)
+    ck.check("host: a standing tag is not hurt by the feed-forward",
+             abs((_r["tag0"]["err_host_mean_cm"] or 0.0) -
+                 (_r["tag0"]["err_mean_cm"] or 0.0)) < 2.0,
+             "host=%.1f solver=%.1f" % (_r["tag0"]["err_host_mean_cm"],
+                                        _r["tag0"]["err_mean_cm"]))
 
     return ck
 

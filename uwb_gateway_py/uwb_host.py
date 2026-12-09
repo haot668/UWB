@@ -1927,6 +1927,15 @@ def handle_pos(parts):
     # --- TDOA position smoothing: outlier rejection + exponential filter ---
     SMOOTH_ALPHA   = 0.3      # blend factor (0.3 = 30% new, 70% old)
 
+    # P0-1: how long the last known velocity may still be used to push the
+    # previous position forward (seconds).  A frame without a velocity
+    # means the tag refused the motion fit on THAT frame — it may well be
+    # moving still — so the last velocity is used instead of letting the
+    # filter drag the position back.  0.3 s = 6 frames: long enough to
+    # bridge a refused fit, short enough that a tag that stopped long ago
+    # is not pushed on.
+    VEL_REUSE_S     = 0.30
+
     # P2-1: the jump threshold follows the TIME, not a fixed distance.
     # A fixed 2 m is wrong in both directions: after a stall (a second
     # without a fix) a tag that simply walked 2.5 m is legitimate and used
@@ -2041,9 +2050,46 @@ def handle_pos(parts):
             # not be thrown away.
             d["dropped"] = d.get("dropped", 0) + 1
         else:
-            # Accepted: exponential smoothing
-            d["x"] = prev_x * (1.0 - SMOOTH_ALPHA) + x * SMOOTH_ALPHA
-            d["y"] = prev_y * (1.0 - SMOOTH_ALPHA) + y * SMOOTH_ALPHA
+            # Accepted: exponential smoothing — but with a FEED-FORWARD.
+            #
+            # P0-1: a frame the tag CARRIED FORWARD to the present is
+            # already "now".  Smoothing it against the PREVIOUS position
+            # (one frame older still) drags it back by the filter's lag:
+            # an exponential filter lags a ramp by (1-α)/α frames, and
+            # with α = 0.3 and 50 ms frames that is 2.33 frames = 117 ms.
+            # That is exactly the lag the tag's own extrapolation just
+            # removed — so the operator would watch the compensation
+            # (P0-M1) being undone again, at 12/23/35 cm for 1/2/3 m/s.
+            #
+            # So the previous position is first advanced by the tag's
+            # velocity over the gap (a feed-forward).  The filter then
+            # smooths the INNOVATION — how far the tag departed from a
+            # straight line — instead of the position itself, and the lag
+            # is gone while the noise smoothing stays.
+            #
+            # The velocity is the one in the frame (EXTRAPOLATED +
+            # VEL_VALID).  A frame without one means the tag refused the
+            # fit on THIS frame (it may well still be moving), so the
+            # last velocity seen is used — but only while it is younger
+            # than VEL_REUSE_S, or a tag that stopped long ago would keep
+            # being pushed forward.
+            vx_mps = 0.0
+            vy_mps = 0.0
+            if (flags2 & 0x04) and (flags2 & 0x01):
+                # the frame carries a real velocity (cm/s -> m/s)
+                vx_mps = vx * 0.01
+                vy_mps = vy * 0.01
+                d["last_vx_mps"] = vx_mps
+                d["last_vy_mps"] = vy_mps
+                d["last_v_t"] = now
+            elif (d.get("last_v_t") is not None
+                  and now - d["last_v_t"] <= VEL_REUSE_S):
+                vx_mps = d.get("last_vx_mps", 0.0)
+                vy_mps = d.get("last_vy_mps", 0.0)
+            px = prev_x + vx_mps * dt
+            py = prev_y + vy_mps * dt
+            d["x"] = px * (1.0 - SMOOTH_ALPHA) + x * SMOOTH_ALPHA
+            d["y"] = py * (1.0 - SMOOTH_ALPHA) + y * SMOOTH_ALPHA
             d["last_acc_t"] = now
     elif not no_fix:
         # First fix: no smoothing

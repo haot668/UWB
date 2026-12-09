@@ -40,6 +40,8 @@ MOTION_C = "shared/shared_data/tdoa_motion.h"
 TAG_C = "shared/fusion_tag/fusion_tag.c"
 GW_C = "uwb_gateway/Src/gateway_cmd.c"
 TAGMODEL_PY = "sim/tagmodel.py"
+HOST_PY = "uwb_gateway_py/uwb_host.py"
+HOSTMODEL_PY = "sim/host_smoothing.py"
 
 _C_CACHE = {}
 
@@ -892,6 +894,63 @@ def _r_motion_report_flags():
                   "帧里往返一致（250/-120 cm/s，175 ms）")
 
 
+def _py_const(text, name):
+    """取一个 Python 源码里的常量值（``NAME = 12.5``）。取不到返回 None。"""
+    m = re.search(r"^\s*%s\s*=\s*([0-9.]+)" % re.escape(name), text,
+                  re.M)
+    return float(m.group(1)) if m else None
+
+
+def _r_host_smoothing():
+    """P0-1: the HOST's position layer.
+
+    The operator sees the SMOOTHED position, not the solver's.  A plain
+    exponential filter (alpha = 0.3) lags a moving tag by (1-alpha)/alpha
+    frames = 117 ms -- exactly the lag the tag's own extrapolation (P0-M1)
+    removed.  So:
+
+      * the simulator must MODEL that layer (sim/host_smoothing.py),
+        otherwise every regression number is the solver's and not the
+        operator's;
+      * the host must not drag an extrapolated position backwards -- it
+        advances the previous position by the tag's velocity first (a
+        feed-forward), so the filter smooths the innovation and not the
+        position.
+
+    The two sides have to agree on the constants, or the simulator would
+    be modelling a host that does not exist.
+    """
+    host = _py_text(HOST_PY)
+    model = _py_text(HOSTMODEL_PY)
+    if not host or not model:
+        return False, "上位机或仿真模型的文件读不到"
+
+    for name in ("SMOOTH_ALPHA", "OUTLIER_MIN_M", "OUTLIER_SPEED_MPS"):
+        hv = _py_const(host, name)
+        mv = _py_const(model, name)
+        if hv is None or mv is None:
+            return False, "上位机或仿真模型里没有 %s" % name
+        if abs(hv - mv) > 1e-9:
+            return False, ("%s 两边不一样：上位机 %.4f，仿真模型 %.4f"
+                           % (name, hv, mv))
+
+    # the host has to feed the velocity forward
+    if "px = prev_x + vx_mps * dt" not in host:
+        return False, "上位机没有做速度前馈（外推帧还是被往回拉）"
+    if 'd["x"] = px * (1.0 - SMOOTH_ALPHA) + x * SMOOTH_ALPHA' not in host:
+        return False, "上位机的指数平滑被改掉了"
+    # ... and the model has to model it
+    if "px = self.x + vx * 0.01 * dt" not in model:
+        return False, "仿真模型没有做速度前馈"
+    if "SPEED" not in model:
+        return False, "仿真模型的内容不对"
+    return True, ("上位机与仿真模型的 α / 跳变门槛一致（%.2f / %.1f m / "
+                  "%.1f m/s），两边都做速度前馈"
+                  % (_py_const(host, "SMOOTH_ALPHA"),
+                     _py_const(host, "OUTLIER_MIN_M"),
+                     _py_const(host, "OUTLIER_SPEED_MPS")))
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -914,6 +973,7 @@ RULES = (
     ("motion", "统一历元（P1-4）", _r_motion_common_epoch),
     ("motion", "降级态用水平方向（P2-1）", _r_motion_horizontal_dirs),
     ("motion", "位置报带外推标志与速度（P2-4）", _r_motion_report_flags),
+    ("host", "上位机的平滑层不再抵消外推（P0-1）", _r_host_smoothing),
 )
 
 

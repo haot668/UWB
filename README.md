@@ -300,8 +300,8 @@ cd sim
 & "<python>" run.py --list              # 列出全部场景
 & "<python>" run.py --scenario nominal   # 跑单个场景
 & "<python>" run.py --all                # 跑全部场景
-& "<python>" run.py --selftest           # 自检（242 项）：常量 + 21 条算法规则是否漂移
-& "<python>" run.py --parity             # parity：101 个常量 + 21 条算法规则，逐项列出 OK / DRIFT / MISSING
+& "<python>" run.py --selftest           # 自检（258 项）：常量 + 22 条算法规则是否漂移
+& "<python>" run.py --parity             # parity：101 个常量 + 22 条算法规则，逐项列出 OK / DRIFT / MISSING
 & "<python>" run.py --baseline           # 建立/刷新回归基线 sim/baseline.json
 & "<python>" run.py --regress            # 与基线对比，worse>0 时退出码非零（可直接进 CI）
 & "<python>" run.py --compare-gates      # 对比旧判据(cond3) 与现判据(σ_z)
@@ -364,6 +364,7 @@ UI 与命令行共用同一套引擎与场景定义，数字必然一致（`nomi
 | 基站行为 | `sim/sysmodel.py` | `shared/fusion_anchor/fusion_anchor.c` 的移植（栅格对齐、DX_TIME 截断、DS-TWR） |
 | 时钟同步 | `sim/clkmodel.py` | `shared/shared_data/clock_sync.h` 的移植（factor/offset、MAD 门控、Kalman） |
 | 无线电物理层 | `sim/engine.py` | **自造模型**（不是固件的一部分）：各设备独立 ppm、TX 流水线延迟、传播时延、链路遮挡/噪声 |
+| 上位机位置层 | `sim/host_smoothing.py` | `uwb_gateway_py/uwb_host.py` 的**移植**（EMA 平滑、野值/跳变门槛、区域切换门限、**速度前馈**）—— 模拟"操作员在屏幕上看到的坐标"，P0-1 起 |
 
 一句话：**固件「会做什么」的部分是移植过来的；「物理世界会发生什么」的部分是自造的。**
 
@@ -373,7 +374,7 @@ UI 与命令行共用同一套引擎与场景定义，数字必然一致（`nomi
 |---|---|---|
 | 协议头文件常量、字节偏移、DTU 换算 | ✅ **自动跟** | `proto.py` import 时解析头文件，重启模拟器即生效，**不需要重编译固件** |
 | 求解器 / 窗口 / 标签 / 时钟的**行为常量** | ⚠️ **能自动检测** | `run.py --parity` 会逐项比对并报 `DRIFT`，`--selftest` 也包含这一项 |
-| 求解器 / 标签 / 时钟的**算法逻辑** | ❌ **不会自动跟** | Python 是手工移植，C 改了必须同步改 `sim/` 里对应文件。**但 `--parity` 现在有 20 条算法级规则**会直接读固件 C 源码核对关键判定分支/门限，漏改会报 `DRIFT` |
+| 求解器 / 标签 / 时钟的**算法逻辑** | ❌ **不会自动跟** | Python 是手工移植，C 改了必须同步改 `sim/` 里对应文件。**但 `--parity` 现在有 22 条算法级规则**会直接读固件 C 源码核对关键判定分支/门限，漏改会报 `DRIFT` |
 | **3D 解的接受判据**（条件数 vs σ_z 门限） | ✅ **默认跟固件** | 模拟器默认策略 `r7m2` = 固件现行的 `sigma_z` 门限，所以默认输出就是板子当前行为；旧固件的 `cond3` 判据保留为策略 `r7m`，用 `--compare-gates` 做回归对照 |
 | 物理层行为（CFO 估计器、SPI 延迟、多径自相关） | ❌ 本来就未建模 | 模拟器用的是高斯/常数模型 |
 | 上层业务（UART/AT、网关协议） | ❌ 不在仿真范围 | 模拟器只跑到"解算出坐标"这一层 |

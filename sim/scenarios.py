@@ -171,12 +171,45 @@ def _report(sim):
             m = (r.get("info") or {}).get("mode", 0)
             modes[m] = modes.get(m, 0) + 1
         last = recs[-1] if recs else None
+        # P0-1: the HOST's errors — what the operator actually sees.  The
+        # host smooths the position stream, and that filter has a lag of
+        # (1-α)/α frames; without these numbers the report would only ever
+        # talk about the SOLVER's accuracy.
+        herrs = [r["host_err_cm"] for r in ok if "host_err_cm" in r]
+        hrmse = (math.sqrt(sum(e * e for e in herrs) / len(herrs))
+                 if herrs else None)
+        # P0-1: the HOST's own lag — how far the smoothed position trails
+        # the stream the tag reported (NOT the truth: that would mix in
+        # the solver's lag).  Negative = the host is behind.
+        hlag = None
+        _mot = sim.tag_motion.get(name)
+        if _mot is not None:
+            _v = _mot["v"]
+            _sp = math.sqrt(_v[0] ** 2 + _v[1] ** 2)
+            if _sp > 1e-6:
+                _ux = _v[0] / _sp
+                _uy = _v[1] / _sp
+                _rows = [r for r in ok if "host_x_cm" in r]
+                # the filter needs a few frames to reach its steady state
+                _rows = _rows[len(_rows) // 2:]
+                if _rows:
+                    _lags = [((r["host_x_cm"] - r["pos"]["x_cm"]) * _ux +
+                              (r["host_y_cm"] - r["pos"]["y_cm"]) * _uy)
+                             / _sp * 1000.0 for r in _rows]
+                    hlag = round(sum(_lags) / len(_lags), 1)
         rep[name] = {
             "solves": len(recs),
             "solved": len(ok),
             "err_mean_cm": round(sum(errs) / len(errs), 1) if errs else None,
             "err_max_cm": round(max(errs), 1) if errs else None,
             "err_rmse_cm": round(rmse, 1) if rmse is not None else None,
+            "err_host_mean_cm": (round(sum(herrs) / len(herrs), 1)
+                                 if herrs else None),
+            "err_host_max_cm": round(max(herrs), 1) if herrs else None,
+            "err_host_rmse_cm": round(hrmse, 1) if hrmse is not None else None,
+            "host_lag_ms": hlag,
+            "host_dropped": len([r for r in recs
+                                 if not r.get("host_accepted", True)]),
             "modes": modes,
             "err_win_mean_cm": (round(sum(werrs) / len(werrs), 1)
                                 if werrs else None),
@@ -472,6 +505,29 @@ def sc_moving_fast(duration_ms=8000):
     不能直接用标签上报的坐标。"""
     return _moving_sim("moving_fast", (250.0, 60.0, 0.0), duration_ms)
 
+def sc_host_lag(duration_ms=4000):
+    """上位机这一层的滞后（匀速直线，**不反弹**）—— P0-1。
+
+    其它移动场景里标签是**撞墙反弹**的，走位方向会变，所以"上位机比
+    标签慢了多久"在那几个场景里量不出来（方向一变，投影就互相抵消）。
+
+    这个场景让标签沿一条直线走到底（x: 60 → 360 cm），专门量**上位机
+    平滑层自己**的滞后：上位机的输出相对标签**上报的**坐标落后多少。
+
+    为什么不跟真值比：相对真值的滞后里混着解算器自己的滞后（TDOA 窗口
+    的 175 ms + 补偿的残差），那是另一件事，混在一起就说不清是谁的锅。
+
+    判据：上位机的滞后必须 < 1 帧（50 ms）。α = 0.3 的纯指数平滑是
+    (1−α)/α = 2.33 帧（117 ms）—— 正好把固件在 P0-M1 里补回来的滞后
+    又吃掉，所以这一条不修，P0-M1 的收益在上位机上是看不到的。
+    """
+    sim = _build(LAYOUT_5, tag_pos=(60.0, 150.0, 60.0), name="host_lag")
+    sim.set_tag_motion("tag0", v_cm_s=(100.0, 0.0, 0.0), bounds=None)
+    sim.start()
+    sim.run(duration_ms)
+    return sim, _report(sim)
+
+
 SCENARIOS = {
     "nominal": sc_nominal,
     "nominal8": sc_nominal8,
@@ -492,4 +548,5 @@ SCENARIOS = {
     "moving_tag": sc_moving_tag,
     "moving_fast2": sc_moving_fast2,
     "moving_fast": sc_moving_fast,
+    "host_lag": sc_host_lag,
 }

@@ -31,6 +31,7 @@ from sysmodel import (DeviceClock, DL_REF_STALE_MS, GRID_PERIOD_DTU, MASK40,
                        SLOT_DTU, SimAnchor, TX_PROGRAM_LEAD_DTU, TdoaWindow,
                        dx_time_programmed, dx_time_trunc_err)
 from tagmodel import SimTag
+import host_smoothing
 
 DTU_PER_US = float(UUS_TO_DWT_TIME)
 DTU_PER_MS = 1000.0 * DTU_PER_US
@@ -86,6 +87,14 @@ class Sim(object):
         self.ref_frame = {}   # (tag, cycle) -> record of the reference frame
         self.last_txerr = {}       # rank -> published tx_err
         self.decomp = []            # per-frame departure-error decomposition
+        # P0-1: the HOST's position layer (uwb_host.py's smoothing).  The
+        # operator sees the smoothed position, not the solver's -- so the
+        # simulator has to model it, or every error number here is the
+        # solver's and not the user's.
+        self.host_smoothers = {}    # tag name -> HostSmoother
+        self.host_feed_forward = True  # P0-1: the fix (see host_smoothing)
+        self.host_vel_reuse_s = host_smoothing.VEL_REUSE_S
+        self.host_zone = {}        # tag name -> the last zone it was seen in
 
     # ------------------------------------------------------------------ #
     # construction
@@ -492,6 +501,38 @@ class Sim(object):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}
+        # --- P0-1: the HOST's position layer ---------------------------- #
+        # The operator sees the SMOOTHED position, not the solver's.  The
+        # smoothing is an exponential filter with a lag of (1-α)/α frames
+        # (117 ms at α = 0.3 and 50 ms frames) -- which would undo the
+        # extrapolation the tag does (P0-M1).  So the frame is pushed
+        # through the host's layer here, and the error the OPERATOR sees
+        # is recorded next to the solver's.
+        hs = self.host_smoothers.get(tag.name)
+        if hs is None:
+            hs = host_smoothing.HostSmoother(feed_forward=self.host_feed_forward,
+                                          vel_reuse_s=self.host_vel_reuse_s)
+            self.host_smoothers[tag.name] = hs
+        _zone = info.get("zone")
+        _prev_zone = self.host_zone.get(tag.name)
+        _zone_switched = (_prev_zone is not None and _zone is not None
+                          and int(_prev_zone) != 255 and int(_zone) != 255
+                          and int(_prev_zone) != int(_zone))
+        self.host_zone[tag.name] = _zone
+        _extrap = bool(info.get("extrap"))
+        _vel_valid = bool(info.get("vel_valid", _extrap))
+        _hres = hs.apply(t_s=self.now_ms / 1000.0,
+                         x_m=(res["x_cm"] / 100.0) if res is not None else 0.0,
+                         y_m=(res["y_cm"] / 100.0) if res is not None else 0.0,
+                         q=(info.get("quality") if info.get("quality") is not None
+                            else 1000),
+                         no_fix=(res is None),
+                         extrap=_extrap, vel_valid=_vel_valid,
+                         vx_cm_s=(info.get("vx_cm_s") or 0.0),
+                         vy_cm_s=(info.get("vy_cm_s") or 0.0),
+                         zone_switched=_zone_switched)
+        rec["host_accepted"] = _hres["accepted"]
+        rec["host_reason"] = _hres["reason"]
         if res is not None:
             gt = tag.phys_cm
             rec["err_cm"] = math.sqrt((res["x_cm"] - gt[0]) ** 2 +
@@ -500,6 +541,17 @@ class Sim(object):
             rec["err_xy_cm"] = math.hypot(res["x_cm"] - gt[0],
                                           res["y_cm"] - gt[1])
             rec["rms_cm"] = res["rms"]
+            # The error the OPERATOR sees: the host's smoothed x/y and the
+            # raw height (the host does not smooth z).
+            if _hres["accepted"] and _hres["x"] is not None:
+                hx = _hres["x"] * 100.0
+                hy = _hres["y"] * 100.0
+                rec["host_x_cm"] = hx
+                rec["host_y_cm"] = hy
+                rec["host_err_cm"] = math.sqrt((hx - gt[0]) ** 2 +
+                                               (hy - gt[1]) ** 2 +
+                                               (res["z_cm"] - gt[2]) ** 2)
+                rec["host_err_xy_cm"] = math.hypot(hx - gt[0], hy - gt[1])
             if tag.name in self.tag_motion:
                 # 标签在动时，"此刻的真值"不是解对应的真值：
                 #   err_cm     = 相对此刻（用户实际看到的误差，含滞后）
@@ -575,12 +627,23 @@ class Sim(object):
             szs = sorted(r["info"]["sigma_z"] for r in ok
                          if r["info"].get("sigma_z") is not None
                          and r["info"].get("mode", 0) == 0)
+            # P0-1: the host-level errors (the position the operator sees).
+            herr = [r["host_err_cm"] for r in ok if "host_err_cm" in r]
+            hrmse = (math.sqrt(sum(e * e for e in herr) / len(herr))
+                     if herr else None)
+            hdrop = len([r for r in recs if not r.get("host_accepted", True)])
             out[name] = {
                 "solves": len(recs),
                 "solved": len(ok),
                 "err_mean_cm": (sum(errs) / len(errs)) if errs else None,
                 "err_max_cm": max(errs) if errs else None,
                 "err_rmse_cm": rmse,
+                # P0-1: the same, but for the position the OPERATOR sees
+                # (the host's smoothed one).
+                "err_host_mean_cm": ((sum(herr) / len(herr)) if herr else None),
+                "err_host_max_cm": (max(herr) if herr else None),
+                "err_host_rmse_cm": hrmse,
+                "host_dropped": hdrop,
                 "degraded_2d": degraded,
                 "modes": modes,
                 "sigma_z_min": (szs[0] if szs else None),

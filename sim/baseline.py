@@ -57,6 +57,13 @@ METRICS = (
     ("err_mean_3d_cm", False),
     ("err_win_mean_cm", False),
     ("degraded_pct",   False),
+    # P0-1: the same, but for the position the OPERATOR sees (the host's
+    # smoothed one).  Without these the baseline only ever talked about
+    # the solver -- and the host used to add 117 ms of lag on top.
+    ("err_host_mean_cm", False),
+    ("err_host_rmse_cm", False),
+    ("err_host_max_cm",  False),
+    ("host_dropped",     False),
 )
 
 # 报告里的中文名字（UI 和命令行都用它）
@@ -68,6 +75,10 @@ LABELS = {
     "err_mean_3d_cm":  "纯 3D 解平均误差",
     "err_win_mean_cm": "扣滞后后的误差",
     "degraded_pct":    "2D 降级比例",
+    "err_host_mean_cm": "上位机看到的平均误差",
+    "err_host_rmse_cm": "上位机看到的均方根误差",
+    "err_host_max_cm":  "上位机看到的最大误差",
+    "host_dropped":     "上位机丢帧数",
 }
 
 UNITS = {
@@ -78,6 +89,10 @@ UNITS = {
     "err_mean_3d_cm":  " cm",
     "err_win_mean_cm": " cm",
     "degraded_pct":    " %",
+    "err_host_mean_cm": " cm",
+    "err_host_rmse_cm": " cm",
+    "err_host_max_cm":  " cm",
+    "host_dropped":     "",
 }
 
 
