@@ -600,6 +600,167 @@ def _r_motion_compensation():
                   "残差超限时拒绝（显著门限 %.0f 倍）" % motion.SIG_K)
 
 
+def _c_func(rel, name):
+    """The body of one C function, with the comments already stripped."""
+    text = _c_text(rel)
+    i = text.find(name)
+    if i < 0:
+        return ""
+    j = text.find("\n}", i)
+    return text[i:j] if j > 0 else text[i:i + 2000]
+
+
+def _r_motion_common_epoch():
+    """P1-4：一帧里的各个基站必须落在**同一个历元**上。
+
+    同一帧里，各基站的窗口装的不是同一轮：有的窗口装的是 50 ms 前的
+    轮次（丢过轮、被 3σ 门限拒过样），有的装的是 200 ms 前的。这些
+    TDOA 描述的是标签在**不同**时刻的位置——100 ms 的错配就是 25 cm 的
+    等效 TDOA 误差，和噪声一样大。
+
+    纠正办法是把每条 TDOA 外推到共同历元：
+
+        TDOA_k(t_common) = mean_k + (û_k − û_ref) · v · (t_common − t_k)
+
+    关键：用**拟合出来的速度**，不用基站自己的漂移。漂移里还带着别的东西
+    （会漂的发射延迟、游走的多径），把漂移外推会把那些东西一起放大
+    （实测让某个场景差了 40%）。
+
+    固件侧：tdoa_motion.h 里必须有 dl_motion_align_dtu，而且它的函数体里
+    **不许出现 drift**——它只准用速度。tag 必须真的调用它。
+    """
+    import motion
+
+    body = _c_func(MOTION_C, "dl_motion_align_dtu")
+    if not body:
+        return False, "C 里找不到 dl_motion_align_dtu（统一历元的函数）"
+    if re.search(r"drift", body):
+        return False, ("C 的 dl_motion_align_dtu 里用了 drift——必须用拟合"
+                       "出来的速度，外推漂移会把多径的游走一起放大")
+    if not re.search(r"vx", body) or not re.search(r"vy", body):
+        return False, "C 的 dl_motion_align_dtu 没有用速度 (vx, vy)"
+    if not _has(TAG_C, r"dl_motion_align_dtu"):
+        return False, "tag 没有调用 dl_motion_align_dtu（锚点没有外推到共同历元）"
+    if not _has(TAG_C, r"epoch_common_ms"):
+        return False, "tag 里找不到共同历元 epoch_common_ms"
+
+    # --- the Python side: the same alignment ----------------------- #
+    if not hasattr(motion, "align_dtu"):
+        return False, "Python 端没有 align_dtu"
+    src = io.open(os.path.join(_HERE, "motion.py"), "r",
+                  encoding="utf-8", errors="replace").read()
+    i = src.find("def align_dtu")
+    j = src.find("\ndef ", i + 1)
+    abody = src[i:j] if j > 0 else src[i:]
+    if re.search(r"drift_cms", abody):
+        return False, "Python 的 align_dtu 里用了漂移（必须是拟合出来的速度）"
+
+    # the numbers: a lagging anchor moves by the projection of the velocity
+    ux = [0.0, 0.6, -0.8, 0.2]
+    uy = [0.0, 0.8, 0.6, -0.98]
+    vx, vy = 250.0, 60.0
+    mean_dtu = 500.0
+    aligned = motion.align_dtu(mean_dtu, ux[1], uy[1], ux[0], uy[0],
+                               vx, vy, 1000.0, 1100.0)
+    want = ((ux[1] - ux[0]) * vx + (uy[1] - uy[0]) * vy) * 0.1
+    got = (aligned - mean_dtu) * solver.CM_PER_DTU
+    if abs(got - want) > 0.5:
+        return False, ("Python 的对齐量 = %.2f cm，应为 %.2f cm"
+                       % (got, want))
+    # an anchor that is already on the common epoch must not be moved
+    same = motion.align_dtu(mean_dtu, ux[1], uy[1], ux[0], uy[0],
+                            vx, vy, 1100.0, 1100.0)
+    if abs(same - mean_dtu) > 1e-3:
+        return False, "Python 把已经在共同历元上的锚点也挪了"
+    return True, ("各基站的 TDOA 按拟合速度外推到共同历元（用速度，"
+                  "不用漂移），共同历元上的锚点不动")
+
+
+def _r_motion_horizontal_dirs():
+    """P2-1：高度**不是本帧实测**时，方向 û 只取水平分量。
+
+    高度状态机在 3D 失败时会保持上一次的高度，或者取锚点平面高——那时候
+    dz 是陈旧的或虚构的，它不该扭曲方向。固件因此用 use_3d 决定长度是
+    3D 的还是水平的，并把 used_3d 记下来。
+
+    验收（审查案）：z 取"锚点平面高"和"真值 z"两档，速度方向的差别
+    应 < 2°。水平模式下高度根本不参与，结果应当**完全一样**。
+    """
+    import motion
+
+    if not _has(MOTION_C, r"use_3d"):
+        return False, "C 里找不到 use_3d（降级态要单独处理）"
+    if not _has(MOTION_C, r"used_3d"):
+        return False, "C 里没有 used_3d 标志（要用它判断方向是怎么取的）"
+    if not _has(MOTION_C, r"else\s+len\s*=\s*sqrtf\(dx\s*\*\s*dx\s*\+\s*dy\s*\*\s*dy\)"):
+        return False, "C 里没有水平长度的分支（降级态还在用 3D 长度）"
+    if not _has(TAG_C, r"z_valid\s*\?\s*1\s*:\s*0"):
+        return False, "tag 没有把 z_valid 传给运动估计（降级态分不出来）"
+
+    net = [(0.0, 0.0, 200.0), (400.0, 0.0, 220.0), (400.0, 300.0, 180.0),
+           (0.0, 300.0, 240.0), (200.0, 150.0, 260.0)]
+    ax = [a[0] for a in net]
+    ay = [a[1] for a in net]
+    az = [a[2] for a in net]
+    sig = [5.0] * 5
+    wn = [8] * 5
+    tx, ty, tz = 200.0, 150.0, 60.0
+    vx, vy = 250.0, 60.0
+
+    def drifts():
+        out = [0.0]
+        for k in range(1, 5):
+            dxr, dyr, dzr = tx - ax[0], ty - ay[0], tz - az[0]
+            dxk, dyk, dzk = tx - ax[k], ty - ay[k], tz - az[k]
+            lr = math.sqrt(dxr * dxr + dyr * dyr + dzr * dzr)
+            lk = math.sqrt(dxk * dxk + dyk * dyk + dzk * dzk)
+            if lr > 1.0:
+                dxr, dyr = dxr / lr, dyr / lr
+            if lk > 1.0:
+                dxk, dyk = dxk / lk, dyk / lk
+            out.append((dxk - dxr) * vx + (dyk - dyr) * vy)
+        return out
+
+    d = drifts()
+    # the horizontal mode: the height does not enter at all
+    m1 = motion.estimate(ax, ay, az, d, sig, wn, tx, ty, 260.0, use_3d=0)
+    m2 = motion.estimate(ax, ay, az, d, sig, wn, tx, ty, 60.0, use_3d=0)
+    if m1 is None or m2 is None:
+        return False, "Python 端的水平模式拟合不出速度"
+    if abs(m1["vx_cm_s"] - m2["vx_cm_s"]) > 1e-3 or \
+       abs(m1["vy_cm_s"] - m2["vy_cm_s"]) > 1e-3:
+        return False, ("Python 端的水平模式仍然依赖高度"
+                       "（%.2f/%.2f vs %.2f/%.2f）"
+                       % (m1["vx_cm_s"], m1["vy_cm_s"],
+                          m2["vx_cm_s"], m2["vy_cm_s"]))
+    if m1.get("used_3d") != 0:
+        return False, "Python 端没有记下 used_3d=0"
+
+    # the guard: in 3D the stale height DOES change the fit, so the check
+    # above is a real difference and not a coincidence
+    m3 = motion.estimate(ax, ay, az, d, sig, wn, tx, ty, 260.0, use_3d=1)
+    m4 = motion.estimate(ax, ay, az, d, sig, wn, tx, ty, 60.0, use_3d=1)
+    if m3 is None or m4 is None:
+        return False, "Python 端的 3D 模式拟合不出速度"
+    if abs(m3["vx_cm_s"] - m4["vx_cm_s"]) < 0.5:
+        return False, ("Python 端的 3D 模式对陈旧高度不敏感（%.2f vs %.2f）"
+                       "——那上面的检查什么也证明不了"
+                       % (m3["vx_cm_s"], m4["vx_cm_s"]))
+    if m4.get("used_3d") != 1:
+        return False, "Python 端没有记下 used_3d=1"
+
+    # the review's acceptance: the direction moves by less than 2° between
+    # the two heights
+    a1 = math.degrees(math.atan2(m1["vy_cm_s"], m1["vx_cm_s"]))
+    a2 = math.degrees(math.atan2(m2["vy_cm_s"], m2["vx_cm_s"]))
+    if abs(a1 - a2) > 2.0:
+        return False, ("两个高度档之间的速度方向差 %.2f°（应 < 2°）"
+                       % abs(a1 - a2))
+    return True, ("降级态只用水平方向：两档高度的速度方向差 0.00°"
+                  "（3D 模式下差 %.2f cm/s，说明这个检查是真的）"
+                  % abs(m3["vx_cm_s"] - m4["vx_cm_s"]))
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -619,6 +780,8 @@ RULES = (
     ("window", "权重上下限截断", _r_win_weight),
     ("window", "int32 溢出保护", _r_win_overflow),
     ("motion", "运动补偿与固件一致", _r_motion_compensation),
+    ("motion", "统一历元（P1-4）", _r_motion_common_epoch),
+    ("motion", "降级态用水平方向（P2-1）", _r_motion_horizontal_dirs),
 )
 
 

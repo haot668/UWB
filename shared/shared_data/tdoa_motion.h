@@ -133,6 +133,12 @@ typedef struct {
     uint8_t overflow;     /* 1 when the fit said the tag goes faster
                            *   than physics allows -- the fit is refused
                            *   and the position is NOT moved           */
+    uint8_t used_3d;      /* 1 when the directions û were taken in 3D
+                           *   (the height was MEASURED in this frame),
+                           *   0 when they were taken horizontally
+                           *   (the height was held or is the anchor
+                           *   plane -- a height that is not a measurement
+                           *   must not distort a direction)            */
 } dl_motion_t;
 
 /* How old a measurement of a given epoch is, in milliseconds.
@@ -153,6 +159,49 @@ static float dl_motion_age_since(float epoch_ms, uint32_t now_ms)
 }
 
 /*============================================================================
+ * dl_motion_align_dtu — bring one anchor's TDOA to the common epoch (P1-4)
+ *
+ * The anchors of one frame do NOT all measure the same instant: one
+ * window may hold the rounds of the last 50 ms while another holds the
+ * rounds of 200 ms ago (a round that was missed, a sample that was
+ * rejected, an anchor that came online late).  Their TDOAs therefore
+ * describe DIFFERENT positions of the tag -- and 100 ms of mismatch is
+ * 25 cm of equivalent TDOA error at 2.5 m/s, as big as the noise itself.
+ *
+ * The correction is the projection of the VELOCITY onto the direction of
+ * that TDOA:
+ *
+ *     TDOA_k(t_common) = mean_k + (û_k − û_ref) · v · (t_common − t_k)
+ *
+ * The velocity is the FITTED one, not the anchor's own drift: the drift
+ * of an anchor's TDOA series is the rate of that TDOA, but it also
+ * carries everything else that makes that series move -- a TX delay that
+ * drifts, a multipath that wanders.  Extrapolating the drift would
+ * amplify that wander (and did: it made one scenario 40 % worse).  The
+ * fitted velocity is one motion for all the anchors, so the correction
+ * moves the anchors' TDOAs onto the same instant and nothing else.
+ *
+ *   mean_dtu     the TDOA the window holds, in DTU
+ *   ux, uy       the horizontal unit direction from the anchor to the tag
+ *   ux_ref, uy_ref the same for the reference of the TDOA
+ *   vx, vy       the fitted velocity, in cm/s
+ *   epoch_ms     the instant that TDOA belongs to
+ *   ep_common_ms the instant everything is brought to
+ *
+ * Returns the TDOA in DTU.
+ *==========================================================================*/
+static float dl_motion_align_dtu(float mean_dtu,
+                                  float ux, float uy,
+                                  float ux_ref, float uy_ref,
+                                  float vx, float vy,
+                                  float epoch_ms, float ep_common_ms)
+{
+    float dt_s   = (ep_common_ms - epoch_ms) / 1000.0f;
+    float corr_cm = ((ux - ux_ref) * vx + (uy - uy_ref) * vy) * dt_s;
+    return mean_dtu + corr_cm / CM_PER_DTU_F;
+}
+
+/*============================================================================
  * dl_motion_estimate — the velocity of the tag from the drift of the TDOAs
  *
  *   ax, ay, az   the coordinates of the anchors, in cm.  Index 0 is the
@@ -169,8 +218,18 @@ static float dl_motion_age_since(float epoch_ms, uint32_t now_ms)
  *   n            how many anchors there are.
  *   px, py, pz   where the tag is (the position the solver just returned);
  *                the directions û are taken from it.
+ *   use_3d       1 when the height pz is a MEASUREMENT of this frame (the
+ *                3D fit ran and its height was measured), 0 when it is not
+ *                (the height was held from an earlier frame, or it is the
+ *                plane of the anchors).  A height that is not a
+ *                measurement must not distort the directions: with 0 the
+ *                horizontal distance alone decides them (P2-1).
  *   out          the result.  out->ok says whether the velocity may be
  *                used.
+ *   ux_out, uy_out  the horizontal unit directions that were used (they
+ *                are needed to bring the TDOAs of the anchors to the
+ *                common epoch -- see dl_motion_align_dtu).  Either may be
+ *                NULL when the caller does not need them.
  *
  * The fit is a WEIGHTED least squares: the weight of an anchor is the
  * inverse variance of its drift, which follows from the noise of its
@@ -188,11 +247,16 @@ static int dl_motion_estimate(const float *ax,
                               float px,
                               float py,
                               float pz,
-                              dl_motion_t *out)
+                              int use_3d,
+                              dl_motion_t *out,
+                              float *ux_out,
+                              float *uy_out)
 {
     float ux[DL_MAX_TRACKED_ANCHORS];
     float uy[DL_MAX_TRACKED_ANCHORS];
     float wv[DL_MAX_TRACKED_ANCHORS];   /* the weight of each equation */
+    uint8_t dir_ok[DL_MAX_TRACKED_ANCHORS]; /* 1 when the anchor has a
+                                             *   direction at all */
     float saa = 0.0f, sab = 0.0f, sbb = 0.0f;
     float sag = 0.0f, sbg = 0.0f;
     float rsum = 0.0f, wsum = 0.0f;
@@ -208,6 +272,7 @@ static int dl_motion_estimate(const float *ax,
     out->sigma_spd   = 0.0f;
     out->n_used      = 0;
     out->overflow    = 0;
+    out->used_3d     = use_3d ? 1u : 0u;
 
     /* Two anchors are the smallest input that can be read at all (the
      * reference and one other); whether there are enough EQUATIONS for a
@@ -222,16 +287,37 @@ static int dl_motion_estimate(const float *ax,
      * Only the HORIZONTAL part of the direction is used: the vertical
      * velocity of a tag that rides on a robot is not observable from a
      * network whose anchors hang at similar heights, and assuming it is
-     * zero is both simpler and honest.  The length is the full 3D one,
-     * so that the horizontal part stays a projection of a unit vector. */
+     * zero is both simpler and honest.
+     *
+     * The LENGTH is the 3D one -- so that the horizontal part stays a
+     * projection of a unit vector -- but only when the height is a
+     * MEASUREMENT of this frame.  When the height was held from an
+     * earlier frame, or is the plane of the anchors, the vertical part of
+     * the direction is fiction, and a fiction distorts the direction:
+     * the horizontal distance alone decides it (P2-1). */
     for (k = 0; k < n; k++) {
         float dx = px - ax[k];
         float dy = py - ay[k];
         float dz = pz - az[k];
-        float len = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (!(len > 1.0f)) { ux[k] = 0.0f; uy[k] = 0.0f; }
-        else { ux[k] = dx / len; uy[k] = dy / len; }
+        float len;
+        if (use_3d) len = sqrtf(dx * dx + dy * dy + dz * dz);
+        else        len = sqrtf(dx * dx + dy * dy);
+        if (!(len > 1.0f)) {
+            /* No direction: the anchor is on the tag, or (in the
+             * horizontal mode) right below or above it.  Its measurement
+             * is dropped -- it has no equation. */
+            ux[k] = 0.0f; uy[k] = 0.0f; dir_ok[k] = 0u;
+        } else {
+            ux[k] = dx / len; uy[k] = dy / len; dir_ok[k] = 1u;
+        }
     }
+    /* Without a direction for the REFERENCE there is no equation at all:
+     * every equation is a DIFFERENCE of two directions. */
+    if (!dir_ok[0]) return 0;
+    /* The directions are handed back: the caller needs them to bring the
+     * TDOAs of the anchors to the common epoch (P1-4). */
+    if (ux_out) for (k = 0; k < n; k++) ux_out[k] = ux[k];
+    if (uy_out) for (k = 0; k < n; k++) uy_out[k] = uy[k];
 
     /* One equation per anchor but the reference.  A drift of zero is a
      * legitimate equation (that anchor does not see the motion), so it is
@@ -240,6 +326,7 @@ static int dl_motion_estimate(const float *ax,
     for (k = 1; k < n; k++) {
         float a, b, g, w, sd, q, sg;
         if (win_n[k] < DL_MOTION_MIN_SAMPLES) continue;
+        if (!dir_ok[k]) continue;   /* no direction: no equation */
         a = ux[k] - ux[0];
         b = uy[k] - uy[0];
         /* The drift of the TDOA, already in cm/s: the window measured it
@@ -292,6 +379,7 @@ static int dl_motion_estimate(const float *ax,
     for (k = 1; k < n; k++) {
         float a, b, g, e;
         if (win_n[k] < DL_MOTION_MIN_SAMPLES) continue;
+        if (!dir_ok[k]) continue;
         a = ux[k] - ux[0];
         b = uy[k] - uy[0];
         g = drift_cms[k];

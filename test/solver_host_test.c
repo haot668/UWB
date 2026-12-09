@@ -1139,7 +1139,7 @@ int main(void)
 
         printf("\n--- case 26: the motion estimator (P0-M1)\n");
 
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         printf("    moving tag:  ok=%d  v=(%.1f, %.1f) cm/s  speed=%.1f"
                "  resid=%.2f cm/s  sigma=%.1f cm/s  n_used=%u\n",
                ok, (double)mv.vx_cm_s, (double)mv.vy_cm_s,
@@ -1168,7 +1168,7 @@ int main(void)
         /* a tag that stands still: there is nothing to find, and what the
          * fit returns is noise -- it must be refused */
         for (k = 0; k < 5; k++) dr[k] = 0.0f;
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         printf("    standing tag: ok=%d\n", ok);
         expect(ok == 0,
                "case 26: a standing tag must NOT give a velocity");
@@ -1176,20 +1176,20 @@ int main(void)
         /* a slow drift (9 cm/s) is inside the noise of the drift: it must
          * be refused as well */
         for (k = 1; k < 5; k++) dr[k] = DRIFT_FROM_DTU(1);
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         printf("    slow drift:   ok=%d\n", ok);
         expect(ok == 0,
                "case 26: a drift inside the noise must NOT give a velocity");
 
         /* too few anchors: three cannot fit two components with any
          * redundancy */
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, 1, &mv, NULL, NULL);
         expect(ok == 0,
                "case 26: three anchors must NOT give a velocity");
 
         /* a window that is not full has no trustworthy drift */
         for (k = 0; k < 5; k++) wn[k] = 2u;
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         expect(ok == 0,
                "case 26: a window of two samples must NOT give a velocity");
 
@@ -1223,12 +1223,12 @@ int main(void)
             if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
             dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
         }
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 4, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 4, tx, ty, tz, 1, &mv, NULL, NULL);
         expect(ok == 1,
                "case 26b: four anchors (three equations) must give a velocity");
         expect(mv.n_used == 3u,
                "case 26b: the reference carries no equation");
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, 1, &mv, NULL, NULL);
         expect(ok == 0,
                "case 26b: three anchors (two equations) must NOT give a velocity");
 
@@ -1239,7 +1239,7 @@ int main(void)
          * 4000 DTU per round is 37500 cm/s -- an absurd drift that no
          * robot on a warehouse floor produces. */
         for (k = 1; k < 5; k++) dr[k] = DRIFT_FROM_DTU(4000);
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         printf("    absurd speed: ok=%d overflow=%u speed=%.0f cm/s\n",
                ok, (unsigned)mv.overflow, (double)mv.speed_cm_s);
         expect(ok == 0,
@@ -1264,7 +1264,7 @@ int main(void)
         }
         dr[1] += DRIFT_FROM_DTU(16);   /* the two are pulled apart  */
         dr[2] -= DRIFT_FROM_DTU(16);   /* by about 150 cm/s each   */
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         printf("    bad residual: ok=%d resid=%.1f cm/s\n",
                ok, (double)mv.resid_cm_s);
         expect(ok == 0,
@@ -1288,7 +1288,7 @@ int main(void)
                 lwn[k] = 8u;
             }
             ok = dl_motion_estimate(lax, lay, laz, ldr, lds, lwn, 4,
-                                    150.0f, 0.0f, 60.0f, &mv);
+                                    150.0f, 0.0f, 60.0f, 1, &mv, NULL, NULL);
             printf("    degenerate geometry: ok=%d\n", ok);
             expect(ok == 0,
                    "case 26b: a one-dimensional geometry must NOT give a velocity");
@@ -1298,7 +1298,7 @@ int main(void)
          * velocity that is pure noise, and the noise level has to be
          * reported so that the caller can see WHY the fit was refused. */
         for (k = 1; k < 5; k++) dr[k] = 0.0f;
-        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
         expect(ok == 0,
                "case 26b: a standing tag must NOT give a velocity");
         expect(mv.sigma_spd > 0.0f,
@@ -1325,7 +1325,7 @@ int main(void)
             dr[4] += DRIFT_FROM_DTU(43);   /* about 200 cm/s out of line */
             for (k = 0; k < 5; k++) nds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
             nds[4] = DRIFT_SIG_FROM_SIGMA(40.0f, 8u);  /* a noisy anchor */
-            ok = dl_motion_estimate(ax, ay, az, dr, nds, wn, 5, tx, ty, tz, &mv);
+            ok = dl_motion_estimate(ax, ay, az, dr, nds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
             printf("    one noisy anchor: ok=%d resid=%.1f cm/s"
                    "  v=(%.1f, %.1f) cm/s\n",
                    ok, (double)mv.resid_cm_s,
@@ -1338,6 +1338,181 @@ int main(void)
                    "case 26b: the x velocity must survive the noisy anchor");
             expect(fabsf(mv.vy_cm_s - vy) < 30.0f,
                    "case 26b: the y velocity must survive the noisy anchor");
+        }
+    }
+
+    /* ── case 27: ONE EPOCH (P1-4) and the horizontal direction (P2-1) ──
+     *
+     * The anchors of one frame do NOT all measure the same instant: their
+     * windows hold different rounds (a missed round, a sample the 3-sigma
+     * gate rejected, an anchor that came online late), so their TDOAs
+     * describe DIFFERENT positions of the tag -- 100 ms of mismatch is
+     * 25 cm of equivalent TDOA error at 2.5 m/s, as big as the noise.
+     *
+     * The correction that brings a TDOA onto the common epoch is the
+     * projection of the VELOCITY onto the direction of that TDOA:
+     *
+     *     TDOA_k(t_common) = mean_k + (û_k − û_ref) · v · (t_common − t_k)
+     *
+     * and it must NOT be the anchor's own drift: the drift also carries
+     * everything else that makes that series move (a TX delay that
+     * drifts, a multipath that wanders), and extrapolating that wander
+     * was measured to make one scenario 40 % worse.
+     *
+     * P2-1: when the height is not a measurement of this frame (it was
+     * held, or it is the plane of the anchors), the directions û must be
+     * taken HORIZONTALLY -- a stale height must not tilt them. */
+    {
+        dl_anchor_entry_t net[5];
+        float ax[5], ay[5], az[5];
+        float dr[5], ds[5];
+        uint8_t wn[5];
+        float ux[5], uy[5];
+        dl_motion_t mv, mv2;
+        float tx = 200.0f, ty = 150.0f, tz = 60.0f;
+        float vx = 250.0f, vy = 60.0f;
+        int k, ok;
+
+        net[0] = (dl_anchor_entry_t){ 1,    0,    0, 200 };
+        net[1] = (dl_anchor_entry_t){ 2,  400,    0, 220 };
+        net[2] = (dl_anchor_entry_t){ 3,  400,  300, 180 };
+        net[3] = (dl_anchor_entry_t){ 4,    0,  300, 240 };
+        net[4] = (dl_anchor_entry_t){ 5,  200,  150, 260 };
+
+        for (k = 0; k < 5; k++) {
+            ax[k] = (float)net[k].x_cm;
+            ay[k] = (float)net[k].y_cm;
+            az[k] = (float)net[k].z_cm;
+            ds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
+            wn[k] = 8u;
+            dr[k] = 0.0f;
+        }
+        for (k = 1; k < 5; k++) {
+            float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+            float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+            float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+            float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+            if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
+            if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
+            dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
+        }
+
+        printf("\n--- case 27: one epoch (P1-4) and the horizontal direction (P2-1)\n");
+
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz,
+                                 1, &mv, ux, uy);
+        expect(ok == 1, "case 27: the fit must give a velocity");
+
+        /* (1) an anchor that is 100 ms behind the common epoch is moved
+         * onto it by exactly the projection of the velocity. */
+        {
+            float ep_late = 1000.0f, ep_common = 1100.0f;
+            float mean_dtu = 500.0f;
+            float aligned = dl_motion_align_dtu(mean_dtu, ux[2], uy[2],
+                                                 ux[0], uy[0],
+                                                 mv.vx_cm_s, mv.vy_cm_s,
+                                                 ep_late, ep_common);
+            float want_cm = ((ux[2] - ux[0]) * mv.vx_cm_s +
+                              (uy[2] - uy[0]) * mv.vy_cm_s) * 0.1f;
+            float got_cm  = (aligned - mean_dtu) * CM_PER_DTU_F;
+            printf("    a lagging anchor moves by %.2f cm (the projection"
+                   " says %.2f cm)\n", (double)got_cm, (double)want_cm);
+            expect(fabsf(got_cm - want_cm) < 0.5f,
+                   "case 27: the lagging anchor must be moved onto the"
+                   " common epoch by the projection of the velocity");
+        }
+
+        /* (2) an anchor that is already on the common epoch is not moved. */
+        {
+            float aligned = dl_motion_align_dtu(500.0f, ux[2], uy[2],
+                                                 ux[0], uy[0],
+                                                 mv.vx_cm_s, mv.vy_cm_s,
+                                                 1000.0f, 1000.0f);
+            expect(fabsf(aligned - 500.0f) < 1e-3f,
+                   "case 27: an anchor on the common epoch must not be moved");
+        }
+
+        /* (3) P2-1: with a height that is NOT a measurement, the fit must
+         * not depend on the height at all.  The review asks for the
+         * velocity DIRECTION to move by less than 2° between the two
+         * heights ("锚点平面高" and the true z); in the horizontal mode the
+         * height does not enter at all, so the difference is exactly 0. */
+        {
+            float v_hi, vy_hi, v_lo, vy_lo;
+            float ang_hi, ang_lo, dang;
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, 260.0f,
+                                     0, &mv, NULL, NULL);
+            v_hi = mv.vx_cm_s; vy_hi = mv.vy_cm_s;
+            expect(ok == 1,
+                   "case 27: the horizontal fit must give a velocity");
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, 60.0f,
+                                     0, &mv2, NULL, NULL);
+            v_lo = mv2.vx_cm_s; vy_lo = mv2.vy_cm_s;
+            printf("    with a stale height: v=(%.2f, %.2f) / (%.2f, %.2f)\n",
+                   (double)v_hi, (double)vy_hi,
+                   (double)v_lo, (double)vy_lo);
+            expect(fabsf(v_lo - v_hi) < 1e-3f && fabsf(vy_lo - vy_hi) < 1e-3f,
+                   "case 27: a height that is not a measurement must NOT"
+                   " change the fit");
+            expect(mv.used_3d == 0u && mv2.used_3d == 0u,
+                   "case 27: the horizontal fit must say that it used no 3D");
+            ang_hi = atan2f(vy_hi, v_hi) * 57.29578f;
+            ang_lo = atan2f(vy_lo, v_lo) * 57.29578f;
+            dang = fabsf(ang_hi - ang_lo);
+            printf("    the direction moves by %.3f° between the two"
+                   " heights (the review asks for < 2°)\n", (double)dang);
+            expect(dang < 2.0f,
+                   "case 27: the velocity direction must not depend on a"
+                   " height that is not a measurement (< 2°)");
+        }
+
+        /* (4) the guard: in 3D the stale height DOES change the fit -- so
+         * that (3) is a real difference and not a coincidence.  And in 3D
+         * with the TRUE height the fit recovers the truth exactly. */
+        {
+            float v3_hi, v3_lo, vy3_lo;
+            float ang_true, ang_stale, dang;
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, 260.0f,
+                                     1, &mv, NULL, NULL);
+            v3_hi = mv.vx_cm_s;
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, 60.0f,
+                                     1, &mv2, NULL, NULL);
+            v3_lo = mv2.vx_cm_s; vy3_lo = mv2.vy_cm_s;
+            printf("    in 3D the stale height moves vx by %.2f cm/s\n",
+                   (double)(v3_hi - v3_lo));
+            expect(fabsf(v3_hi - v3_lo) > 0.5f,
+                   "case 27: in 3D a stale height must change the fit"
+                   " (otherwise (3) proves nothing)");
+            expect(mv.used_3d == 1u,
+                   "case 27: the 3D fit must say that it used 3D");
+            /* the true height: the direction has to be the true one */
+            ang_true = atan2f(vy, vx) * 57.29578f;
+            ang_stale = atan2f(vy3_lo, v3_lo) * 57.29578f;
+            dang = fabsf(ang_true - ang_stale);
+            printf("    with the true height the direction is off by"
+                   " %.3f°\n", (double)dang);
+            expect(dang < 2.0f,
+                   "case 27: with a MEASURED height the velocity direction"
+                   " must be the true one (< 2°)");
+        }
+
+        /* (5) an anchor that is exactly BELOW the tag has no direction in
+         * the horizontal mode (its horizontal distance is zero) -- it must
+         * be dropped, not fed to the fit as a direction of zero. */
+        {
+            uint8_t n3d = 0u, nhor = 0u;
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, 200.0f, 150.0f,
+                                     60.0f, 1, &mv, NULL, NULL);
+            n3d = mv.n_used;
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, 200.0f, 150.0f,
+                                     60.0f, 0, &mv, NULL, NULL);
+            nhor = mv.n_used;
+            printf("    an anchor below the tag: %u equations in 3D,"
+                   " %u in the horizontal mode\n",
+                   (unsigned)n3d, (unsigned)nhor);
+            expect(ok == 1 && nhor == n3d - 1u,
+                   "case 27: an anchor without a direction must be dropped"
+                   " from the fit");
         }
     }
 

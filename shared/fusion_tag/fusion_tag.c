@@ -1334,6 +1334,93 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * is published (the height may be a measured one, a held one or the
      * plane of the anchors) and the state of the height behind it. */
     dl_tdoa_result_t res;
+
+    /* ── P1-4: one epoch for the whole frame ─────────────────────────────
+     *
+     * The anchors of one frame do NOT all measure the same instant: one
+     * window may hold the rounds of the last 50 ms while another holds
+     * the rounds of 200 ms ago (a missed round, a sample the 3-sigma gate
+     * rejected, an anchor that came online late).  Their TDOAs therefore
+     * describe DIFFERENT positions of the tag -- 100 ms of mismatch is
+     * 25 cm of equivalent TDOA error at 2.5 m/s, as big as the noise.
+     *
+     * Every anchor's TDOA is therefore brought to the COMMON EPOCH -- the
+     * epoch of the freshest full window -- before the solve:
+     *
+     *     TDOA_k(t_common) = mean_k + (û_k − û_ref) · v · (t_common − t_k)
+     *
+     * The velocity is the FITTED one (the same fit that decides whether
+     * the position may be moved at all -- significance, residual,
+     * geometry): the anchor's own drift would also carry whatever else
+     * makes that series move (a TX delay that drifts, a multipath that
+     * wanders), and extrapolating that would amplify the wander.  The
+     * fitted velocity is ONE motion for all the anchors, so the
+     * correction moves their TDOAs onto the same instant and nothing
+     * else.
+     *
+     * The velocity needs the directions û, and the directions need the
+     * position -- so the frame is solved TWICE: once with the raw TDOAs
+     * (that solve is thrown away; it runs on a COPY of the seed and of
+     * the height state, so the real state is untouched), and once with
+     * the TDOAs that are all on the same epoch.  When the fit refuses
+     * the velocity, nothing is moved: the TDOAs keep their own epochs and
+     * the position stays where the measurements put it.
+     *
+     * The COMMON EPOCH is the one the age is measured from as well (see
+     * the motion block below), so the position the solver returns belongs
+     * to that instant and the extrapolation to the present starts there. */
+    float epoch_common_ms = 0.0f;
+    if (use_avg) {
+        uint8_t n_best = 0u;
+        for (i = 1; i < n_valid; i++) {
+            int tidx = valid_idx[i];
+            uint8_t wn = s_trackers[tidx].tdoa_win.n;
+            float e = s_trackers[tidx].tdoa_win.epoch_ms;
+            if (wn < 1u) continue;
+            if (wn > n_best) { n_best = wn; epoch_common_ms = e; }
+            else if (wn == n_best && e > epoch_common_ms) { epoch_common_ms = e; }
+        }
+    }
+    if (use_avg && epoch_common_ms > 0.0f &&
+        n_valid >= (int)DL_MOTION_MIN_EQUATIONS + 1) {
+        dl_tdoa_result_t res1;
+        dl_tdoa_seed_t  seed1 = z->solve_seed;
+        dl_tdoa_track_t track1 = z->solve_track;
+        dl_motion_t mv1;
+        float ux1[DL_MAX_TRACKED_ANCHORS], uy1[DL_MAX_TRACKED_ANCHORS];
+        float ax1[DL_MAX_TRACKED_ANCHORS], ay1[DL_MAX_TRACKED_ANCHORS];
+        float az1[DL_MAX_TRACKED_ANCHORS];
+        float dr1[DL_MAX_TRACKED_ANCHORS], ds1[DL_MAX_TRACKED_ANCHORS];
+        uint8_t wn1[DL_MAX_TRACKED_ANCHORS];
+        int r1 = tdoa_solve_tracked(anchors, toa_dtu, (uint8_t)n_valid,
+                                    &seed1, prior_w, &track1, &res1);
+        if (r1 >= 0) {
+            for (i = 0; i < n_valid; i++) {
+                int tidx = valid_idx[i];
+                ax1[i] = (float)anchors[i].x_cm;
+                ay1[i] = (float)anchors[i].y_cm;
+                az1[i] = (float)anchors[i].z_cm;
+                dr1[i] = s_trackers[tidx].tdoa_win.drift_cms;
+                ds1[i] = s_trackers[tidx].tdoa_win.drift_sig_cms;
+                wn1[i] = s_trackers[tidx].tdoa_win.n;
+            }
+            if (dl_motion_estimate(ax1, ay1, az1, dr1, ds1, wn1,
+                                   (uint8_t)n_valid,
+                                   res1.x_cm, res1.y_cm, res1.z_cm,
+                                   res1.z_valid ? 1 : 0, &mv1, ux1, uy1)) {
+                for (i = 1; i < n_valid; i++) {
+                    int tidx = valid_idx[i];
+                    float e = s_trackers[tidx].tdoa_win.epoch_ms;
+                    float aligned = dl_motion_align_dtu(
+                                        (float)(int64_t)toa_dtu[i],
+                                        ux1[i], uy1[i], ux1[0], uy1[0],
+                                        mv1.vx_cm_s, mv1.vy_cm_s,
+                                        e, epoch_common_ms);
+                    toa_dtu[i] = (uint64_t)(int64_t)lrintf(aligned);
+                }
+            }
+        }
+    }
     /* The seed belongs to THIS zone -- see TagZoneBucket.solve_seed.
      * R3: the solve is the NOISE-WEIGHTED one -- every measurement
      * carries the weight of its measured quietness.
@@ -1391,7 +1478,6 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         float az[DL_MAX_TRACKED_ANCHORS];
         float   dr[DL_MAX_TRACKED_ANCHORS];   /* the drift, cm/s          */
         float   ds[DL_MAX_TRACKED_ANCHORS];   /* the noise of that drift  */
-        float   ep[DL_MAX_TRACKED_ANCHORS];   /* the epoch of the mean    */
         uint8_t  wn[DL_MAX_TRACKED_ANCHORS];
         dl_motion_t mv;
         int k3;
@@ -1403,12 +1489,12 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             az[k3] = (float)anchors[k3].z_cm;
             dr[k3] = s_trackers[tidx].tdoa_win.drift_cms;
             ds[k3] = s_trackers[tidx].tdoa_win.drift_sig_cms;
-            ep[k3] = s_trackers[tidx].tdoa_win.epoch_ms;
             wn[k3] = s_trackers[tidx].tdoa_win.n;
         }
         if (use_avg &&
             dl_motion_estimate(ax, ay, az, dr, ds, wn, (uint8_t)n_valid,
-                                x_cm, y_cm, z_cm, &mv))
+                                x_cm, y_cm, z_cm,
+                                res.z_valid ? 1 : 0, &mv, NULL, NULL))
         {
             /* The age is ONE value (P1-4/P1-5): the epoch of the window
              * with the MOST samples -- the best-conditioned measurement
@@ -1421,18 +1507,14 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
              * instant at which nothing was measured -- and it is not
              * "half a window" either: the age is the REAL distance
              * between the epoch and now, so it also contains the time
-             * between the newest sample and the report (P1-5). */
-            float ep_use = 0.0f;
-            uint8_t n_best = 0u;
+             * between the newest sample and the report (P1-5).
+             *
+             * The epoch itself was chosen above, where the TDOAs were
+             * brought to it -- the two must be the SAME instant. */
+            float ep_use = epoch_common_ms;
             int   age_n = 0;
             for (k3 = 1; k3 < n_valid; k3++) {
                 if (wn[k3] < 1u) continue;
-                if (wn[k3] > n_best) {
-                    n_best = wn[k3];
-                    ep_use = ep[k3];
-                } else if (wn[k3] == n_best && ep[k3] > ep_use) {
-                    ep_use = ep[k3];
-                }
                 age_n++;
             }
             if (age_n > 0) {

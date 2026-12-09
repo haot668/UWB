@@ -52,8 +52,33 @@ def age_since(epoch_ms, now_ms):
     return age
 
 
+def align_dtu(mean_dtu, ux, uy, ux_ref, uy_ref, vx, vy, epoch_ms,
+              ep_common_ms):
+    """Bring one anchor's TDOA to the common epoch (P1-4).
+
+    The anchors of one frame do not all measure the same instant, and
+    their TDOAs therefore describe different positions of the tag -- 100 ms
+    of mismatch is 25 cm of equivalent TDOA error at 2.5 m/s.  The
+    correction is the projection of the VELOCITY onto the direction of
+    that TDOA:
+
+        TDOA_k(t_common) = mean_k + (û_k − û_ref) · v · (t_common − t_k)
+
+    The velocity is the FITTED one, not the anchor's own drift: the drift
+    of an anchor's TDOA series is the rate of that TDOA, but it also
+    carries everything else that makes that series move -- a TX delay that
+    drifts, a multipath that wanders.  Extrapolating the drift would
+    amplify that wander (and did: it made one scenario 40 % worse).  The
+    fitted velocity is one motion for all the anchors, so the correction
+    moves the anchors' TDOAs onto the same instant and nothing else.
+    """
+    dt_s = (float(ep_common_ms) - float(epoch_ms)) / 1000.0
+    corr_cm = ((ux - ux_ref) * vx + (uy - uy_ref) * vy) * dt_s
+    return float(mean_dtu) + corr_cm / CM_PER_DTU_F
+
+
 def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
-             out=None):
+             out=None, use_3d=True):
     """The velocity of the tag, or None.
 
     ax, ay, az   the coordinates of the anchors in cm; index 0 is the
@@ -66,6 +91,14 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
                  even when the fit is refused: n_used, resid, sigma and
                  the overflow flag -- so that the caller can see WHY it was
                  refused (the same as the C `dl_motion_t`).
+    use_3d       1 when the height pz is a MEASUREMENT of this frame, 0
+                 when it is not (it was held from an earlier frame, or it
+                 is the plane of the anchors).  A height that is not a
+                 measurement must not distort the directions: with 0 the
+                 horizontal distance alone decides them (P2-1).
+
+    (The C header `dl_motion_estimate` takes `use_3d` before `out`; here
+    `out` keeps its old place so that the older callers do not break.)
 
     The refusals are the point of this function: a velocity that the
     measurements do not support must not move the position.
@@ -75,27 +108,44 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
         out = {}
     out.update({"vx_cm_s": 0.0, "vy_cm_s": 0.0, "speed_cm_s": 0.0,
                 "resid_cm_s": 0.0, "sigma_spd_cm_s": 0.0, "n_used": 0,
-                "overflow": False})
+                "overflow": False, "used_3d": 1 if use_3d else 0,
+                "ux": [0.0] * n, "uy": [0.0] * n})
 
     if n < 2:
         return None
 
     ux = [0.0] * n
     uy = [0.0] * n
+    dir_ok = [False] * n
     for k in range(n):
         dx = px - ax[k]
         dy = py - ay[k]
         dz = pz - az[k]
-        ln = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if use_3d:
+            ln = math.sqrt(dx * dx + dy * dy + dz * dz)
+        else:
+            # P2-1: the height is not a measurement of this frame, so the
+            # vertical part of the direction is fiction -- the horizontal
+            # distance alone decides the direction.
+            ln = math.sqrt(dx * dx + dy * dy)
         if ln > 1.0:
             ux[k] = dx / ln
             uy[k] = dy / ln
+            dir_ok[k] = True
+    out["ux"] = ux
+    out["uy"] = uy
+    # Without a direction for the REFERENCE there is no equation at all:
+    # every equation is a DIFFERENCE of two directions.
+    if not dir_ok[0]:
+        return None
 
     saa = sab = sbb = sag = sbg = 0.0
     wv = [0.0] * n
     used = 0
     for k in range(1, n):
         if win_n[k] < MIN_SAMPLES:
+            continue
+        if not dir_ok[k]:
             continue
         a = ux[k] - ux[0]
         b = uy[k] - uy[0]
@@ -143,6 +193,8 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
     wsum = 0.0
     for k in range(1, n):
         if win_n[k] < MIN_SAMPLES:
+            continue
+        if not dir_ok[k]:
             continue
         a = ux[k] - ux[0]
         b = uy[k] - uy[0]

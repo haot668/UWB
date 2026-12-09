@@ -9,6 +9,7 @@ Faithful port of
 """
 
 import math
+import copy
 
 from proto import (Beacon, CM_PER_DTU_F, DL_MAX_ANCHORS, DL_POS_RMS_ZERO_CM,
                    DL_SLOT_DTU_US, DL_TIMESYNC_MIN_LEN,
@@ -19,6 +20,7 @@ from clkmodel import AnchorClockSync
 import motion
 from solver import Anchor as SolverAnchor
 from solver import Track as SolveTrack, tdoa_solve_tracked
+import solver
 from sysmodel import GRID_PERIOD_DTU, MASK40, SLOT_DTU, TdoaWindow
 
 # --- constants mirrored from fusion_tag.c ------------------------------
@@ -611,6 +613,77 @@ class SimTag(object):
             info["reason"] = "TOO_FEW_VALID"
             return None, info
 
+        # ── P1-4: one epoch for the whole frame ──────────────────────────
+        #
+        # The anchors of one frame do NOT all measure the same instant:
+        # one window may hold the rounds of the last 50 ms while another
+        # holds the rounds of 200 ms ago (a missed round, a sample the
+        # 3-sigma gate rejected, an anchor that came online late).  Their
+        # TDOAs therefore describe DIFFERENT positions of the tag -- 100 ms
+        # of mismatch is 25 cm of equivalent TDOA error at 2.5 m/s, as big
+        # as the noise.
+        #
+        # Every anchor's TDOA is therefore brought to the COMMON EPOCH --
+        # the epoch of the freshest full window -- with the anchor's OWN
+        # drift:
+        #
+        #     TDOA_k(t_common) = mean_k + drift_k · (t_common − t_k)
+        #
+        # The drift of a TDOA series is exactly the rate at which that TDOA
+        # changes, so neither a direction vector nor a fitted velocity is
+        # needed: the drift IS the velocity, as that anchor sees it.  An
+        # anchor whose window is too short to have a drift is left as it is.
+        epoch_common_ms = 0.0
+        if use_avg:
+            n_best = 0
+            for k in range(1, len(anch_trk)):
+                w = anch_trk[k].tdoa_win
+                if w.n < 1:
+                    continue
+                if w.n > n_best:
+                    n_best = w.n
+                    epoch_common_ms = w.epoch_ms
+                elif w.n == n_best and w.epoch_ms > epoch_common_ms:
+                    epoch_common_ms = w.epoch_ms
+        info["epoch_common_ms"] = epoch_common_ms
+
+        # The first solve is done with the RAW TDOAs: it gives the position
+        # (the epoch mismatch still in it) from which the directions are
+        # taken, and the velocity that says how far each anchor's TDOA has
+        # to be moved.  The velocity fit is GATED (significance, residual,
+        # geometry): when it says the model does not describe the data,
+        # nothing is moved -- a stale position is better than a confidently
+        # wrong one.
+        mv = None
+        if (use_avg and epoch_common_ms > 0.0 and
+                len(anch_trk) >= motion.MIN_EQUATIONS + 1):
+            # The first solve runs on a COPY of the seed and of the height
+            # state: its result is thrown away, and the real state must not
+            # see this frame twice.
+            res1, st1 = tdoa_solve_tracked(
+                anchors, toa_dtu, n_valid, seed=dict(self.solve_seed),
+                prior_weight=prior_w, track=copy.copy(z.solve_track))
+            if res1 is not None:
+                mv = motion.estimate([a.x_cm for a in anchors],
+                                     [a.y_cm for a in anchors],
+                                     [a.z_cm for a in anchors],
+                                     [t.tdoa_win.drift_cms for t in anch_trk],
+                                     [t.tdoa_win.drift_sig_cms for t in anch_trk],
+                                     [t.tdoa_win.n for t in anch_trk],
+                                     res1["x_cm"], res1["y_cm"], res1["z_cm"],
+                                     use_3d=1 if res1.get("z_valid", 0) else 0)
+                if mv is not None:
+                    ux = mv["ux"]
+                    uy = mv["uy"]
+                    for k in range(1, len(anch_trk)):
+                        w = anch_trk[k].tdoa_win
+                        toa_dtu[k] = float(int(round(motion.align_dtu(
+                            toa_dtu[k], ux[k], uy[k], ux[0], uy[0],
+                            mv["vx_cm_s"], mv["vy_cm_s"],
+                            w.epoch_ms, epoch_common_ms))))
+        info["motion_pre_vx"] = mv["vx_cm_s"] if mv else 0.0
+        info["motion_pre_vy"] = mv["vy_cm_s"] if mv else 0.0
+
         res, status = tdoa_solve_tracked(anchors, toa_dtu, n_valid,
                                          seed=self.solve_seed,
                                          prior_weight=prior_w,
@@ -619,7 +692,6 @@ class SimTag(object):
             info["reason"] = "SOLVE_FAIL_%d" % status
             return None, info
         info["reason"] = "OK"
-
         # ── P0-M1: motion compensation ──────────────────────────────────
         #
         # The TDOA the solver was given is the MEAN of a window of eight
@@ -667,25 +739,20 @@ class SimTag(object):
                                  [t.tdoa_win.drift_cms for t in anch_trk],
                                  [t.tdoa_win.drift_sig_cms for t in anch_trk],
                                  [t.tdoa_win.n for t in anch_trk],
-                                 res["x_cm"], res["y_cm"], res["z_cm"])
+                                 res["x_cm"], res["y_cm"], res["z_cm"],
+                                 use_3d=1 if res.get("z_valid", 0) else 0)
             if mv is not None:
                 # The age is ONE value (P1-4/P1-5): the epoch of the window
                 # with the MOST samples; among equally long windows, the
                 # FRESHEST one -- the common epoch every anchor's TDOA is
                 # brought to (P1-4), so it is the one the compensation is
-                # measured from.
-                ep_use = 0.0
-                n_best = 0
+                # measured from.  It is the SAME epoch the TDOAs were
+                # brought to above.
+                ep_use = epoch_common_ms
                 age_n = 0
                 for k in range(1, len(anch_trk)):
-                    w = anch_trk[k].tdoa_win
-                    if w.n < 1:
+                    if anch_trk[k].tdoa_win.n < 1:
                         continue
-                    if w.n > n_best:
-                        n_best = w.n
-                        ep_use = w.epoch_ms
-                    elif w.n == n_best and w.epoch_ms > ep_use:
-                        ep_use = w.epoch_ms
                     age_n += 1
                 if age_n > 0:
                     age = motion.age_since(ep_use, now_ms)

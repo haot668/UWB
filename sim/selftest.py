@@ -1036,6 +1036,87 @@ def run():
              _err is not None and _err < 30.0,
              "err_mean=%s" % _err)
 
+    # --------------------------------------------------------------- #
+    # 3i. ONE EPOCH (P1-4) and the horizontal direction (P2-1)
+    #
+    # The anchors of one frame do not all measure the same instant: one
+    # window holds the rounds of the last 50 ms, another the rounds of
+    # 200 ms ago (a missed round, a rejected sample, an anchor that came
+    # online late).  Their TDOAs therefore describe DIFFERENT positions of
+    # the tag -- 100 ms of mismatch is 25 cm of equivalent TDOA error.
+    #
+    # The correction brings a TDOA onto the common epoch by the projection
+    # of the FITTED velocity onto the direction of that TDOA.  The
+    # anchor's own drift must NOT be used: it also carries the TX delay
+    # that drifts and the multipath that wanders.
+    #
+    # P2-1: when the height is not a measurement of this frame, the
+    # directions are taken HORIZONTALLY -- a stale height must not tilt
+    # them.
+    # --------------------------------------------------------------- #
+    _mv3d = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                              _tx, _ty, _tz, use_3d=1)
+    ck.check("epoch: the 3D fit gives a velocity", _mv3d is not None, "")
+    if _mv3d is not None:
+        _ux = _mv3d["ux"]
+        _uy = _mv3d["uy"]
+        # a lagging anchor moves onto the common epoch by exactly the
+        # projection of the velocity
+        _aligned = _motion.align_dtu(500.0, _ux[2], _uy[2], _ux[0], _uy[0],
+                                     _mv3d["vx_cm_s"], _mv3d["vy_cm_s"],
+                                     1000.0, 1100.0)
+        _want = ((_ux[2] - _ux[0]) * _mv3d["vx_cm_s"] +
+                 (_uy[2] - _uy[0]) * _mv3d["vy_cm_s"]) * 0.1
+        _got = (_aligned - 500.0) * solver.CM_PER_DTU
+        ck.near("epoch: a lagging anchor is moved by the projection",
+                _got, _want, 0.5)
+        # an anchor that is already on the common epoch is not moved
+        _same = _motion.align_dtu(500.0, _ux[2], _uy[2], _ux[0], _uy[0],
+                                  _mv3d["vx_cm_s"], _mv3d["vy_cm_s"],
+                                  1100.0, 1100.0)
+        ck.near("epoch: an anchor on the common epoch is not moved",
+                _same, 500.0, 1e-3)
+
+    # the horizontal mode: the height does not enter at all
+    _mh1 = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                             _tx, _ty, 260.0, use_3d=0)
+    _mh2 = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                             _tx, _ty, 60.0, use_3d=0)
+    ck.check("epoch: the horizontal mode gives a velocity",
+             _mh1 is not None and _mh2 is not None, "")
+    if _mh1 is not None and _mh2 is not None:
+        ck.near("epoch: a height that is not a measurement changes nothing (x)",
+                _mh1["vx_cm_s"], _mh2["vx_cm_s"], 1e-3)
+        ck.near("epoch: a height that is not a measurement changes nothing (y)",
+                _mh1["vy_cm_s"], _mh2["vy_cm_s"], 1e-3)
+        ck.eq("epoch: the horizontal mode says that it used no 3D",
+              _mh1.get("used_3d"), 0)
+        # the review's acceptance: the direction moves by less than 2°
+        _a1 = math.degrees(math.atan2(_mh1["vy_cm_s"], _mh1["vx_cm_s"]))
+        _a2 = math.degrees(math.atan2(_mh2["vy_cm_s"], _mh2["vx_cm_s"]))
+        ck.check("epoch: the velocity direction moves by less than 2°",
+                 abs(_a1 - _a2) < 2.0, "d=%.3f deg" % abs(_a1 - _a2))
+    # the guard: in 3D the stale height DOES change the fit
+    _m3a = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                             _tx, _ty, 260.0, use_3d=1)
+    _m3b = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                             _tx, _ty, 60.0, use_3d=1)
+    ck.check("epoch: in 3D a stale height does change the fit",
+             (_m3a is not None and _m3b is not None and
+              abs(_m3a["vx_cm_s"] - _m3b["vx_cm_s"]) > 0.5),
+             "")
+    # an anchor directly below the tag has no direction in the horizontal
+    # mode: it must be dropped from the fit, not fed to it as (0, 0)
+    _mh_below = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                                  200.0, 150.0, 60.0, use_3d=0)
+    _m3_below = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
+                                  200.0, 150.0, 60.0, use_3d=1)
+    ck.check("epoch: an anchor without a direction is dropped from the fit",
+             (_mh_below is not None and _m3_below is not None and
+              _mh_below["n_used"] == _m3_below["n_used"] - 1),
+             "hor=%s 3d=%s" % (_mh_below and _mh_below["n_used"],
+                               _m3_below and _m3_below["n_used"]))
+
     return ck
 
 def main():
