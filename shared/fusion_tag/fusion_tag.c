@@ -1356,9 +1356,11 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * really is -- and that is not noise, it is a systematic lag that
      * grows with the speed.
      *
-     * The window carries the drift of each TDOA series (`inc`), and the
-     * drift of a difference of paths is a linear equation in the
-     * velocity of the tag:
+     * The window carries the drift of each TDOA series, as a RATE in
+     * cm/s (P1-3: the samples are not one per round -- a round can be
+     * missed and a sample can be rejected -- so the drift is divided by
+     * the time that really passed), and the drift of a difference of
+     * paths is a linear equation in the velocity of the tag:
      *
      *     d(TDOA_k)/dt = (û_k − û_ref) · v
      *
@@ -1366,6 +1368,11 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * (tdoa_motion.h) and the position is moved forward to the present:
      *
      *     p_report = p_solve + v · age
+     *
+     * The age is the REAL distance between the epoch of the window's
+     * mean and now -- the window's mean belongs to the MEAN of the epochs
+     * of its samples, and the newest sample was pushed when its frame
+     * arrived, which is up to a round before this solve.
      *
      * The HEIGHT is not moved: the vertical velocity is not observable
      * from a network whose anchors hang at similar heights, and a wrong z
@@ -1382,8 +1389,9 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         float ax[DL_MAX_TRACKED_ANCHORS];
         float ay[DL_MAX_TRACKED_ANCHORS];
         float az[DL_MAX_TRACKED_ANCHORS];
-        int32_t inc[DL_MAX_TRACKED_ANCHORS];
-        float   sg[DL_MAX_TRACKED_ANCHORS];
+        float   dr[DL_MAX_TRACKED_ANCHORS];   /* the drift, cm/s          */
+        float   ds[DL_MAX_TRACKED_ANCHORS];   /* the noise of that drift  */
+        float   ep[DL_MAX_TRACKED_ANCHORS];   /* the epoch of the mean    */
         uint8_t  wn[DL_MAX_TRACKED_ANCHORS];
         dl_motion_t mv;
         int k3;
@@ -1393,22 +1401,42 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
             ax[k3] = (float)anchors[k3].x_cm;
             ay[k3] = (float)anchors[k3].y_cm;
             az[k3] = (float)anchors[k3].z_cm;
-            inc[k3] = s_trackers[tidx].tdoa_win.inc;
-            sg[k3]  = s_trackers[tidx].tdoa_win.sigma_cm;
-            wn[k3]  = s_trackers[tidx].tdoa_win.n;
+            dr[k3] = s_trackers[tidx].tdoa_win.drift_cms;
+            ds[k3] = s_trackers[tidx].tdoa_win.drift_sig_cms;
+            ep[k3] = s_trackers[tidx].tdoa_win.epoch_ms;
+            wn[k3] = s_trackers[tidx].tdoa_win.n;
         }
         if (use_avg &&
-            dl_motion_estimate(ax, ay, az, inc, sg, wn, (uint8_t)n_valid,
+            dl_motion_estimate(ax, ay, az, dr, ds, wn, (uint8_t)n_valid,
                                 x_cm, y_cm, z_cm, &mv))
         {
-            float age_sum = 0.0f;
+            /* The age is ONE value (P1-4/P1-5): the epoch of the window
+             * with the MOST samples -- the best-conditioned measurement
+             * of the frame.  When several windows have the same number of
+             * samples, the FRESHEST of them is used: that epoch is the
+             * COMMON EPOCH every anchor's TDOA is brought to (P1-4), so
+             * it is the instant the reported position is measured from.
+             *
+             * It is not the average of the ages -- an average is an
+             * instant at which nothing was measured -- and it is not
+             * "half a window" either: the age is the REAL distance
+             * between the epoch and now, so it also contains the time
+             * between the newest sample and the report (P1-5). */
+            float ep_use = 0.0f;
+            uint8_t n_best = 0u;
             int   age_n = 0;
             for (k3 = 1; k3 < n_valid; k3++) {
-                age_sum += dl_motion_age_ms(wn[k3]);
+                if (wn[k3] < 1u) continue;
+                if (wn[k3] > n_best) {
+                    n_best = wn[k3];
+                    ep_use = ep[k3];
+                } else if (wn[k3] == n_best && ep[k3] > ep_use) {
+                    ep_use = ep[k3];
+                }
                 age_n++;
             }
             if (age_n > 0) {
-                motion_age_ms = age_sum / (float)age_n;
+                motion_age_ms = dl_motion_age_since(ep_use, HAL_GetTick());
                 motion_vx = mv.vx_cm_s;
                 motion_vy = mv.vy_cm_s;
                 x_cm += motion_vx * motion_age_ms / 1000.0f;
@@ -2562,12 +2590,30 @@ static void tag_rx_timesync(uint8_t *rx_buf, uint32_t frame_len, uint64_t rx_hw_
                     z->ref_toa_valid = 1;
                 } else if (z->ref_toa_valid && z->ref_cycle == t->cycle_id) {
                     int64_t tdoa_dtu = toa_eq - z->ref_toa_eq;
+                    /* The EPOCH of the sample (P1-3): the instant the
+                     * measurement belongs to.  The slot was taken off the
+                     * arrival instant above (that is what toa_eq is), so
+                     * what is left is the grid instant of the round -- the
+                     * same instant for every anchor of that round, which
+                     * is what makes the epochs of two anchors comparable.
+                     *
+                     * Without it the window cannot tell a drift of ten DTU
+                     * per round from a drift of ten DTU per sample: a
+                     * missed round or a rejected sample makes the window
+                     * span more rounds than it has samples, and the
+                     * velocity that moves the reported position forward
+                     * is fitted from exactly that number. */
+                    double epoch_d = (double)HAL_GetTick()
+                                   - (double)DL_SLOT_DTU_US / 1000.0
+                                   * (double)z->rate * (double)t->slot;
+                    uint32_t epoch_ms = (epoch_d > 0.0)
+                                      ? (uint32_t)(epoch_d + 0.5) : 0u;
                     /* R3: the sample enters the SLIDING WINDOW only if it
                      * passes the 3-sigma gate.  A rejected sample is not
                      * lost: the window keeps its previous (consistent)
                      * average, and the rejection counter tells the operator
                      * that the link is noisy. */
-                    if (dl_tdoa_win_push(&t->tdoa_win, tdoa_dtu)) {
+                    if (dl_tdoa_win_push(&t->tdoa_win, tdoa_dtu, epoch_ms)) {
                         t->tdoa_now   = tdoa_dtu;
                         t->tdoa_valid = 1;
                     }

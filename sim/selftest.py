@@ -377,11 +377,11 @@ def run():
              "line %s" % hits)
 
     wg = W()
-    for _x in (1000, 1010, 1020):
-        wg.push(_x)
+    for _i, _x in enumerate((1000, 1010, 1020)):
+        wg.push(_x, _i * 50)
     inc0 = wg.inc
     rej0 = wg.rej
-    r1 = wg.push(11020)               # a jump of 10000 DTU: the gate fires
+    r1 = wg.push(11020, 150)          # a jump of 10000 DTU: the gate fires
     ck.check("window: the gate rejects a jumping sample", r1 == 0,
              "accepted=%s rej=%s" % (r1, wg.rej))
     ck.check("window: the rejected sample is counted", wg.rej == rej0 + 1,
@@ -390,14 +390,14 @@ def run():
              wg.inc != inc0, "inc %s -> %s" % (inc0, wg.inc))
     ck.eq("window: one rejection in a row", wg.rej_streak, 1)
     n0 = wg.n
-    r2 = wg.push(12000)               # the second rejection in a row
+    r2 = wg.push(12000, 200)          # the second rejection in a row
     ck.check("window: the gate gives up after the streak limit", r2 == 1,
              "accepted=%s rej_streak=%s" % (r2, wg.rej_streak))
     ck.check("window: the forced sample entered the window",
              wg.n == n0 + 1, "n %s -> %s" % (n0, wg.n))
     ck.eq("window: the streak is cleared after the forced sample",
           wg.rej_streak, 0)
-    r3 = wg.push(wg.hist[(wg.head + W.N - 1) % W.N] + wg.inc)
+    r3 = wg.push(wg.hist[(wg.head + W.N - 1) % W.N] + wg.inc, 250)
     ck.check("window: a normal sample is accepted", r3 == 1,
              "accepted=%s" % r3)
     ck.eq("window: an accepted sample clears the streak", wg.rej_streak, 0)
@@ -843,12 +843,10 @@ def run():
     # (a noise must never move the position).
     import motion as _motion
 
-    ck.eq("motion: the middle of a window of eight is 3.5 rounds old",
-          _motion.age_rounds(8), 3.5)
-    ck.eq("motion: the middle of a window of eight is 175 ms old",
-          _motion.age_ms(8), 175.0)
-    ck.eq("motion: a window of one sample is not old at all",
-          _motion.age_ms(1), 0.0)
+    ck.near("motion: the age is the distance between the epoch and now",
+            _motion.age_since(1000.0, 1175.0), 175.0, 0.01)
+    ck.eq("motion: a measurement from the future is not old at all",
+          _motion.age_since(1000.0, 900.0), 0.0)
 
     _net = [(0.0, 0.0, 200.0), (400.0, 0.0, 220.0), (400.0, 300.0, 180.0),
             (0.0, 300.0, 240.0), (200.0, 150.0, 260.0)]
@@ -857,12 +855,16 @@ def run():
     _ax = [a[0] for a in _net]
     _ay = [a[1] for a in _net]
     _az = [a[2] for a in _net]
-    _sig = [5.0] * 5
+    _sig = [5.0] * 5          # the noise of a drift, cm/s
     _wn = [8] * 5
 
+    def _dtu2cms(d):
+        """DTU per round -> cm/s"""
+        return d * solver.CM_PER_DTU / (_motion.ROUND_MS / 1000.0)
+
     def _drifts(scale):
-        """the exact drift of every TDOA series, in DTU per round"""
-        _out = [0]
+        """the exact drift of every TDOA series, in cm/s"""
+        _out = [0.0]
         for _k in range(1, 5):
             _dxr, _dyr, _dzr = _tx - _ax[0], _ty - _ay[0], _tz - _az[0]
             _dxk, _dyk, _dzk = _tx - _ax[_k], _ty - _ay[_k], _tz - _az[_k]
@@ -873,8 +875,7 @@ def run():
             if _lk > 1.0:
                 _dxk, _dyk = _dxk / _lk, _dyk / _lk
             _g = (_dxk - _dxr) * _vx + (_dyk - _dyr) * _vy
-            _out.append(int(_g * (_motion.ROUND_MS / 1000.0)
-                            / solver.CM_PER_DTU * scale))
+            _out.append(_g * scale)
         return _out
 
     _mv = _motion.estimate(_ax, _ay, _az, _drifts(1.0), _sig, _wn,
@@ -907,7 +908,7 @@ def run():
     # down would still drag the position by (ceiling x lag) = 175 cm.
     _abs = list(_drifts(1.0))
     for _k in range(1, 5):
-        _abs[_k] = 4000          # about 36800 cm/s
+        _abs[_k] = 4000.0        # 4000 cm/s: no robot on a floor does that
     _out = {}
     ck.check("motion: an absurd speed gives NO velocity",
              _motion.estimate(_ax, _ay, _az, _abs, _sig, _wn,
@@ -921,8 +922,8 @@ def run():
     # (2) a residual the model cannot explain: two anchors pulled apart
     # in opposite directions.
     _bad = list(_drifts(1.0))
-    _bad[1] += 11
-    _bad[2] -= 11
+    _bad[1] += _dtu2cms(16)
+    _bad[2] -= _dtu2cms(16)
     _out = {}
     ck.check("motion: a residual over the limit gives NO velocity",
              _motion.estimate(_ax, _ay, _az, _bad, _sig, _wn,
@@ -936,7 +937,7 @@ def run():
     _lay = [0.0, 0.0, 0.0, 0.0]
     _laz = [0.0, 0.0, 0.0, 0.0]
     ck.check("motion: a one-dimensional geometry gives NO velocity",
-             _motion.estimate(_lax, _lay, _laz, [40] * 4, [5.0] * 4,
+             _motion.estimate(_lax, _lay, _laz, [_dtu2cms(40)] * 4, [5.0] * 4,
                               [8] * 4, 150.0, 0.0, 60.0) is None, "")
 
     # (4) a standing tag: the fit returns a velocity, but it is noise --
@@ -958,7 +959,7 @@ def run():
     _nsig = [5.0] * 5
     _nsig[4] = 40.0
     _noisy = list(_drifts(1.0))
-    _noisy[4] += 43
+    _noisy[4] += _dtu2cms(43)
     _mv2 = _motion.estimate(_ax, _ay, _az, _noisy, _nsig, _wn,
                              _tx, _ty, _tz)
     ck.check("motion: one noisy anchor does NOT veto the whole fit",
@@ -977,6 +978,52 @@ def run():
     # give two -- not enough.
     ck.eq("motion: three equations are enough",
           _motion.MIN_EQUATIONS, 3)
+
+    # --------------------------------------------------------------- #
+    # 3h. the window carries TIME (P1-3)
+    #
+    # The samples of a window are NOT one per round: a round can be missed
+    # and a sample can be rejected.  The old window counted the samples
+    # and called them rounds, so the drift it reported was wrong by the
+    # ratio of the rounds to the samples -- and the velocity that moves
+    # the reported position forward is fitted from exactly that number.
+    #
+    # The new window keeps the instant of every sample: the drift is a
+    # RATE in cm/s (the change over the time that really passed) and the
+    # age of the measurement is the distance between its epoch and now.
+    #
+    # The old wording has to FAIL here -- otherwise the guard against a
+    # regression is a guard against nothing.
+    # --------------------------------------------------------------- #
+    _ts = [0, 50, 100, 200, 250, 300, 350, 400]     # two rounds missed
+    _w = sysmodel.TdoaWindow()
+    for _t in _ts:
+        _w.push(1000 + (_t // 50) * 10, _t)          # 10 DTU per round
+    _drift_true = 10.0 * solver.CM_PER_DTU / 0.05   # cm/s
+    ck.check("window: the drift is the true rate even when rounds are missed",
+             abs(_w.drift_cms - _drift_true) < 0.05 * _drift_true,
+             "got=%.2f want=%.2f" % (_w.drift_cms, _drift_true))
+    # the old wording: "DTU per sample" read as "DTU per round"
+    _start = (_w.head + _w.N - _w.n) % _w.N
+    _last = (_w.head - 1) % _w.N
+    _old = ((_w.hist[_last] - _w.hist[_start]) / float(_w.n - 1)
+            * solver.CM_PER_DTU / 0.05)
+    ck.check("window: the old wording FAILS when rounds are missed",
+             abs(_old - _drift_true) > 0.05 * _drift_true,
+             "old=%.2f want=%.2f" % (_old, _drift_true))
+    # the epoch of the mean is the mean of the epochs
+    ck.check("window: the epoch of the mean is the mean of the epochs",
+             abs(_w.epoch_ms - sum(_ts) / float(len(_ts))) < 0.01,
+             "got=%.2f" % _w.epoch_ms)
+    # the age of the measurement is the distance between the epoch and now
+    _age_real = 500.0 - _w.epoch_ms
+    _age = _motion.age_since(_w.epoch_ms, 500.0)
+    ck.check("window: the age is the distance to the epoch (within 10 ms)",
+             abs(_age - _age_real) < 10.0,
+             "age=%.2f real=%.2f" % (_age, _age_real))
+    ck.check("window: the old 'half a window' age FAILS here",
+             abs(175.0 - _age_real) > 10.0,
+             "old age=175.0 real=%.2f" % _age_real)
 
     # the end-to-end effect: a tag that runs at 2 m/s must be reported
     # much closer to where it really is than it was before the

@@ -26,6 +26,24 @@
  * (the factor 2 is the usual relation between the variance of a series
  * and the variance of its differences).
  *
+ * Every sample carries the INSTANT it was measured at (P1-3).  The reason
+ * is that the samples are NOT one per round: a round can be missed (the
+ * beacon did not arrive) and a sample can be thrown away by the gate, so
+ * the window's `n` samples can cover MORE rounds than n-1.  A window that
+ * does not know when its samples were taken cannot tell a drift of 10 DTU
+ * per round from a drift of 10 DTU per sample -- and the velocity that
+ * moves the reported position is fitted from exactly that number.
+ *
+ * With the timestamps the window can say:
+ *
+ *   - the DRIFT as a RATE (cm/s), normalised by the time that really
+ *     passed:  (x_last - x_first) / (t_last - t_first);
+ *   - the EPOCH of its mean, i.e. the instant the mean belongs to: the
+ *     mean of the epochs of the samples (for a drifting series the mean of
+ *     the values belongs to the mean of the instants);
+ *   - the NOISE of that rate, which follows from the noise of the series
+ *     and from the span the rate was measured over.
+ *
  * This header is shared by the tag and by the host test, so the arithmetic
  * that decides the weight of a measurement is checked by a test instead of
  * by the next bench run.
@@ -36,6 +54,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "shared_defines.h"
+#include "downlink_protocol.h"
 
 /* The window holds this many rounds (0.4 s at a 50 ms round). */
 #define DL_TDOA_WIN_N             8u
@@ -81,11 +100,15 @@
 
 typedef struct {
     int32_t hist[DL_TDOA_WIN_N];  /* the ring; hist_head is the next slot  */
+    uint32_t ts[DL_TDOA_WIN_N];   /* the instant of each sample (ms)       */
     uint8_t n;                    /* samples in the window                 */
     uint8_t head;                 /* where the next sample goes            */
     int64_t sum;                  /* running sum of the window             */
     int64_t mean;                 /* the window's mean                      */
-    int32_t inc;                  /* mean increment of the series (drift)  */
+    int32_t inc;                  /* the drift per sample interval (the gate) */
+    float   drift_cms;            /* the drift, cm/s (the REAL time)        */
+    float   drift_sig_cms;        /* the noise of that drift, cm/s          */
+    float   epoch_ms;             /* the instant the window's MEAN is from */
     float   sigma_cm;             /* the window's noise (1 sigma, cm)       */
     uint8_t rej;                  /* samples rejected by the 3-sigma gate  */
     uint8_t rej_streak;           /* rejections in a row (lock-out counter)  */
@@ -95,32 +118,50 @@ typedef struct {
 static void dl_tdoa_win_clear(dl_tdoa_window_t *w)
 {
     uint8_t i;
-    w->n         = 0;
-    w->head      = 0;
-    w->sum       = 0;
-    w->mean      = 0;
-    w->inc       = 0;
-    w->sigma_cm  = 0.0f;
-    w->rej       = 0;
-    w->rej_streak = 0;
-    for (i = 0; i < DL_TDOA_WIN_N; i++) w->hist[i] = 0;
+    w->n            = 0;
+    w->head         = 0;
+    w->sum          = 0;
+    w->mean         = 0;
+    w->inc          = 0;
+    w->drift_cms    = 0.0f;
+    w->drift_sig_cms = 0.0f;
+    w->epoch_ms     = 0.0f;
+    w->sigma_cm     = 0.0f;
+    w->rej          = 0;
+    w->rej_streak   = 0;
+    for (i = 0; i < DL_TDOA_WIN_N; i++) { w->hist[i] = 0; w->ts[i] = 0; }
 }
 
-/* Rebuild the window's mean, its drift and its noise.
+/* Rebuild the window's mean, its drift, its epoch and its noise.
  *
  * The window is a ring: head is where the NEXT sample goes, so the newest
- * one sits just before it and the oldest at head itself. */
+ * one sits just before it and the oldest at head itself.
+ *
+ * The drift is measured between the ENDS of the window and is normalised
+ * by the time that really passed between them (P1-3): the samples can be
+ * one round apart or several (a missed round, a rejected sample), and a
+ * drift that is not divided by the real time is not a rate.
+ *
+ * The epoch of the mean is the MEAN of the epochs of the samples: for a
+ * series that drifts, the mean of the values belongs to the mean of the
+ * instants.  (With evenly spaced samples that is the same as the middle
+ * of the first and the last one.) */
 static void dl_tdoa_win_update(dl_tdoa_window_t *w)
 {
     uint8_t n = w->n;
     uint8_t i;
+    uint8_t start;
     int64_t d[DL_TDOA_WIN_N - 1];
     double dsum = 0.0, dvar = 0.0, dmean;
+    double dt_s = 0.0;
 
     if (n == 0) {
-        w->mean      = 0;
-        w->inc       = 0;
-        w->sigma_cm  = 0.0f;
+        w->mean          = 0;
+        w->inc           = 0;
+        w->drift_cms     = 0.0f;
+        w->drift_sig_cms = 0.0f;
+        w->epoch_ms      = 0.0f;
+        w->sigma_cm      = 0.0f;
         return;
     }
 
@@ -133,17 +174,51 @@ static void dl_tdoa_win_update(dl_tdoa_window_t *w)
         w->mean = (w->sum - (int64_t)n / 2) / (int64_t)n;
     }
 
+    /* The oldest sample of the window. */
+    start = (uint8_t)((w->head + DL_TDOA_WIN_N - n) % DL_TDOA_WIN_N);
+
+    /* The epoch of the mean: the mean of the epochs of the samples. */
+    {
+        double esum = 0.0;
+        for (i = 0; i < n; i++) {
+            esum += (double)w->ts[(start + i) % DL_TDOA_WIN_N];
+        }
+        w->epoch_ms = (float)(esum / (double)n);
+    }
+
+    /* The span of the window, in seconds, and the drift over it.
+     *
+     * Three samples are needed: with two of them there is nothing to
+     * tell a drift from a jump, and the predictor of the gate would be
+     * pure noise. */
+    if (n >= 3u) {
+        int32_t  x_first = w->hist[start];
+        int32_t  x_last  = w->hist[(start + n - 1u) % DL_TDOA_WIN_N];
+        uint32_t t_first = w->ts[start];
+        uint32_t t_last  = w->ts[(start + n - 1u) % DL_TDOA_WIN_N];
+        double   dt_ms   = (double)t_last - (double)t_first;
+        if (dt_ms > 0.0) {
+            dt_s = dt_ms / 1000.0;
+            w->drift_cms = (float)(((double)(x_last - x_first)
+                                  * (double)CM_PER_DTU_F) / dt_s);
+        } else {
+            w->drift_cms = 0.0f;
+        }
+    } else {
+        w->drift_cms = 0.0f;
+    }
+
     /* With fewer than three samples there is no variance to speak of: two
      * samples have no scatter around their own line. */
     if (n < 3) {
-        w->inc       = 0;
-        w->sigma_cm  = 0.0f;
+        w->inc           = 0;
+        w->sigma_cm      = 0.0f;
+        w->drift_sig_cms = 0.0f;
         return;
     }
 
     /* The differences, in chronological order. */
     {
-        uint8_t start = (uint8_t)((w->head + DL_TDOA_WIN_N - n) % DL_TDOA_WIN_N);
         int64_t prev = w->hist[start];
         for (i = 1; i < n; i++) {
             int64_t cur = w->hist[(start + i) % DL_TDOA_WIN_N];
@@ -154,6 +229,16 @@ static void dl_tdoa_win_update(dl_tdoa_window_t *w)
 
     for (i = 0; i + 1 < n; i++) dsum += (double)d[i];
     dmean = dsum / (double)(n - 1);
+
+    /* The drift the GATE predicts with: the average change from one sample
+     * to the next.  The gate predicts the NEXT SAMPLE, and the next sample
+     * arrives one INTERVAL later -- so the average change per interval is
+     * what it needs, and that is what this is.  (The rate that the VELOCITY
+     * fit needs is a different quantity and lives in `drift_cms` below: the
+     * two differ exactly when the samples are not evenly spaced, and
+     * confusing the two is what the review's P1-3 is about.) */
+    w->inc = (int32_t)dmean;
+
     for (i = 0; i + 1 < n; i++) {
         double e = (double)d[i] - dmean;
         dvar += e * e;
@@ -162,19 +247,28 @@ static void dl_tdoa_win_update(dl_tdoa_window_t *w)
      * (n-2): n-1 differences, one degree of freedom spent on their mean. */
     dvar /= (double)(n - 2);
 
-    w->inc      = (int32_t)dmean;                            /* the drift */
     w->sigma_cm = (float)(sqrt(dvar / 2.0) * (double)CM_PER_DTU_F);
+
+    /* The noise of the drift: the rate is measured between the two ends of
+     * the window, so it carries the noise of TWO samples over the span the
+     * two of them are apart. */
+    w->drift_sig_cms = (dt_s > 0.0)
+        ? (float)(sqrt(2.0) * (double)w->sigma_cm / dt_s) : 0.0f;
 }
 
 /* Push one TDOA sample into the window.
  *
+ * `t_ms` is the instant the sample belongs to (P1-3): the epoch of the
+ * measurement, not the instant the frame was processed.  It is what makes
+ * the drift a rate and what tells the caller how old the window's mean is.
+ *
  * The gate is a 3-sigma test against the PREDICTION of the next sample
- * (the last one plus the window's mean increment), not against the window
+ * (the last one plus the window's drift per round), not against the window
  * mean: the mean lags behind a moving tag, so a sample that is merely
  * "newer" would be thrown away by a mean-based gate.
  *
  * Returns 1 when the sample was accepted, 0 when it was rejected. */
-static int dl_tdoa_win_push(dl_tdoa_window_t *w, int64_t x)
+static int dl_tdoa_win_push(dl_tdoa_window_t *w, int64_t x, uint32_t t_ms)
 {
     int64_t pred;
     double  sigma_dtu;
@@ -227,6 +321,7 @@ static int dl_tdoa_win_push(dl_tdoa_window_t *w, int64_t x)
         w->n++;
     }
     w->hist[w->head] = (int32_t)x;
+    w->ts[w->head]   = t_ms;
     w->head = (uint8_t)((w->head + 1u) % DL_TDOA_WIN_N);
     w->sum += x;
 

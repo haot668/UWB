@@ -48,6 +48,19 @@
  * firmware does not use. */
 #define CM_PER_DTU CM_PER_DTU_F
 
+/* The drift of a TDOA series is a RATE in cm/s (P1-3).  These two helpers
+ * turn the "DTU per round" of the older test into the new form, so that
+ * the numbers of the test are the ones that were checked before:
+ *   DRIFT_FROM_DTU(d)        -- d DTU per round, as a rate in cm/s
+ *   DRIFT_SIG_FROM_SIGMA(s,n) -- the noise of that rate, when the series
+ *                                itself has a noise of s cm and the window
+ *                                holds n samples */
+#define DRIFT_FROM_DTU(d) \
+    ((float)(d) * CM_PER_DTU_F / ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f))
+#define DRIFT_SIG_FROM_SIGMA(s, n) \
+    (sqrtf(2.0f) * (float)(s) \
+     / ((float)((n) - 1u) * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)))
+
 static int g_fail = 0;
 static int g_checks = 0;
 
@@ -841,15 +854,15 @@ int main(void)
         printf("\n--- case 23: the TDOA window's 3-sigma gate must not lock out\n");
 
         dl_tdoa_win_clear(&w);
-        dl_tdoa_win_push(&w, 1000);
-        dl_tdoa_win_push(&w, 1010);
-        dl_tdoa_win_push(&w, 1020);
+        dl_tdoa_win_push(&w, 1000, 0u);
+        dl_tdoa_win_push(&w, 1010, 50u);
+        dl_tdoa_win_push(&w, 1020, 100u);
         inc0 = w.inc;
         expect(w.inc == 10,
                "case 23: the window's drift should be 10 DTU");
 
         /* a jump of 10000 DTU: the gate has to reject it ... */
-        r1 = dl_tdoa_win_push(&w, 11020);
+        r1 = dl_tdoa_win_push(&w, 11020, 150u);
         expect(r1 == 0, "case 23: the gate must reject a jumping sample");
         expect(w.rej == 1, "case 23: the rejected sample must be counted");
         expect(w.rej_streak == 1, "case 23: one rejection in a row");
@@ -858,7 +871,7 @@ int main(void)
 
         /* ... but the second rejection in a row ends the lock-out */
         n0 = (int)w.n;
-        r2 = dl_tdoa_win_push(&w, 12000);
+        r2 = dl_tdoa_win_push(&w, 12000, 200u);
         expect(r2 == 1,
                "case 23: the gate must give up after the streak limit");
         expect((int)w.n == n0 + 1,
@@ -869,7 +882,7 @@ int main(void)
         /* a normal sample is accepted and clears the counter */
         expect(dl_tdoa_win_push(&w,
                 (int64_t)w.hist[(w.head + DL_TDOA_WIN_N - 1u) % DL_TDOA_WIN_N]
-                + (int64_t)w.inc) == 1,
+                + (int64_t)w.inc, 250u) == 1,
                 "case 23: a normal sample must be accepted");
         expect(w.rej_streak == 0,
                "case 23: an accepted sample must clear the streak");
@@ -1069,9 +1082,10 @@ int main(void)
     /* ── case 26: the MOTION ESTIMATOR (R7-M2 / P0-M1) ──────────────────
      *
      * The TDOA the solver is given is the MEAN of a window of eight rounds,
-     * so it describes the tag as it was 175 ms ago.  The window carries the
-     * drift of every TDOA series (`inc`), and the drift of a difference of
-     * paths is a linear equation in the velocity of the tag:
+     * so it describes the tag as it was a while ago.  The window carries
+     * the drift of every TDOA series -- as a RATE in cm/s, measured over
+     * the time that really passed (P1-3) -- and the drift of a difference
+     * of paths is a linear equation in the velocity of the tag:
      *
      *     d(TDOA_k)/dt = (û_k − û_ref) · v
      *
@@ -1087,8 +1101,8 @@ int main(void)
     {
         dl_anchor_entry_t net[5];
         float ax[5], ay[5], az[5];
-        int32_t inc[5];
-        float   sig[5];
+        float dr[5];                          /* the drift, cm/s         */
+        float ds[5];                          /* the noise of the drift   */
         uint8_t wn[5];
         dl_motion_t mv;
         float tx = 200.0f, ty = 150.0f, tz = 60.0f;
@@ -1106,78 +1120,76 @@ int main(void)
             ax[k] = (float)net[k].x_cm;
             ay[k] = (float)net[k].y_cm;
             az[k] = (float)net[k].z_cm;
-            sig[k] = 5.0f;                    /* the noise of the series */
-            wn[k]  = 8u;                      /* a full window           */
-            inc[k] = 0;
+            /* the noise of the drift of a window of eight samples whose
+             * series has a noise of 5 cm */
+            ds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
+            wn[k] = 8u;                       /* a full window           */
+            dr[k] = 0.0f;
         }
-        /* the exact drift of every TDOA series, in DTU per round */
+        /* the exact drift of every TDOA series, in cm/s */
         for (k = 1; k < 5; k++) {
             float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
             float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
             float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
             float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
-            float g;                         /* cm/s */
             if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
             if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
-            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
-            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
-                               / CM_PER_DTU);
+            dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
         }
 
         printf("\n--- case 26: the motion estimator (P0-M1)\n");
 
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         printf("    moving tag:  ok=%d  v=(%.1f, %.1f) cm/s  speed=%.1f"
                "  resid=%.2f cm/s  sigma=%.1f cm/s  n_used=%u\n",
                ok, (double)mv.vx_cm_s, (double)mv.vy_cm_s,
                (double)mv.speed_cm_s, (double)mv.resid_cm_s,
                (double)mv.sigma_spd, (unsigned)mv.n_used);
         expect(ok == 1, "case 26: a moving tag must give a velocity");
-        /* The drift is stored as an INTEGER number of DTU, so it carries a
-         * quantisation of half a DTU (0.23 cm per round = 4.7 cm/s) -- the
-         * velocity cannot be recovered better than that. */
-        expect(fabsf(mv.vx_cm_s - vx) < 8.0f,
+        /* The drift is a rate in cm/s now (P1-3): it is not truncated to a
+         * whole number of DTU per round any more, so an exact fit has to
+         * be an exact fit. */
+        expect(fabsf(mv.vx_cm_s - vx) < 1.0f,
                "case 26: the x velocity must be recovered (250 cm/s)");
-        expect(fabsf(mv.vy_cm_s - vy) < 8.0f,
+        expect(fabsf(mv.vy_cm_s - vy) < 1.0f,
                "case 26: the y velocity must be recovered (60 cm/s)");
         expect(mv.n_used == 4u,
                "case 26: four anchors besides the reference must be used");
-        expect(mv.resid_cm_s < 6.0f,
-               "case 26: an exact fit must have only the quantisation left");
+        expect(mv.resid_cm_s < 1.0f,
+               "case 26: an exact fit must have no residual left");
 
-        /* the age of the window: the middle of eight samples is 175 ms old */
-        expect(fabsf(dl_motion_age_rounds(8u) - 3.5f) < 0.001f,
-               "case 26: the middle of a window of eight is 3.5 rounds old");
-        expect(fabsf(dl_motion_age_ms(8u) - 175.0f) < 0.01f,
-               "case 26: the middle of a window of eight is 175 ms old");
-        expect(dl_motion_age_ms(1u) == 0.0f,
-               "case 26: a window of one sample is not old at all");
+        /* the age of a measurement: the distance between its epoch and
+         * now -- not "half a window" */
+        expect(fabsf(dl_motion_age_since(1000.0f, 1175u) - 175.0f) < 0.01f,
+               "case 26: the age is the distance to the epoch (175 ms)");
+        expect(dl_motion_age_since(1000.0f, 900u) == 0.0f,
+               "case 26: a measurement from the future is not old at all");
 
         /* a tag that stands still: there is nothing to find, and what the
          * fit returns is noise -- it must be refused */
-        for (k = 0; k < 5; k++) inc[k] = 0;
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        for (k = 0; k < 5; k++) dr[k] = 0.0f;
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         printf("    standing tag: ok=%d\n", ok);
         expect(ok == 0,
                "case 26: a standing tag must NOT give a velocity");
 
-        /* a slow drift (10 cm/s) is inside the noise of the drift: it must
+        /* a slow drift (9 cm/s) is inside the noise of the drift: it must
          * be refused as well */
-        for (k = 1; k < 5; k++) inc[k] = 1;
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        for (k = 1; k < 5; k++) dr[k] = DRIFT_FROM_DTU(1);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         printf("    slow drift:   ok=%d\n", ok);
         expect(ok == 0,
                "case 26: a drift inside the noise must NOT give a velocity");
 
         /* too few anchors: three cannot fit two components with any
          * redundancy */
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 3, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, &mv);
         expect(ok == 0,
                "case 26: three anchors must NOT give a velocity");
 
         /* a window that is not full has no trustworthy drift */
         for (k = 0; k < 5; k++) wn[k] = 2u;
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         expect(ok == 0,
                "case 26: a window of two samples must NOT give a velocity");
 
@@ -1201,25 +1213,22 @@ int main(void)
         /* (0) the boundary of the equation count (P2-3): the reference
          * carries no equation, so four anchors give three equations --
          * enough -- and three anchors give two -- not enough. */
-        for (k = 0; k < 5; k++) { inc[k] = 0; }
+        for (k = 0; k < 5; k++) { dr[k] = 0.0f; }
         for (k = 1; k < 5; k++) {
             float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
             float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
             float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
             float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
-            float g;
             if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
             if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
-            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
-            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
-                               / CM_PER_DTU);
+            dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
         }
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 4, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 4, tx, ty, tz, &mv);
         expect(ok == 1,
                "case 26b: four anchors (three equations) must give a velocity");
         expect(mv.n_used == 3u,
                "case 26b: the reference carries no equation");
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 3, tx, ty, tz, &mv);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 3, tx, ty, tz, &mv);
         expect(ok == 0,
                "case 26b: three anchors (two equations) must NOT give a velocity");
 
@@ -1227,10 +1236,10 @@ int main(void)
          * scaled down.  Scaling it down would still drag the position by
          * (ceiling x lag) = 175 cm towards a place the tag never was.
          *
-         * 4000 DTU per round is 36800 cm/s -- an absurd drift that no
+         * 4000 DTU per round is 37500 cm/s -- an absurd drift that no
          * robot on a warehouse floor produces. */
-        for (k = 1; k < 5; k++) inc[k] = 4000;
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        for (k = 1; k < 5; k++) dr[k] = DRIFT_FROM_DTU(4000);
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         printf("    absurd speed: ok=%d overflow=%u speed=%.0f cm/s\n",
                ok, (unsigned)mv.overflow, (double)mv.speed_cm_s);
         expect(ok == 0,
@@ -1249,16 +1258,13 @@ int main(void)
             float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
             float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
             float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
-            float g;
             if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
             if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
-            g = (dxk - dxr) * vx + (dyk - dyr) * vy;
-            inc[k] = (int32_t)(g * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
-                               / CM_PER_DTU);
+            dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
         }
-        inc[1] += 11;      /* the two are pulled apart  */
-        inc[2] -= 11;      /* by about 100 cm/s each   */
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        dr[1] += DRIFT_FROM_DTU(16);   /* the two are pulled apart  */
+        dr[2] -= DRIFT_FROM_DTU(16);   /* by about 150 cm/s each   */
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         printf("    bad residual: ok=%d resid=%.1f cm/s\n",
                ok, (double)mv.resid_cm_s);
         expect(ok == 0,
@@ -1269,19 +1275,19 @@ int main(void)
          * parallel and the determinant collapses. */
         {
             float lax[4], lay[4], laz[4];
-            int32_t linc[4];
-            float lsig[4];
+            float ldr[4];
+            float lds[4];
             uint8_t lwn[4];
             lax[0] =   0.0f; lay[0] = 0.0f; laz[0] = 0.0f;
             lax[1] = 100.0f; lay[1] = 0.0f; laz[1] = 0.0f;
             lax[2] = 200.0f; lay[2] = 0.0f; laz[2] = 0.0f;
             lax[3] = 300.0f; lay[3] = 0.0f; laz[3] = 0.0f;
             for (k = 0; k < 4; k++) {
-                linc[k] = 40;
-                lsig[k] = 5.0f;
-                lwn[k]  = 8u;
+                ldr[k] = DRIFT_FROM_DTU(40);
+                lds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
+                lwn[k] = 8u;
             }
-            ok = dl_motion_estimate(lax, lay, laz, linc, lsig, lwn, 4,
+            ok = dl_motion_estimate(lax, lay, laz, ldr, lds, lwn, 4,
                                     150.0f, 0.0f, 60.0f, &mv);
             printf("    degenerate geometry: ok=%d\n", ok);
             expect(ok == 0,
@@ -1291,8 +1297,8 @@ int main(void)
         /* (4) the significance of the fit: a standing tag gives a
          * velocity that is pure noise, and the noise level has to be
          * reported so that the caller can see WHY the fit was refused. */
-        for (k = 1; k < 5; k++) inc[k] = 0;
-        ok = dl_motion_estimate(ax, ay, az, inc, sig, wn, 5, tx, ty, tz, &mv);
+        for (k = 1; k < 5; k++) dr[k] = 0.0f;
+        ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, &mv);
         expect(ok == 0,
                "case 26b: a standing tag must NOT give a velocity");
         expect(mv.sigma_spd > 0.0f,
@@ -1306,8 +1312,7 @@ int main(void)
          * throw the fit away; the weighted residual is 15 cm/s and the
          * fit is good. */
         {
-            float nsig[5];
-            float g_exact;
+            float nds[5];
             for (k = 1; k < 5; k++) {
                 float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
                 float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
@@ -1315,14 +1320,12 @@ int main(void)
                 float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
                 if (lr > 1.0f) { dxr /= lr; dyr /= lr; }
                 if (lk > 1.0f) { dxk /= lk; dyk /= lk; }
-                g_exact = (dxk - dxr) * vx + (dyk - dyr) * vy;
-                inc[k] = (int32_t)(g_exact * ((float)DL_TIMESYNC_PERIOD_MS / 1000.0f)
-                                   / CM_PER_DTU);
+                dr[k] = (dxk - dxr) * vx + (dyk - dyr) * vy;
             }
-            inc[4] += 43;         /* about 200 cm/s out of line */
-            for (k = 0; k < 5; k++) nsig[k] = 5.0f;
-            nsig[4] = 40.0f;      /* and it is a noisy anchor         */
-            ok = dl_motion_estimate(ax, ay, az, inc, nsig, wn, 5, tx, ty, tz, &mv);
+            dr[4] += DRIFT_FROM_DTU(43);   /* about 200 cm/s out of line */
+            for (k = 0; k < 5; k++) nds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
+            nds[4] = DRIFT_SIG_FROM_SIGMA(40.0f, 8u);  /* a noisy anchor */
+            ok = dl_motion_estimate(ax, ay, az, dr, nds, wn, 5, tx, ty, tz, &mv);
             printf("    one noisy anchor: ok=%d resid=%.1f cm/s"
                    "  v=(%.1f, %.1f) cm/s\n",
                    ok, (double)mv.resid_cm_s,

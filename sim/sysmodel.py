@@ -72,7 +72,13 @@ class DeviceClock(object):
 
 
 class TdoaWindow(object):
-    """Port of shared/shared_data/tdoa_window.h."""
+    """Port of shared/shared_data/tdoa_window.h.
+
+    P1-3: every sample carries the instant it was measured at, so that the
+    drift can be a RATE (cm/s) and the window can say how old its mean is.
+    The mirror has to carry the timestamps as well -- a mirror without them
+    cannot show the problems of a window without them (P2-6).
+    """
 
     N = 8
     SIGMA_FLOOR_CM = 3.0
@@ -94,11 +100,15 @@ class TdoaWindow(object):
 
     def __init__(self):
         self.hist = [0] * self.N
+        self.ts = [0] * self.N     # the instant of each sample (ms)
         self.n = 0
         self.head = 0
         self.sum = 0
         self.mean = 0
-        self.inc = 0
+        self.inc = 0               # the drift per sample interval (the gate)
+        self.drift_cms = 0.0       # the drift, cm/s (the REAL time)
+        self.drift_sig_cms = 0.0   # the noise of that drift, cm/s
+        self.epoch_ms = 0.0        # the instant the window's MEAN is from
         self.sigma_cm = 0.0
         self.rej = 0
         self.rej_streak = 0        # rejections in a row (the gate's lock-out counter)
@@ -111,17 +121,39 @@ class TdoaWindow(object):
         if n == 0:
             self.mean = 0
             self.inc = 0
+            self.drift_cms = 0.0
+            self.drift_sig_cms = 0.0
+            self.epoch_ms = 0.0
             self.sigma_cm = 0.0
             return
         if self.sum >= 0:
             self.mean = (self.sum + n // 2) // n
         else:
             self.mean = (self.sum - n // 2) // n
+        start = (self.head + self.N - n) % self.N
+        # the epoch of the mean: the mean of the epochs of the samples
+        self.epoch_ms = sum(self.ts[(start + i) % self.N]
+                            for i in range(n)) / float(n)
+        # the drift between the ends of the window, normalised by the time
+        # that really passed (P1-3: the samples are not one per round).
+        # Three samples are needed: with two of them there is nothing to
+        # tell a drift from a jump.
+        dt_s = 0.0
+        if n >= 3:
+            dt_ms = self.ts[(start + n - 1) % self.N] - self.ts[start]
+            if dt_ms > 0:
+                dt_s = dt_ms / 1000.0
+                self.drift_cms = ((self.hist[(start + n - 1) % self.N]
+                                   - self.hist[start]) * CM_PER_DTU_F) / dt_s
+            else:
+                self.drift_cms = 0.0
+        else:
+            self.drift_cms = 0.0
         if n < 3:
             self.inc = 0
             self.sigma_cm = 0.0
+            self.drift_sig_cms = 0.0
             return
-        start = (self.head + self.N - n) % self.N
         d = []
         prev = self.hist[start]
         for i in range(1, n):
@@ -130,11 +162,24 @@ class TdoaWindow(object):
             prev = cur
         dmean = sum(d) / float(n - 1)
         dvar = sum((x - dmean) ** 2 for x in d) / float(n - 2)
+        # the drift the GATE predicts with: the average change from one
+        # sample to the next.  The gate predicts the NEXT SAMPLE, and the
+        # next sample arrives one INTERVAL later -- so the average change
+        # per interval is what it needs.  (The rate that the VELOCITY fit
+        # needs is a different quantity and lives in `drift_cms` above: the
+        # two differ exactly when the samples are not evenly spaced, and
+        # confusing the two is what the review's P1-3 is about.)
         self.inc = int(dmean)
         self.sigma_cm = math.sqrt(dvar / 2.0) * CM_PER_DTU_F
+        # the noise of the drift: the rate is measured between the two ends
+        # of the window, so it carries the noise of two samples over the
+        # span the two of them are apart
+        self.drift_sig_cms = (math.sqrt(2.0) * self.sigma_cm / dt_s
+                              if dt_s > 0.0 else 0.0)
 
-    def push(self, x):
+    def push(self, x, t_ms):
         x = int(x)
+        t_ms = int(t_ms)
         if x > 1073741824 or x < -1073741824:
             self.rej += 1
             self.rej_streak = 0
@@ -164,6 +209,7 @@ class TdoaWindow(object):
         else:
             self.n += 1
         self.hist[self.head] = x
+        self.ts[self.head] = t_ms
         self.head = (self.head + 1) % self.N
         self.sum += x
         self._update()

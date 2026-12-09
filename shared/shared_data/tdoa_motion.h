@@ -8,12 +8,16 @@
  * the lag is not noise, it is a systematic error that grows with the
  * speed.
  *
- * The window already carries what is needed to undo it: `inc`, the mean
- * increment of the TDOA series of that anchor.  For anchor k the series is
+ * The window already carries what is needed to undo it: the DRIFT of the
+ * TDOA series of that anchor, measured over the REAL time the window's
+ * samples were taken in (P1-3: the samples are not one per round -- a
+ * round can be missed and a sample can be rejected -- so a drift that is
+ * not divided by the real time is not a rate).  For anchor k the series
+ * is
  *
  *     TDOA_k = D_k − D_ref                        (a difference of paths)
  *
- * so its increment per round is the change of that difference:
+ * so its rate of change is the change of that difference:
  *
  *     d(TDOA_k)/dt = (û_k − û_ref) · v             (1)
  *
@@ -28,6 +32,11 @@
  * the epoch of the window's middle) is moved forward to now:
  *
  *     p_report = p_solve + v · age                 (2)
+ *
+ * The age is the REAL distance between the epoch of the window's mean and
+ * the instant of the report -- the window's middle is not "now minus half
+ * the window", because the newest sample was pushed when its frame
+ * arrived and the report is sent later.
  *
  * The height is NOT extrapolated: the vertical velocity is not observable
  * from a network whose anchors hang at similar heights, and a wrong z is
@@ -89,21 +98,19 @@
  * apart and the fit is refused. */
 #define DL_MOTION_MIN_DET_FRAC    0.05f
 
-/* The drift of a TDOA series is stored as an INTEGER number of DTU per
- * round, so the truncation of the drift alone is half a DTU per round --
- * 0.23 cm per round, 4.7 cm/s.
+/* The floor of the noise of a drift, in cm/s.
  *
- * The floor below is 3.0 cm/s: it is DELIBERATELY CONSERVATIVE (a little
- * below the 4.7 cm/s that the truncation alone would give) and it is the
- * floor of the noise of every drift, even of a perfectly quiet anchor --
- * it is what keeps a quiet anchor from claiming a velocity it cannot see.
- * A larger floor would damp the fit, a smaller one would let the fit
- * believe a quiet anchor more than it deserves.
+ * The drift is a float rate in cm/s (P1-3), measured between the ends of
+ * the window, so the truncation of the TDOA values alone costs about one
+ * DTU over the whole window: 0.47 cm over 350 ms is 1.3 cm/s.  What is
+ * left is the quantisation of the INSTANTS (a millisecond of jitter over
+ * a 350 ms span is 0.3 % of the rate).
  *
- * (When the window learns to normalise its drift by the REAL time that
- * passed -- which is what the timestamps in the window are for -- the
- * truncation spreads over the whole window and the true quantisation
- * falls to about 1 DTU per window, well below this floor.) */
+ * The floor below is 3.0 cm/s: it is DELIBERATELY CONSERVATIVE, and it is
+ * the floor of the noise of every drift, even of a perfectly quiet anchor
+ * -- it is what keeps a quiet anchor from claiming a velocity it cannot
+ * see.  A larger floor would damp the fit, a smaller one would let the fit
+ * believe a quiet anchor more than it deserves. */
 #define DL_MOTION_DRIFT_QUANT_CMS 3.0f
 
 /* The velocity has to be SIGNIFICANT: this many times the speed that the
@@ -128,22 +135,21 @@ typedef struct {
                            *   and the position is NOT moved           */
 } dl_motion_t;
 
-/* How old the middle of a window of n samples is, in rounds.
+/* How old a measurement of a given epoch is, in milliseconds.
  *
- * The samples are pushed once per round, so the middle of the window is
- * (n−1)/2 rounds behind the newest sample.  With the full window of eight
- * samples that is 3.5 rounds = 175 ms — the lag that this whole file
- * exists to undo. */
-static float dl_motion_age_rounds(uint8_t n)
+ * `epoch_ms` is the instant the measurement belongs to (the window's mean
+ * belongs to the MEAN of the epochs of its samples), `now_ms` the instant
+ * of the report.  The difference is the lag that this whole file exists to
+ * undo.
+ *
+ * It is NOT "half the window": the window's middle is half a window behind
+ * the NEWEST sample, and the newest sample was pushed when its frame
+ * arrived, which is up to a round before the report is made (P1-5). */
+static float dl_motion_age_since(float epoch_ms, uint32_t now_ms)
 {
-    if (n <= 1u) return 0.0f;
-    return (float)(n - 1u) * 0.5f;
-}
-
-/* The same age in milliseconds. */
-static float dl_motion_age_ms(uint8_t n)
-{
-    return dl_motion_age_rounds(n) * (float)DL_TIMESYNC_PERIOD_MS;
+    float age = (float)now_ms - epoch_ms;
+    if (!(age > 0.0f)) return 0.0f;
+    return age;
 }
 
 /*============================================================================
@@ -152,11 +158,12 @@ static float dl_motion_age_ms(uint8_t n)
  *   ax, ay, az   the coordinates of the anchors, in cm.  Index 0 is the
  *                REFERENCE of the TDOA (the one every other measurement is
  *                a difference against); it carries no equation.
- *   inc_dtu      the drift of each anchor's TDOA series, in DTU per round
- *                (the window's `inc`).
- *   sig_cm       the noise of each anchor's TDOA (the window's
- *                `sigma_cm`).  It decides how much each anchor's equation
- *                counts: a quiet anchor says more than a noisy one.
+ *   drift_cms    the drift of each anchor's TDOA series, in cm/s (the
+ *                window's `drift_cms`: the change of the series divided by
+ *                the time that really passed).
+ *   drift_sig_cms the noise of that drift, in cm/s (the window's
+ *                `drift_sig_cms`).  It decides how much each anchor's
+ *                equation counts: a quiet anchor says more than a noisy one.
  *   win_n        how many samples are in each window -- a window that is
  *                not full has no trustworthy drift.
  *   n            how many anchors there are.
@@ -167,16 +174,15 @@ static float dl_motion_age_ms(uint8_t n)
  *
  * The fit is a WEIGHTED least squares: the weight of an anchor is the
  * inverse variance of its drift, which follows from the noise of its
- * TDOA series (the mean of n-1 differences) and from the quantisation of
- * the integer drift.
+ * TDOA series and from the quantisation of the measurement.
  *
  * Returns 1 when a usable velocity was found.
  *==========================================================================*/
 static int dl_motion_estimate(const float *ax,
                               const float *ay,
                               const float *az,
-                              const int32_t *inc_dtu,
-                              const float *sig_cm,
+                              const float *drift_cms,
+                              const float *drift_sig_cms,
                               const uint8_t *win_n,
                               uint8_t n,
                               float px,
@@ -193,7 +199,6 @@ static int dl_motion_estimate(const float *ax,
     uint8_t used = 0;
     uint8_t k;
     float det, vx, vy, speed;
-    const float round_s = (float)DL_TIMESYNC_PERIOD_MS / 1000.0f;
 
     out->ok          = 0;
     out->vx_cm_s     = 0.0f;
@@ -237,15 +242,14 @@ static int dl_motion_estimate(const float *ax,
         if (win_n[k] < DL_MOTION_MIN_SAMPLES) continue;
         a = ux[k] - ux[0];
         b = uy[k] - uy[0];
-        /* The drift of the TDOA in cm/s. */
-        g = (float)inc_dtu[k] * CM_PER_DTU_F / round_s;
-        /* The noise of that drift, in cm/s.  The drift is the mean of
-         * (n-1) differences of the series (which telescope into the
-         * difference of its ends), and the noise of a difference is
-         * sqrt(2) times the noise of the series. */
-        sd = sqrtf(2.0f) * sig_cm[k] / (float)(win_n[k] - 1u);   /* cm/round */
-        q  = DL_MOTION_DRIFT_QUANT_CMS * round_s;                 /* cm/round */
-        sg = sqrtf(sd * sd + q * q) / round_s;                   /* cm/s */
+        /* The drift of the TDOA, already in cm/s: the window measured it
+         * over the time that really passed. */
+        g = drift_cms[k];
+        /* The noise of that drift, in cm/s, and the floor that stands for
+         * the quantisation of the measurement itself. */
+        sd = drift_sig_cms[k];
+        q  = DL_MOTION_DRIFT_QUANT_CMS;
+        sg = sqrtf(sd * sd + q * q);
         w = 1.0f / (sg * sg);
         wv[k] = w;
         saa += w * a * a;
@@ -290,7 +294,7 @@ static int dl_motion_estimate(const float *ax,
         if (win_n[k] < DL_MOTION_MIN_SAMPLES) continue;
         a = ux[k] - ux[0];
         b = uy[k] - uy[0];
-        g = (float)inc_dtu[k] * CM_PER_DTU_F / round_s;
+        g = drift_cms[k];
         e = a * vx + b * vy - g;
         rsum += wv[k] * e * e;
         wsum += wv[k];

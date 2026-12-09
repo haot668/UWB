@@ -11,7 +11,7 @@ Faithful port of
 import math
 
 from proto import (Beacon, CM_PER_DTU_F, DL_MAX_ANCHORS, DL_POS_RMS_ZERO_CM,
-                   DL_TIMESYNC_MIN_LEN,
+                   DL_SLOT_DTU_US, DL_TIMESYNC_MIN_LEN,
                    DL_TS_FLAG_ROLE_V2, DL_TS_FLAG_TX_ERR_VALID,
                    DL_TS_FLAG_TX_OFFGRID, DL_TS_FLAG_TX_TS_PRECISE,
                    DL_ZONE_ROLE_REF)
@@ -376,11 +376,31 @@ class SimTag(object):
                 tdoa = toa_eq - z.ref_toa_eq
                 tr.tdoa_log.append((tr.cycle_id, tdoa, slot_eff, z.rate, z.rate_valid))
                 tr.last_tdoa = (tr.cycle_id, tdoa, slot_eff)
-                if tr.tdoa_win.push(tdoa):
+                _ep = self._epoch_ms(now_ms, tr, z)
+                if tr.tdoa_win.push(tdoa, _ep):
                     tr.tdoa_valid = True
         return b
 
     # -- housekeeping ----------------------------------------------------
+    @staticmethod
+    def _epoch_ms(now_ms, tr, z):
+        """The grid instant of the round a sample belongs to (P1-3).
+
+        The slot was taken off the arrival instant (that is what `toa_eq`
+        is), so what is left is the instant of the round on the grid --
+        the same instant for every anchor of that round, which is what
+        makes the epochs of two anchors comparable.
+
+        Without it the window cannot tell a drift of ten DTU per round
+        from a drift of ten DTU per sample: a missed round or a rejected
+        sample makes the window span more rounds than it has samples,
+        and the velocity that moves the reported position forward is
+        fitted from exactly that number.
+        """
+        e = (float(now_ms)
+             - (DL_SLOT_DTU_US / 1000.0) * float(z.rate) * float(tr.slot))
+        return int(e + 0.5) if e > 0.0 else 0
+
     def evict_stale(self, now_ms):
         for tr in self.trackers.values():
             if not tr.is_active:
@@ -607,9 +627,11 @@ class SimTag(object):
         # robot at 250 cm/s is therefore reported 44 cm behind where it
         # really is -- a systematic lag that grows with the speed.
         #
-        # The window carries the drift of each TDOA series (`inc`), and the
-        # drift of a difference of paths is a linear equation in the
-        # velocity of the tag:
+        # The window carries the drift of each TDOA series as a RATE in
+        # cm/s (P1-3: the samples are not one per round -- a round can be
+        # missed and a sample can be rejected -- so the drift is divided by
+        # the time that really passed), and the drift of a difference of
+        # paths is a linear equation in the velocity of the tag:
         #
         #     d(TDOA_k)/dt = (û_k − û_ref) · v
         #
@@ -617,6 +639,10 @@ class SimTag(object):
         # fitted (motion.py) and the position is moved forward:
         #
         #     p_report = p_solve + v · age
+        #
+        # The age is the REAL distance between the epoch of the measurement
+        # and now -- so it also contains the time between the newest sample
+        # and the report (P1-5).
         #
         # The HEIGHT is not moved: the vertical velocity is not observable
         # from a network whose anchors hang at similar heights, and a wrong
@@ -638,18 +664,31 @@ class SimTag(object):
             mv = motion.estimate([a.x_cm for a in anchors],
                                  [a.y_cm for a in anchors],
                                  [a.z_cm for a in anchors],
-                                 [t.tdoa_win.inc for t in anch_trk],
-                                 [t.tdoa_win.sigma_cm for t in anch_trk],
+                                 [t.tdoa_win.drift_cms for t in anch_trk],
+                                 [t.tdoa_win.drift_sig_cms for t in anch_trk],
                                  [t.tdoa_win.n for t in anch_trk],
                                  res["x_cm"], res["y_cm"], res["z_cm"])
             if mv is not None:
-                age_sum = 0.0
+                # The age is ONE value (P1-4/P1-5): the epoch of the window
+                # with the MOST samples; among equally long windows, the
+                # FRESHEST one -- the common epoch every anchor's TDOA is
+                # brought to (P1-4), so it is the one the compensation is
+                # measured from.
+                ep_use = 0.0
+                n_best = 0
                 age_n = 0
                 for k in range(1, len(anch_trk)):
-                    age_sum += motion.age_ms(anch_trk[k].tdoa_win.n)
+                    w = anch_trk[k].tdoa_win
+                    if w.n < 1:
+                        continue
+                    if w.n > n_best:
+                        n_best = w.n
+                        ep_use = w.epoch_ms
+                    elif w.n == n_best and w.epoch_ms > ep_use:
+                        ep_use = w.epoch_ms
                     age_n += 1
                 if age_n > 0:
-                    age = age_sum / float(age_n)
+                    age = motion.age_since(ep_use, now_ms)
                     res["x_cm"] += mv["vx_cm_s"] * age / 1000.0
                     res["y_cm"] += mv["vy_cm_s"] * age / 1000.0
                     info["vx_cm_s"] = mv["vx_cm_s"]

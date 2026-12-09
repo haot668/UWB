@@ -267,10 +267,10 @@ def _r_win_gate():
         return False, "C 里找不到 DL_TDOA_INC_ADAPT_K（漂移自适应系数）"
 
     w = sysmodel.TdoaWindow()
-    for x in (1000, 1010, 1020):
-        w.push(x)
+    for i, x in enumerate((1000, 1010, 1020)):
+        w.push(x, i * 50)
     inc_before = w.inc
-    accepted = w.push(1020 + 10000)      # 跳变 10000 DTU，门限一定拒绝
+    accepted = w.push(1020 + 10000, 150)   # 跳变 10000 DTU，门限一定拒绝
     if accepted:
         return False, "3σ 门限没有拒绝跳变样本（固件里是会拒绝的）"
     if w.inc == inc_before:
@@ -283,7 +283,7 @@ def _r_win_gate():
 
     # 连拒到上限之后，门限必须放弃：样本强制收进窗口，窗口不再冻结
     n_before = w.n
-    accepted2 = w.push(12000)
+    accepted2 = w.push(12000, 200)
     if not accepted2:
         return False, ("连续拒绝 %d 次之后样本还是被挡住了；固件里到了上限"
                        "就把样本收进窗口（门限不能锁死）"
@@ -302,8 +302,8 @@ def _r_win_gate():
 def _r_win_arithmetic():
     """窗口的均值 / 漂移 / 噪声公式。"""
     w = sysmodel.TdoaWindow()
-    for x in (100, 110, 125, 130):
-        w.push(x)
+    for i, x in enumerate((100, 110, 125, 130)):
+        w.push(x, i * 50)
     if w.mean != 116:
         return False, "窗口均值 = %d，C 的公式给出 116" % w.mean
     if w.inc != 10:
@@ -313,6 +313,46 @@ def _r_win_arithmetic():
         return False, "窗口噪声 = %.4f cm，C 的公式给出 %.4f cm" % (w.sigma_cm, want)
     return True, ("窗口均值 116 / 漂移 10 / 噪声 %.4f cm —— 与 C 的"
                   "var(x)=var(d)/2 一致" % w.sigma_cm)
+
+
+def _r_win_timestamps():
+    """P1-3：窗口必须带时间戳，漂移必须按真实时间归一化。
+
+    旧口径（"每轮多少 DTU"）在丢轮的时候是错的：窗口里少了两个样本，
+    跨过的轮数比样本数多，速度会按错误的比例把位置往前推。旧口径在
+    这个用例下必须**失败**（防回退）。
+    """
+    if not _has(WINDOW_C, r"drift_cms"):
+        return False, "C 里找不到漂移率 drift_cms"
+    if not _has(WINDOW_C, r"ts\["):
+        return False, "C 里找不到窗口的时间戳数组 ts[]"
+    if not _has(WINDOW_C, r"epoch_ms"):
+        return False, "C 里找不到窗口的历元 epoch_ms"
+
+    # 真实速度 100 DTU/轮，中间丢两轮
+    ts = [0, 50, 100, 200, 250, 300, 350, 400]
+    w = sysmodel.TdoaWindow()
+    for t in ts:
+        w.push(1000 + (t // 50) * 10, t)
+    drift_true = 10.0 * proto.CM_PER_DTU_F / 0.05      # cm/s
+    if abs(w.drift_cms - drift_true) > 0.05 * drift_true:
+        return False, ("窗口漂移率 = %.2f cm/s，真值 %.2f cm/s（误差 > 5%%）"
+                       % (w.drift_cms, drift_true))
+    # 旧口径：把"每样本多少 DTU"当成"每轮多少 DTU"（窗口里的样本数被
+    # 当成了跨过的轮数）
+    start = (w.head + w.N - w.n) % w.N
+    last = (w.head - 1) % w.N
+    old_per_sample = (w.hist[last] - w.hist[start]) / float(w.n - 1)
+    drift_old = old_per_sample * proto.CM_PER_DTU_F / 0.05
+    if abs(drift_old - drift_true) <= 0.05 * drift_true:
+        return False, ("旧口径在这个用例下也过了（%.2f cm/s）；它必须失败，"
+                       "否则防回退的用例是假的" % drift_old)
+    # 历元：窗口均值的历元 = 样本历元的平均
+    want_epoch = sum(ts) / float(len(ts))
+    if abs(w.epoch_ms - want_epoch) > 0.01:
+        return False, ("窗口历元 = %.2f ms，真值 %.2f ms" % (w.epoch_ms, want_epoch))
+    return True, ("窗口带时间戳：丢两轮之后漂移率仍是 %.2f cm/s（真值 %.2f），"
+                  "旧口径给出 %.2f（必须失败）" % (w.drift_cms, drift_true, drift_old))
 
 
 def _r_win_weight():
@@ -337,7 +377,7 @@ def _r_win_overflow():
     if not _has(WINDOW_C, r"1073741824"):
         return False, "C 里找不到 int32 溢出保护"
     w = sysmodel.TdoaWindow()
-    if w.push(1073741825):
+    if w.push(1073741825, 0):
         return False, "超大样本被收进了窗口"
     if w.rej != 1:
         return False, "超大样本没有被计入 rej（rej=%d）" % w.rej
@@ -426,7 +466,8 @@ def _r_motion_compensation():
 
     解算器拿到的是 8 个样本的**均值**，描述的是 175 ms 之前的标签；走得
     越快，这个滞后越大（250 cm/s 就是 44 cm）。窗口里带着每条 TDOA 序列
-    的漂移（`inc`），而"路径差之差"的漂移就是速度的一条线性方程：
+    的漂移率（P1-3：cm/s，按真实时间归一化），而"路径差之差"的漂移就是
+    速度的一条线性方程：
 
         d(TDOA_k)/dt = (û_k − û_ref) · v
 
@@ -468,12 +509,16 @@ def _r_motion_compensation():
     ax = [a[0] for a in net]
     ay = [a[1] for a in net]
     az = [a[2] for a in net]
-    sig = [5.0] * 5
+    sig = [5.0] * 5          # the noise of a drift, cm/s
     wn = [8] * 5
 
+    def dtu2cms(d):
+        """DTU per round -> cm/s"""
+        return d * solver.CM_PER_DTU / (motion.ROUND_MS / 1000.0)
+
     def drifts(scale):
-        """the exact drift of every TDOA series, in DTU per round"""
-        out = [0]
+        """the exact drift of every TDOA series, in cm/s"""
+        out = [0.0]
         for k in range(1, 5):
             dxr, dyr, dzr = tx - ax[0], ty - ay[0], tz - az[0]
             dxk, dyk, dzk = tx - ax[k], ty - ay[k], tz - az[k]
@@ -484,8 +529,7 @@ def _r_motion_compensation():
             if lk > 1.0:
                 dxk, dyk = dxk / lk, dyk / lk
             g = (dxk - dxr) * vx + (dyk - dyr) * vy
-            out.append(int(g * (motion.ROUND_MS / 1000.0) / solver.CM_PER_DTU
-                           * scale))
+            out.append(g * scale)
         return out
 
     mv = motion.estimate(ax, ay, az, drifts(1.0), sig, wn, tx, ty, tz)
@@ -512,7 +556,7 @@ def _r_motion_compensation():
     # a speed no robot reaches: REFUSED, not scaled down
     absurd = drifts(1.0)
     for k in range(1, 5):
-        absurd[k] = 4000
+        absurd[k] = 4000.0
     out = {}
     if motion.estimate(ax, ay, az, absurd, sig, wn, tx, ty, tz, out) is not None:
         return False, "Python 端在荒谬的速度上给出了速度（应拒绝）"
@@ -523,15 +567,15 @@ def _r_motion_compensation():
 
     # a residual the model cannot explain
     bad = drifts(1.0)
-    bad[1] += 11
-    bad[2] -= 11
+    bad[1] += dtu2cms(16)
+    bad[2] -= dtu2cms(16)
     out = {}
     if motion.estimate(ax, ay, az, bad, sig, wn, tx, ty, tz, out) is not None:
         return False, "Python 端在残差超限时给出了速度（应拒绝）"
 
     # a geometry that cannot tell the two components apart
     if motion.estimate([0.0, 100.0, 200.0, 300.0], [0.0] * 4, [0.0] * 4,
-                       [40] * 4, [5.0] * 4, [8] * 4,
+                       [dtu2cms(40)] * 4, [5.0] * 4, [8] * 4,
                        150.0, 0.0, 60.0) is not None:
         return False, "Python 端在一维几何上给出了速度（应拒绝）"
 
@@ -539,7 +583,7 @@ def _r_motion_compensation():
     nsig = [5.0] * 5
     nsig[4] = 40.0
     noisy = drifts(1.0)
-    noisy[4] += 43
+    noisy[4] += dtu2cms(43)
     mv = motion.estimate(ax, ay, az, noisy, nsig, wn, tx, ty, tz)
     if mv is None:
         return False, ("Python 端被一个噪声锚点一票否决了"
@@ -547,9 +591,12 @@ def _r_motion_compensation():
     if mv["resid_cm_s"] >= motion.MAX_RESID_CMS:
         return False, "Python 端的加权残差超限"
 
-    if abs(motion.age_ms(8) - 175.0) > 0.01:
-        return False, "窗口中点的滞后不是 175 ms"
-    return True, ("速度由窗口漂移拟合、外推到 175 ms，静止/样本不足/超速/"
+    # the age is the distance between the epoch of the measurement and now
+    if abs(motion.age_since(1000.0, 1175.0) - 175.0) > 0.01:
+        return False, "历元 1000 ms、现在 1175 ms 的滞后不是 175 ms"
+    if motion.age_since(1000.0, 900.0) != 0.0:
+        return False, "历元比现在还晚时滞后不是 0"
+    return True, ("速度由窗口漂移率拟合、外推到真实的滞后，静止/样本不足/超速/"
                   "残差超限时拒绝（显著门限 %.0f 倍）" % motion.SIG_K)
 
 
@@ -568,6 +615,7 @@ RULES = (
     ("solver", "冷启动信任域与上限一致", _r_cold_start),
     ("window", "3σ 门限不会锁死", _r_win_gate),
     ("window", "窗口均值/漂移/噪声", _r_win_arithmetic),
+    ("window", "窗口带时间戳、漂移按真实时间归一化", _r_win_timestamps),
     ("window", "权重上下限截断", _r_win_weight),
     ("window", "int32 溢出保护", _r_win_overflow),
     ("motion", "运动补偿与固件一致", _r_motion_compensation),

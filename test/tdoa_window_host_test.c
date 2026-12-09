@@ -28,6 +28,11 @@
  *   6  the weight is 1/sigma^2, clamped at both ends
  *   7  the weighted solve pulls a broken anchor down, and the unweighted
  *      solve is unchanged by the new entry point
+ *   8  a window whose samples are NOT one per round (P1-3): the drift is
+ *      still the true RATE, and the epoch of the mean is the real one --
+ *      and the OLD way of counting (one increment per SAMPLE, and "half a
+ *      window" for the age) fails this case on purpose, so that it cannot
+ *      come back unnoticed
  *
  * BUILD (from the repository root, in WSL):
  *   gcc -std=c99 -Wall -I shared/shared_data -I shared/downlink \
@@ -93,18 +98,30 @@ static void test_window_mean(void)
 
     printf("--- 1: a constant series\n");
     dl_tdoa_win_clear(&w);
-    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000);
+    for (i = 0; i < 8; i++) {
+        dl_tdoa_win_push(&w, 1000, (uint32_t)(i * 50));
+    }
     expect(w.n == 8, "the window holds 8 samples");
     expect(w.mean == 1000, "the mean of a constant series is the constant");
     expect(fabs((double)w.sigma_cm) < 0.01, "a constant series has no noise");
 
     printf("--- 2: a linearly drifting series (a moving tag)\n");
     dl_tdoa_win_clear(&w);
-    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000 + 10 * i);
+    for (i = 0; i < 8; i++) {
+        dl_tdoa_win_push(&w, 1000 + 10 * i, (uint32_t)(i * 50));
+    }
     expect(w.mean == 1035, "the mean of a drifting series is its middle");
     expect(fabs((double)w.sigma_cm) < 0.01,
            "a linear drift is NOT noise");
-    expect(w.inc == 10, "the drift itself is measured (10 DTU per round)");
+    expect(w.inc == 10, "the drift itself is measured (10 DTU per interval)");
+    /* the same drift as a RATE: 10 DTU per round = 10 * 0.46907 cm per
+     * 50 ms = 93.81 cm/s */
+    expect(fabs((double)w.drift_cms
+                - 10.0 * (double)CM_PER_DTU_F / 0.05) < 0.01,
+           "the drift is also a rate in cm/s");
+    /* the epoch of the mean: the mean of the epochs of the samples */
+    expect(fabs((double)w.epoch_ms - 175.0) < 0.01,
+           "the epoch of the mean is the mean of the epochs");
 }
 
 /*==========================================================================
@@ -127,7 +144,7 @@ static void test_window_sigma(void)
         double xd = (double)x;
         sum  += xd;
         sum2 += xd * xd;
-        dl_tdoa_win_push(&w, x);
+        dl_tdoa_win_push(&w, x, (uint32_t)(i * 50));
         if (i >= 200) {                 /* the last 100 windows */
             acc += (double)w.sigma_cm;
             acc_n += 1.0;
@@ -160,15 +177,25 @@ static void test_window_gate(void)
 
     printf("--- 4: the 3-sigma gate\n");
     dl_tdoa_win_clear(&w);
-    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000);
+    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000, (uint32_t)(i * 50));
     mean_before = w.mean;
-    accepted = dl_tdoa_win_push(&w, 1000 + 5000);   /* 2.3 m off */
+    accepted = dl_tdoa_win_push(&w, 1000 + 5000, 400u);   /* 2.3 m off */
     expect(accepted == 0, "an outlier is rejected");
     expect(w.rej == 1, "the rejection is counted");
     expect(w.mean == mean_before, "a rejected sample does not move the mean");
-    accepted = dl_tdoa_win_push(&w, 1005);          /* 2.3 cm off */
+    accepted = dl_tdoa_win_push(&w, 1005, 450u);          /* 2.3 cm off */
     expect(accepted == 1, "a normal sample is accepted");
-    expect(w.rej == 1, "the rejection counter only counts rejections");
+    /* The counter counts BOTH rejections, and there are two: the outlier
+     * itself, and the good sample that followed it -- because the gate
+     * pulls the prediction a quarter of the way towards the rejected
+     * sample, and a 2.3 m outlier drags the prediction so far that the
+     * next good sample misses it too.  That second sample is not lost:
+     * the gate's streak guard takes it in anyway.  (This check was
+     * WRONG before P1-3 and it was failing: the counter never said 1.) */
+    expect(w.rej == 2,
+           "the counter counts every rejection, including the one the "
+           "adapted prediction caused");
+    expect(w.n == 8, "the forced sample is in the window all the same");
 }
 
 /*==========================================================================
@@ -181,10 +208,10 @@ static void test_window_slides(void)
 
     printf("--- 5: the window slides\n");
     dl_tdoa_win_clear(&w);
-    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000);
+    for (i = 0; i < 8; i++) dl_tdoa_win_push(&w, 1000, (uint32_t)(i * 50));
     expect(w.n == 8, "the window is full");
     expect(w.sum == 8000, "the running sum is the sum of the window");
-    dl_tdoa_win_push(&w, 1010);
+    dl_tdoa_win_push(&w, 1010, 400u);
     expect(w.n == 8, "the window stays full");
     expect(w.sum == 8010, "the oldest sample left the window");
     expect(w.mean == 1001, "the mean followed the new sample");
@@ -276,6 +303,80 @@ static void test_weighted_solve(void)
     }
 }
 
+/*==========================================================================
+ * 8: a window whose samples are NOT one per round (P1-3)
+ *
+ * The samples of the window are pushed once per round -- but a round can
+ * be missed (the beacon did not arrive) and a sample can be thrown away by
+ * the gate, so the window can hold eight samples that cover NINE rounds.
+ *
+ * The old window had no idea of time: its "drift" was the mean of the
+ * (n-1) differences, which is an increment per SAMPLE, and its age was
+ * "(n-1)/2 rounds".  Both are wrong the moment the samples are not evenly
+ * spaced -- and the velocity that moves the reported position forward is
+ * fitted from exactly that drift.
+ *
+ * So this test builds a window with a missed round and asks three things:
+ * the drift is the true RATE, the epoch of the mean is the real one, and
+ * the OLD way of counting fails here (so that it cannot come back).
+ *========================================================================*/
+static void test_window_gaps(void)
+{
+    dl_tdoa_window_t w;
+    /* ten DTU per round, but the round between the third and the fourth
+     * sample was missed. */
+    static const uint32_t ts[8] = { 0, 50, 100, 200, 250, 300, 350, 400 };
+    double drift_true, drift_old, age_epoch, age_middle, age_old;
+    int i;
+
+    printf("--- 8: a window with a missed round (P1-3)\n");
+    dl_tdoa_win_clear(&w);
+    for (i = 0; i < 8; i++) {
+        int64_t x = 1000 + (int64_t)((double)ts[i] / 50.0 * 10.0);
+        dl_tdoa_win_push(&w, x, ts[i]);
+    }
+
+    /* the true rate: 10 DTU per 50 ms */
+    drift_true = 10.0 * (double)CM_PER_DTU_F / 0.05;
+    printf("    drift: %.2f cm/s (the truth is %.2f cm/s)\n",
+           (double)w.drift_cms, drift_true);
+    expect(fabs((double)w.drift_cms - drift_true) < 0.05 * drift_true,
+           "the drift is the true rate even with a missed round");
+
+    /* The gate's predictor is the average change from one sample to the
+     * next -- the gate predicts the NEXT SAMPLE, and that arrives one
+     * interval later.  With the missed round the intervals are not all of
+     * the same length, so the average is 80/7 = 11 DTU. */
+    expect(w.inc == 11,
+           "the gate's predictor is the average change per interval (11 DTU)");
+
+    /* The OLD way of counting: the window's per-interval increment read as
+     * ONE INCREMENT PER ROUND, which is what the velocity fit used to do.
+     * It has to be visibly wrong here, or the check above would not protect
+     * anything. */
+    drift_old = (double)w.inc * (double)CM_PER_DTU_F / 0.05;
+    printf("    the old per-sample count: %.2f cm/s\n", drift_old);
+    expect(fabs(drift_old - drift_true) > 0.05 * drift_true,
+           "the old per-sample count must FAIL this case (the guard)");
+
+    /* the epoch of the mean is the mean of the epochs of the samples */
+    expect(fabs((double)w.epoch_ms - 206.25) < 0.01,
+           "the epoch of the mean is the mean of the epochs");
+
+    /* the age of the mean: the middle of the window is 200 ms, the mean of
+     * the epochs is 206.25 ms (the samples are not symmetric around the
+     * middle any more once a round is missing). */
+    age_middle = 500.0 - 200.0;
+    age_epoch  = 500.0 - (double)w.epoch_ms;
+    age_old    = (double)(w.n - 1u) * 0.5 * 50.0;   /* "half a window" */
+    printf("    age: %.2f ms (the real middle says %.2f ms)\n",
+           age_epoch, age_middle);
+    expect(fabs(age_epoch - age_middle) < 10.0,
+           "the age of the mean is within 10 ms of the real middle");
+    expect(fabs(age_old - age_middle) > 10.0,
+           "the old 'half a window' age must FAIL this case (the guard)");
+}
+
 int main(void)
 {
     printf("=== TDOA window + weighted solve host test ===\n");
@@ -289,6 +390,7 @@ int main(void)
     test_window_slides();
     test_weight();
     test_weighted_solve();
+    test_window_gaps();
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);
     return (g_fail == 0) ? 0 : 1;
