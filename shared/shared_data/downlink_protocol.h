@@ -965,10 +965,24 @@ typedef char dl_zone_role_polarity_check[
  *   [22]    uint8 zone_id (M2: the zone this fix was solved in,
  *                          DL_ZONE_ID_NONE = no valid zone)
  *   [23]    uint8 flags2  (see DL_POS2_FLAG_* below — the MOTION flags)
- *   [24-25] int16 vx_cm_s (P2-4: the velocity of the tag, cm/s)
+ *   [24-25] int16 vx_cm_s (P2-4: the velocity of the tag, cm/s.
+ *                          P2-8: when DL_POS2_FLAG_VEL_VALID is NOT set
+ *                          this field carries the MAGNITUDE the refused
+ *                          fit claimed instead -- "the fit said 30000
+ *                          cm/s" -- and [26-27] is then 0.  The direction
+ *                          of a refused fit is the direction of noise and
+ *                          is not published.)
  *   [26-27] int16 vy_cm_s
- *   [28-29] uint16 age_ms (P2-4: how far the position was carried forward,
- *                          in milliseconds)
+ *   [28-29] uint16 age_ms (P2-4/P2-7: the age of the MEASUREMENT the
+ *                          fix was solved from, in milliseconds -- NOT
+ *                          "how far the position was carried".  The
+ *                          position is carried by the velocity times this
+ *                          age, and it is carried only when the velocity
+ *                          fit was accepted; whether it was carried is
+ *                          what DL_POS2_FLAG_EXTRAPOLATED says.  The age
+ *                          itself is reported on every frame, so a
+ *                          consumer can tell how old a fix is even when
+ *                          the tag did not move it.)
  *   [30-31] pad 0xCC 0xDD (DW3210 RX corruption)
  *
  * THE QUALITY SCALE
@@ -1047,6 +1061,22 @@ typedef char dl_zone_role_polarity_check[
  * frame inside the guard window.
  *==========================================================================*/
 #define DL_POS_REPORT_LEN          32u
+/* The header of the position report: [0-1] type, [2] seq, [3-4] source
+ * tag, [5-6] destination, [7-8] source id, [9] FUNC.
+ *
+ * P3-11: EVERY offset below is counted from the FIRST BYTE of the frame.
+ * They have nothing to do with the gateway's own frame header -- the two
+ * headers merely have the same SHAPE (FC[2] SEQ[1] PAN[2] DST[2] SRC[2]
+ * FUNC[1]) and the same length, and the position report borrows the shape
+ * so that the gateway can read it with the same parser.
+ *
+ * That coincidence used to be unprotected: change the length of either
+ * header and every offset below shifts SILENTLY -- no compile error, no
+ * runtime complaint, just a gateway that reads the wrong bytes.  So the
+ * two lengths are compared at COMPILE TIME (see the dl_pos_hdr_len_check
+ * typedef in fusion_tag.c and gateway_cmd.c) and the parity check keeps
+ * comparing them as well. */
+#define DL_POS_HDR_LEN            10u
 /* P2-4: the MOTION part of the report.  The offsets are absolute (from the
  * first byte of the frame), the way DL_POS_ZONE_IDX is. */
 #define DL_POS_FLAGS2_IDX          23u
@@ -1126,6 +1156,51 @@ static inline uint16_t dl_pos_frame_age_ms(const uint8_t *f, uint16_t len)
     }
     return (uint16_t)(f[DL_POS_AGE_MS_IDX] |
                       ((uint16_t)f[DL_POS_AGE_MS_IDX + 1] << 8));
+}
+
+/* P2-6: a float into one of the report's 16-bit fields -- CLAMPED, never
+ * wrapped.
+ *
+ * A plain C cast does NOT saturate: 40000 cm/s becomes -25536 cm/s, a
+ * NEGATIVE speed that the host would use to move the tag BACKWARDS.  The
+ * comment above the assignment used to promise "clamped to what the field
+ * can hold" while the code did not clamp.
+ *
+ * Today the fit's own ceiling (1000 cm/s) keeps the value in range, but
+ * that ceiling is a CONSTANT, not a guarantee: change it and the wrap comes
+ * back.  So the clamp happens where the conversion happens -- and it lives
+ * HERE, in the protocol header, so that the tag, the gateway and the host
+ * test all use ONE definition of it.
+ *
+ * A NaN or an infinity is not a number and has no sign: it becomes 0, the
+ * honest answer ("no velocity", "no position").  The NaN test has to come
+ * FIRST, because every comparison with NaN is false. */
+static inline int16_t dl_pos_i16(float v)
+{
+    if (!(v == v)) {              /* NaN — the only test that is true of it */
+        return (int16_t)0;
+    }
+    if (v > 32767.0f) {
+        return (int16_t)32767;
+    }
+    if (v < -32768.0f) {
+        return (int16_t)-32768;
+    }
+    return (int16_t)v;
+}
+/* The same for an unsigned 16-bit field (the age). */
+static inline uint16_t dl_pos_u16(float v)
+{
+    if (!(v == v)) {              /* NaN */
+        return (uint16_t)0;
+    }
+    if (v > 65535.0f) {
+        return (uint16_t)65535;
+    }
+    if (v < 0.0f) {
+        return (uint16_t)0;
+    }
+    return (uint16_t)v;
 }
 #define TAG_REPORT_DELAY_US       3000u  /* 3.0 ms after the guard start      */
 /* The ALOHA jitter spreads the reports of the tags that share the guard

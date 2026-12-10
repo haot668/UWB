@@ -196,12 +196,18 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
     vy = (saa * sbg - sab * sag) / det
     speed = math.sqrt(vx * vx + vy * vy)
 
+    # P2-8: the MAGNITUDE is recorded before any gate can refuse the fit
+    # (the C does the same).  A refusal says "do not use this velocity",
+    # not "there was no velocity" -- the magnitude is what tells "the tag
+    # is quick" from "the fit fell apart".  The direction of a refused fit
+    # is the direction of noise and stays unpublished.
+    out["speed_cm_s"] = speed
+
     # A speed that no robot on a warehouse floor reaches means that the
     # FIT is wrong, not that the tag is fast: the flag is raised where the
     # speed is known, and the fit is refused at the end.
     if speed > MAX_SPEED_CMS:
         out["overflow"] = True
-        out["speed_cm_s"] = speed
 
     # The residual is WEIGHTED, with the same weights as the fit: a plain
     # sum of squares would let one noisy anchor veto a fit that the quiet
@@ -249,5 +255,5 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
     # by (ceiling x the lag) = 175 cm, towards a place the tag never was.
     # (The refusal itself happens above, with the other gates.)
 
-    out.update({"vx_cm_s": vx, "vy_cm_s": vy, "speed_cm_s": speed})
+    out.update({"vx_cm_s": vx, "vy_cm_s": vy})
     return out

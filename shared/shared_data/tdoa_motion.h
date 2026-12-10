@@ -125,7 +125,13 @@
 typedef struct {
     float   vx_cm_s;      /* the velocity, horizontal                */
     float   vy_cm_s;
-    float   speed_cm_s;   /* its length                              */
+    float   speed_cm_s;   /* its length.  P2-8: this is filled in even
+                           *   when the fit is REFUSED -- it is then the
+                           *   magnitude the fit claimed ("the fit said
+                           *   30000 cm/s"), which is the only way to tell
+                           *   "the tag is quick" from "the fit fell
+                           *   apart".  vx/vy stay 0 on a refusal: the
+                           *   DIRECTION of a refused fit means nothing. */
     float   resid_cm_s;   /* how well the model describes the data   */
     float   sigma_spd;    /* the speed that the noise alone gives    */
     uint8_t n_used;       /* the equations that went into the fit     */
@@ -370,12 +376,26 @@ static int dl_motion_estimate(const float *ax,
     vy = (saa * sbg - sab * sag) / det;
     speed = sqrtf(vx * vx + vy * vy);
 
+    /* P2-8: the MAGNITUDE is recorded before any gate can refuse the fit.
+     *
+     * A refusal says "do not use this velocity" -- it does not say "there
+     * was no velocity".  The magnitude is what tells the two apart: a fit
+     * that was refused for going over the ceiling may have said 1100 cm/s
+     * (a tag that is merely quick) or 30000 cm/s (a fit that fell apart),
+     * and without the number the operator sees "speed capped" and nothing
+     * else.  The same holds for the residual and the significance gates:
+     * "the fit said 400 cm/s and the residual was too big" is a diagnosis,
+     * "0 cm/s" is not.
+     *
+     * Only the magnitude: the DIRECTION of a refused fit is the direction
+     * of noise, and publishing it would invite somebody to use it. */
+    out->speed_cm_s = speed;
+
     /* A speed that no robot on a warehouse floor reaches means that the
      * FIT is wrong, not that the tag is fast.  The flag is raised here,
      * where the speed is known, and the fit is refused at the end. */
     if (speed > DL_MOTION_MAX_SPEED_CMS) {
         out->overflow   = 1;
-        out->speed_cm_s = speed;
     }
 
     /* The residual of the fit: how far the measured drifts are from what
@@ -437,7 +457,6 @@ static int dl_motion_estimate(const float *ax,
 
     out->vx_cm_s    = vx;
     out->vy_cm_s    = vy;
-    out->speed_cm_s = speed;
     out->ok         = 1;
     return 1;
 }

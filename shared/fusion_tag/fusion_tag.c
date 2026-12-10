@@ -37,6 +37,21 @@
 #include "tdoa_motion.h"
 #include "deca_device_api.h"
 
+/* P3-11: the position report's field offsets are ABSOLUTE (counted from
+ * the first byte of the frame), and they are safe because the tag's frame
+ * header and the gateway's frame header have the same LENGTH.  The two
+ * headers mean completely different things -- the position report borrows
+ * the gateway's SHAPE so that one parser can read both -- but a change to
+ * either length would shift every offset SILENTLY.
+ *
+ * So the two lengths are compared HERE, at compile time: change one of
+ * them and the build FAILS instead of shipping a gateway that reads the
+ * wrong bytes.
+ *
+ * armcc5 has no _Static_assert, so the check is a typedef whose array
+ * size is negative when the condition does not hold. */
+typedef char dl_pos_hdr_len_check[(DL_POS_HDR_LEN == GW_HDR_LEN) ? 1 : -1];
+
 #if defined(TEST_FUSION_TAG)
 
 extern void test_run_info(unsigned char *data);
@@ -513,7 +528,13 @@ static uint8_t  s_solve_flags   = 0;
 static uint8_t  s_solve_flags2  = 0;    /* DL_POS2_FLAG_*                  */
 static int16_t  s_solve_vx_cm_s = 0;    /* the velocity, cm/s              */
 static int16_t  s_solve_vy_cm_s = 0;
-static uint16_t s_solve_age_ms  = 0;    /* how far it was carried, ms       */
+/* P2-7: the age of the MEASUREMENT the published fix was solved from, in
+ * ms.  It is NOT "how far the position was carried": the position is
+ * carried by the velocity times this age, and it is carried only when the
+ * velocity fit was accepted (the EXTRAPOLATED flag says whether it was).
+ * The age itself always describes the measurement, so a consumer can tell
+ * how old the fix is even on a frame the tag did not move. */
+static uint16_t s_solve_age_ms  = 0;
 /* The zone the published fix was solved in (M2).  DL_ZONE_ID_NONE means
  * "no valid zone" — the consumer must not draw the position.  M4 replaces
  * this with the real per-bucket solve; until then it says which zone the
@@ -534,6 +555,22 @@ static uint8_t  s_report_seq    = 0;
  * a jump in the radio sequence could not be told apart from the two
  * chains simply disagreeing with each other. */
 static uint8_t  s_report_buf[DL_POS_REPORT_LEN];
+
+/*============================================================================
+ * The conversion into the report's 16-bit fields
+ *
+ * P2-6: the clamp lives in the PROTOCOL HEADER (dl_pos_i16 / dl_pos_u16),
+ * not here: it is a property of the wire format -- every consumer of the
+ * report has to agree on it -- and one definition means the tag, the
+ * gateway and the host test cannot drift apart.
+ *
+ * Why it is needed at all: a float that does not fit an int16 does not
+ * saturate in C -- it is undefined, and in practice it WRAPS: 40000 cm/s
+ * becomes -25536 cm/s, a negative speed that the host would use to move
+ * the tag BACKWARDS.  Today the fit's own ceiling (1000 cm/s) keeps the
+ * value in range, but that ceiling is a CONSTANT, not a guarantee: change
+ * it and the wrap comes back.
+ *==========================================================================*/
 
 /*============================================================================
  * tag_build_pos_report — THE position report, one format for both outputs
@@ -756,8 +793,10 @@ typedef struct {
     int      n_valid;
     /* P2-4: the motion of the tag (see s_solve_flags2). */
     uint8_t  flags2;
-    int16_t  vx_cm_s, vy_cm_s;
-    uint16_t age_ms;
+    int16_t  vx_cm_s, vy_cm_s;   /* the velocity, or -- when VEL_VALID is 0
+                                  * (P2-8) -- the MAGNITUDE the refused fit
+                                  * claimed in vx, with vy = 0 */
+    uint16_t age_ms;             /* the age of the MEASUREMENT (P2-7)    */
 } TagZoneFix;
 
 /*============================================================================
@@ -1517,6 +1556,7 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
      * model does not describe the data -- nothing is moved: a stale
      * position is better than a confidently wrong one. */
     float motion_vx = 0.0f, motion_vy = 0.0f, motion_age_ms = 0.0f;
+    float motion_speed_cm_s = 0.0f;
     uint8_t motion_flags2 = 0;
     {
         float ax[DL_MAX_TRACKED_ANCHORS];
@@ -1554,8 +1594,6 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
              * good frame carries no extra bits. */
             motion_flags2 |= (uint8_t)((mv.reject & 0x07u)
                                        << DL_POS2_FLAG_REJECT_SHIFT);
-            if (fit_ok)
-            {
             /* The age is ONE value (P1-4/P1-5): the epoch of the window
              * with the MOST samples -- the best-conditioned measurement
              * of the frame.  When several windows have the same number of
@@ -1577,9 +1615,33 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (wn[k3] < 1u) continue;
                 age_n++;
             }
-            if (age_n > 0) {
-                float carry_cm;
+            /* P2-7: the age is the age of the MEASUREMENT, and it does not
+             * depend on the velocity fit.
+             *
+             * It used to be computed INSIDE the "the fit was accepted"
+             * branch, so a frame whose fit was refused reported age = 0 --
+             * and the position of that frame is just as old as ever (it
+             * was solved from the same window, it was simply not carried
+             * forward).  A consumer that read age = 0 as "this position is
+             * fresh" was told the opposite of the truth.
+             *
+             * So the age is measured first, on its own, and the fit only
+             * decides whether the position is CARRIED FORWARD by it.  The
+             * field therefore means one thing in every frame: "the age of
+             * the measurement this position was solved from".  Whether the
+             * position was also moved by it is the EXTRAPOLATED flag's
+             * business, not the age's. */
+            if (age_n > 0 && ep_use > 0.0f) {
                 motion_age_ms = dl_motion_age_since(ep_use, HAL_GetTick());
+            }
+            /* P2-8: the MAGNITUDE of the fit, whether it was used or
+             * refused.  It is the only thing that tells "the tag is quick"
+             * from "the fit fell apart" -- see the note on the field in
+             * downlink_protocol.h. */
+            motion_speed_cm_s = mv.speed_cm_s;
+            if (fit_ok && age_n > 0)
+            {
+                float carry_cm;
                 motion_vx = mv.vx_cm_s;
                 motion_vy = mv.vy_cm_s;
                 x_cm += motion_vx * motion_age_ms / 1000.0f;
@@ -1600,7 +1662,6 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 if (carry_cm > DL_POS2_EXTRAP_MIN_CM) {
                     motion_flags2 |= DL_POS2_FLAG_EXTRAPOLATED;
                 }
-            }
             }
         }
     }
@@ -1758,20 +1819,44 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
         out->q = (uint16_t)q;
     }
 
-    out->x_cm    = (int16_t)x_cm;
-    out->y_cm    = (int16_t)y_cm;
-    out->z_cm    = (int16_t)z_cm;
-    out->rms_cm  = (uint16_t)((rms > 0.0f) ? rms : 0.0f);
+    /* P2-6: the conversion into the fields CLAMPS (dl_pos_i16) -- it used to
+     * be a bare cast, which WRAPS when the value does not fit. */
+    out->x_cm    = dl_pos_i16(x_cm);
+    out->y_cm    = dl_pos_i16(y_cm);
+    out->z_cm    = dl_pos_i16(z_cm);
+    out->rms_cm  = dl_pos_u16(rms);
     out->n_valid = n_valid;
     /* P2-4: the motion goes with the position.  The velocity is rounded
-     * to whole cm/s and clamped to what the field can hold (an int16
-     * reaches 32767 cm/s, which no fit gets past: the ceiling of the
-     * fit is 1000 cm/s). */
+     * to whole cm/s and CLAMPED to what the field can hold (an int16
+     * reaches 32767 cm/s; the ceiling of the fit is 1000 cm/s, so today
+     * nothing gets near it -- but the clamp is what makes that a
+     * guarantee instead of a coincidence, see dl_pos_i16). */
     out->flags2      = motion_flags2;
-    out->vx_cm_s     = (int16_t)motion_vx;
-    out->vy_cm_s     = (int16_t)motion_vy;
-    out->age_ms      = (uint16_t)((motion_age_ms > 65535.0f)
-                                    ? 65535.0f : motion_age_ms);
+    /* P2-8: what the velocity field carries depends on ONE flag.
+     *
+     *   VEL_VALID = 1  the frame carries a REAL velocity: vx/vy are the
+     *                  components, and the consumer may use them.
+     *   VEL_VALID = 0  there is no usable velocity, and vx carries the
+     *                  MAGNITUDE the fit claimed (vy is 0).  The fit was
+     *                  refused -- but it did say something ("the tag goes
+     *                  30000 cm/s"), and without this the consumer sees
+     *                  "0 cm/s" and cannot tell "the tag is quick" from
+     *                  "the fit fell apart".  The DIRECTION of a refused
+     *                  fit is the direction of noise and is not published.
+     *
+     * The magnitude is not a velocity: a consumer must not move a tag
+     * with it.  The rule is the flag, and the flag is in the frame. */
+    if (motion_flags2 & DL_POS2_FLAG_VEL_VALID) {
+        out->vx_cm_s     = dl_pos_i16(motion_vx);
+        out->vy_cm_s     = dl_pos_i16(motion_vy);
+    } else {
+        out->vx_cm_s     = dl_pos_i16(motion_speed_cm_s);
+        out->vy_cm_s     = 0;
+    }
+    /* P2-7: the age of the MEASUREMENT the position was solved from -- it
+     * is reported whether or not the position was carried forward by it
+     * (the EXTRAPOLATED flag says that). */
+    out->age_ms      = dl_pos_u16(motion_age_ms);
 
     /* The flags say what the numbers mean.  Z_VALID is the honest answer
      * to "was the height measured, or is it just the plane of the
@@ -2066,7 +2151,7 @@ static void tag_report_publish(void)
     tag_build_pos_report(s_report_buf);
 
 #if TAG_DEBUG_OUTPUT
-    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>,EX=<0|1>,V=<vx>/<vy>,A=<ms>,SC=<0|1>,RJ=<0..4>,FV=<format>
+    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>,EX=<0|1>,V=<vx>/<vy> (or -/- when there is no usable velocity),SP=<cm/s>,A=<ms>,SC=<0|1>,RJ=<0..4>,FV=<format>
      *
      * Q is the SCORE (bigger is better), R is the residual in metres, ZV
      * says whether the height was measured at all and M says whether the
@@ -2146,11 +2231,18 @@ static void tag_report_publish(void)
          * CARRIED FORWARD to the present (the solution of an older window
          * plus the fitted velocity times the age) -- it is not a
          * measurement of where the tag is right now.  "V=" is the velocity
-         * in cm/s and "A=" the age in ms that was carried.  "SC=1" means a
+         * in cm/s and "A=" the age in ms of the measurement the fix was
+         * solved from (P2-7: the age of the measurement, not of the carry
+         * -- the EXTRAPOLATED flag says whether it was carried).
+         * "SC=1" means a
          * velocity fit was refused because it said the tag goes faster than
          * a robot can; "RJ=" says WHY a fit was refused at all (P3-12):
          * 0 = it was used, 1 = the geometry, 2 = the residual, 3 = the
-         * velocity was not significant, 4 = over the speed ceiling. */
+         * velocity was not significant, 4 = over the speed ceiling.
+         * "SP=" (P2-8) is the MAGNITUDE the fit claimed, in cm/s -- it is
+         * printed even when the fit was refused, because that number is
+         * what tells "the tag is quick" from "the fit fell apart".  When
+         * the fit was used it is the length of V=, so the two agree. */
         {
             uint8_t fl2 = s_report_buf[DL_POS_FLAGS2_IDX];
             int16_t vx = (int16_t)(uint16_t)(s_report_buf[DL_POS_VX_IDX] |
@@ -2159,10 +2251,29 @@ static void tag_report_publish(void)
                                 ((uint16_t)s_report_buf[DL_POS_VY_IDX + 1] << 8));
             uint16_t age = (uint16_t)(s_report_buf[DL_POS_AGE_MS_IDX] |
                                 ((uint16_t)s_report_buf[DL_POS_AGE_MS_IDX + 1] << 8));
+            int32_t spd;
             out[pos++] = ','; out[pos++] = 'E'; out[pos++] = 'X'; out[pos++] = '=';
             out[pos++] = (fl2 & DL_POS2_FLAG_EXTRAPOLATED) ? '1' : '0';
             out[pos++] = ','; out[pos++] = 'V'; out[pos++] = '=';
-            p = sprintf(tmp, "%d/%d", (int)vx, (int)vy);
+            if (fl2 & DL_POS2_FLAG_VEL_VALID) {
+                p = sprintf(tmp, "%d/%d", (int)vx, (int)vy);
+            } else {
+                /* No usable velocity: V= is empty rather than a number
+                 * that is not a velocity.  The magnitude is in SP=. */
+                p = sprintf(tmp, "-/-");
+            }
+            for (k = 0; k < p; k++) out[pos++] = tmp[k];
+            /* P2-8: the magnitude of the fit, used or refused. */
+            if (fl2 & DL_POS2_FLAG_VEL_VALID) {
+                /* the fit was used: the magnitude is the length of V= */
+                float fx = (float)vx;
+                float fy = (float)vy;
+                spd = (int32_t)sqrtf(fx * fx + fy * fy);
+            } else {
+                spd = (int32_t)vx;      /* vx IS the magnitude here */
+            }
+            out[pos++] = ','; out[pos++] = 'S'; out[pos++] = 'P'; out[pos++] = '=';
+            p = sprintf(tmp, "%d", (int)spd);
             for (k = 0; k < p; k++) out[pos++] = tmp[k];
             out[pos++] = ','; out[pos++] = 'A'; out[pos++] = '=';
             p = sprintf(tmp, "%u", (unsigned)age);

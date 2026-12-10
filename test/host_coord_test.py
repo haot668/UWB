@@ -673,6 +673,58 @@ check("F an unknown format is refused",
 check("F an unknown format is counted",
       d.get("pos_format_bad") == 1, f"got {d.get('pos_format_bad')}")
 
+# ── G: the MAGNITUDE of a refused fit, and the jump guard (P2-8 / P2-9) ────
+#
+# P2-8: what the velocity field carries depends on ONE flag.  With
+# VEL_VALID the field is a real velocity; without it, it is the MAGNITUDE
+# the refused fit claimed -- because "the tag is quick" and "the fit fell
+# apart" look identical if the number is thrown away.
+#
+# P2-9: the jump guard knows the tag's speed only as a fixed 3 m/s, while
+# the frame carries the tag's REAL speed and the age of its measurement.
+# A frame that was carried forward describes the position at the epoch of
+# its measurement, so two frames of the same tag can differ by the carry
+# as well as by the walk.  The guard has to keep those frames -- and it
+# still has to catch the jumps the tag's own numbers do NOT explain.
+
+
+def _pos_full(uid, x, y, q, flags2, vx=0, vy=0, age=0, seq=1, pv=1):
+    return ["+POS", uid, str(x), str(y), "0.0", str(q),
+            "1", "10", str(seq), "255",
+            str(flags2), str(vx), str(vy), str(age), str(pv)]
+
+
+# a refused fit: no usable velocity, but the magnitude it claimed is there
+H.S.devices = {"T700": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_full("T700", 5.0, 5.0, 800, 0x00, vx=30000, vy=0, age=0))
+d = H.S.devices["T700"]
+check("G a refused fit still reports the magnitude it claimed",
+      d.get("fit_speed_cm_s") == 30000, f"got {d.get('fit_speed_cm_s')}")
+check("G a refused fit carries no velocity",
+      d.get("vel_valid") is False, f"got {d.get('vel_valid')}")
+
+# a real fit: the magnitude is the length of the velocity
+H.S.devices = {"T701": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_full("T701", 5.0, 5.0, 800, 0x04, vx=300, vy=400, age=0))
+d = H.S.devices["T701"]
+check("G a real fit reports the length of its velocity",
+      d.get("fit_speed_cm_s") == 500, f"got {d.get('fit_speed_cm_s')}")
+
+# a jump of 1 m in 50 ms at 1 m/s, carried forward over 900 ms: the tag's
+# own numbers explain the whole jump, so the guard must keep it
+H.S.devices = {"T702": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_full("T702", 1.0, 0.0, 2, 0x04, vx=100, vy=0, age=900))
+d = H.S.devices["T702"]
+check("G a jump the tag's own numbers explain is kept",
+      d.get("dropped", 0) == 0, f"got dropped={d.get('dropped')}")
+
+# the same jump WITHOUT a velocity: nothing explains it -- it is a glitch
+H.S.devices = {"T703": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_full("T703", 1.0, 0.0, 2, 0x00, vx=0, vy=0, age=0))
+d = H.S.devices["T703"]
+check("G a jump the tag's numbers do NOT explain is dropped",
+      d.get("dropped", 0) == 1, f"got dropped={d.get('dropped')}")
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")

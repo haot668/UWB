@@ -497,7 +497,7 @@ class Sim(object):
                       # P2-4: the MOTION of the tag (the flags the tag
                       # publishes, and the numbers behind them).
                       "extrap", "speed_capped", "vx_cm_s", "vy_cm_s",
-                      "motion_age_ms", "vel_valid", "reject"):
+                      "motion_age_ms", "vel_valid", "reject", "speed_cm_s"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}
@@ -530,6 +530,11 @@ class Sim(object):
                          extrap=_extrap, vel_valid=_vel_valid,
                          vx_cm_s=(info.get("vx_cm_s") or 0.0),
                          vy_cm_s=(info.get("vy_cm_s") or 0.0),
+                         # P2-9: the age of the measurement the fix was
+                         # solved from -- the guard needs it, because an
+                         # extrapolated frame describes the position at
+                         # its measurement epoch, not at "now".
+                         age_ms=(info.get("motion_age_ms") or 0.0),
                          zone_switched=_zone_switched)
         rec["host_accepted"] = _hres["accepted"]
         rec["host_reason"] = _hres["reason"]

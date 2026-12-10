@@ -37,6 +37,7 @@
 #include <string.h>
 
 #include "downlink_protocol.h"
+#include "gateway_protocol.h"
 #include "tdoa_window.h"
 #include "tdoa_motion.h"
 
@@ -1683,6 +1684,107 @@ int main(void)
 
         printf("    the version rides in flags2 bit7~6: LEGACY=0 / CURRENT=1,"
                " the reserved ones are passed through\n");
+    }
+
+    /* ── case 30: 防御性加固与帧头约定（P2-6 / P2-8 / P3-11） ───────────
+     *
+     * Three things that are easy to break and hard to see:
+     *
+     *   P2-6  the value written into a 16-bit field is CLAMPED, never
+     *         wrapped -- a bare cast turns 40000 cm/s into -25536 cm/s, a
+     *         NEGATIVE speed that the host would use to move the tag
+     *         BACKWARDS.  The clamp lives in the protocol header, so the
+     *         tag, the gateway and this test share ONE definition.
+     *   P2-8  a REFUSED fit still says how fast it wanted to go: the
+     *         magnitude is recorded before any gate can refuse the fit.
+     *         Without it the operator cannot tell "the tag is quick" from
+     *         "the fit fell apart".
+     *   P3-11 the position report rides on the gateway's frame header, and
+     *         every offset in the protocol is counted from the FIRST byte
+     *         of the frame -- so the two headers must have the same length.
+     *         The firmware checks that at compile time; the check below
+     *         fails HERE as well. */
+    {
+        /* P3-11: the compile-time assertion (a length mismatch is a
+         * compile error, not a runtime surprise). */
+        typedef char dl_pos_hdr_len_check_here[(DL_POS_HDR_LEN == GW_HDR_LEN) ? 1 : -1];
+
+        expect(DL_POS_HDR_LEN == 10u,
+               "case 30: the position report's header is 10 bytes");
+        expect(DL_POS_HDR_LEN == GW_HDR_LEN,
+               "case 30: the report's header and the gateway's header have "
+               "the same length");
+
+        /* P2-6: the clamp. */
+        expect(dl_pos_i16(40000.0f) == 32767,
+               "case 30: an int16 is clamped at the top, not wrapped");
+        expect(dl_pos_i16(-40000.0f) == -32768,
+               "case 30: an int16 is clamped at the bottom, not wrapped");
+        expect(dl_pos_i16(1234.0f) == 1234,
+               "case 30: a value that fits is left alone");
+        expect(dl_pos_i16(NAN) == 0,
+               "case 30: a NaN becomes 0");
+        expect(dl_pos_u16(-5.0f) == 0,
+               "case 30: a negative age becomes 0");
+        expect(dl_pos_u16(70000.0f) == 65535,
+               "case 30: an age is clamped at the top");
+        expect(dl_pos_u16(175.0f) == 175,
+               "case 30: an age that fits is left alone");
+        /* the wrap that the clamp prevents -- shown here so that the
+         * difference is a NUMBER and not a claim */
+        expect((int16_t)40000 != (int16_t)dl_pos_i16(40000.0f),
+               "case 30: the bare cast really does wrap (the clamp is not "
+               "a no-op)");
+
+        /* P2-8: a refused fit still reports its magnitude.  A drift that
+         * says "30000 cm/s" is refused by the ceiling, but the number is
+         * recorded -- and the reason says WHY it was refused. */
+        {
+            float ax[5], ay[5], az[5], dr[5], ds[5];
+            uint8_t wn[5];
+            dl_motion_t mv;
+            int k;
+            int ok;
+            float tx = 130.0f, ty = 80.0f, tz = 60.0f;
+
+            for (k = 0; k < 5; k++) {
+                ax[k] = 0.0f;
+                ay[k] = 0.0f;
+                az[k] = 0.0f;
+            }
+            ax[1] = 400.0f; ay[1] = 0.0f;  az[1] = 220.0f;
+            ax[2] = 400.0f; ay[2] = 300.0f; az[2] = 180.0f;
+            ax[3] = 0.0f;  ay[3] = 300.0f; az[3] = 240.0f;
+            ax[4] = 200.0f; ay[4] = 150.0f; az[4] = 200.0f;
+            for (k = 0; k < 5; k++) {
+                ds[k] = DRIFT_SIG_FROM_SIGMA(5.0f, 8u);
+                wn[k] = 8u;
+                dr[k] = 0.0f;
+            }
+            /* a tag that goes 30000 cm/s: the ceiling refuses the fit */
+            for (k = 1; k < 5; k++) {
+                float dxr = tx - ax[0], dyr = ty - ay[0], dzr = tz - az[0];
+                float dxk = tx - ax[k], dyk = ty - ay[k], dzk = tz - az[k];
+                float lr = sqrtf(dxr * dxr + dyr * dyr + dzr * dzr);
+                float lk = sqrtf(dxk * dxk + dyk * dyk + dzk * dzk);
+                if (lr > 1.0f) { dxr /= lr; dyr /= lr; dzr /= lr; }
+                if (lk > 1.0f) { dxk /= lk; dyk /= lk; dzk /= lk; }
+                dr[k] = (dxk - dxr) * 30000.0f + (dyk - dyr) * 0.0f;
+            }
+            ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1,
+                                    &mv, NULL, NULL);
+            printf("    refused fit: ok=%d  speed=%.1f cm/s  reject=%u\n",
+                   ok, (double)mv.speed_cm_s, (unsigned)mv.reject);
+            expect(ok == 0,
+                   "case 30: a fit over the ceiling must be refused");
+            expect(mv.reject == DL_POS2_REJECT_SPEED_CAP,
+                   "case 30: the refusal must say WHY it was refused");
+            expect(mv.speed_cm_s > 1000.0f,
+                   "case 30: a refused fit still reports its magnitude");
+        }
+
+        printf("    the clamp lives in the protocol header; a refused fit "
+               "still reports its magnitude\n");
     }
 
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;

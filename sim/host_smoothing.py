@@ -85,7 +85,7 @@ class HostSmoother(object):
     # ------------------------------------------------------------------ #
     def apply(self, t_s, x_m, y_m, q=1000, no_fix=False, extrap=False,
               vel_valid=False, vx_cm_s=0.0, vy_cm_s=0.0,
-              zone_switched=False):
+              age_ms=0.0, zone_switched=False):
         """喂一帧进去，返回这一帧的**上位机显示坐标**。
 
         返回 dict：x / y（米，上位机显示的值；丢掉时是上一个值）、
@@ -114,6 +114,20 @@ class HostSmoother(object):
         if dt < 0.0:
             dt = 0.0
         jump_max = max(OUTLIER_MIN_M, OUTLIER_SPEED_MPS * dt)
+        # P2-9（与 uwb_host.py 同一处改动）：跳变守卫不能把**最该留下**的
+        # 帧丢掉。门槛只知道"3 m/s"这个固定速度，而帧里带着标签**真实的**
+        # 速度；被外推过的帧描述的是它**测量历元**上的位置，不是此刻的
+        # 位置——所以相邻两帧之差可以大出"走过的路"，还可以大出"外推
+        # 过的距离"（speed × age）。
+        #
+        # 守卫丢掉的恰恰是快速移动时最该看的帧 ⇒ 轨迹上出现空洞。所以
+        # 门槛按标签自己说的数放宽：按真实速度走过的路（dt）+ 外推本身
+        # （speed × age）。标签自己的数**解释不了**的跳变仍然会被丢——
+        # 那才是野值。
+        if vel_valid:
+            v_mps = math.hypot(vx_cm_s, vy_cm_s) * 0.01
+            jump_max += v_mps * dt
+            jump_max += v_mps * (age_ms / 1000.0)
         dist = math.hypot(x_m - self.x, y_m - self.y)
 
         if zone_switched:

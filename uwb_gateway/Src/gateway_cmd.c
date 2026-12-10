@@ -28,6 +28,18 @@
 #include <example_selection.h>
 #include <firmware_version.h>
 
+/* P3-11: the position report's field offsets are ABSOLUTE (counted from
+ * the first byte of the frame).  They are safe because the tag's frame
+ * header and the gateway's frame header have the same LENGTH -- the
+ * position report borrows the gateway's frame SHAPE so that one parser
+ * can read both.  Change either length and every offset would shift
+ * SILENTLY, so the two are compared at compile time here (and in the
+ * tag): change one and the build fails.
+ *
+ * armcc5 has no _Static_assert, so the check is a typedef whose array
+ * size is negative when the condition does not hold. */
+typedef char dl_pos_hdr_len_check[(DL_POS_HDR_LEN == GW_HDR_LEN) ? 1 : -1];
+
 /* Stub implementations live near fusion_gateway() below */
 
 extern void test_run_info(unsigned char *data);

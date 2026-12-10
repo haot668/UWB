@@ -133,8 +133,37 @@
 [跑栅格] Root 占槽 0，8 槽 × 6.25 ms = 50 ms/轮，20 Hz 信标；Child 按表入槽
    │      Root 每轮批量广播 0xE7 TWR_CORR（各子站路径修正）
 [解算]  Tag 每轮解一次（20 Hz）：收信标 → tracker → 槽补偿 TDOA 装配 → Gauss-Newton → 质量分
-[上报]  Tag 在 slot 0 保护窗发 24B 位置帧 0xE3 ──► Gateway ──ASCII "+POS,…"──► Host 渲染
+[上报]  Tag 在 slot 0 保护窗发 32B 位置帧 0xE3 ──► Gateway ──ASCII "+POS,…"──► Host 渲染
 ```
+
+> **位置帧 0xE3 的字节表（32 B，协议头 `DL_POS_REPORT_LEN`；下标从帧的**第 0 字节**数起，
+> 不是从载荷数起）** —— 评审时对帧有争议就查这张表，别猜：
+>
+> | 字节 | 字段 | 说明 |
+> |---|---|---|
+> | `[0-1]` | frame type | `0x41 0x88` |
+> | `[2]` | seq | 每标签递增 |
+> | `[3-4]` | src EUI64 | `0xCA 0xDE` |
+> | `[5-6]` | dst | `0xFFFF` = 广播 |
+> | `[7-8]` | src id | 标签 96 位 UID 的 CRC16 |
+> | `[9]` | FUNC | `0xE3` = 位置报 |
+> | `[10-11]` | `x_cm` | int16 LE，**饱和夹住**（P2-6） |
+> | `[12-13]` | `y_cm` | int16 LE |
+> | `[14-15]` | `z_cm` | int16 LE |
+> | `[16-17]` | quality | uint16，0..1000（越大越好），`65535` = 无解 |
+> | `[18-19]` | fw_version | uint16 |
+> | `[20]` | flags | `DL_POS_FLAG_*`：Z_VALID / SOLVE_VALID / 3D_SOLVED / DEGRADED / 2D_FALLBACK / Z_UNCERTAIN / Z_HELD / Z_REFERENCE |
+> | `[21]` | `rms_mm` | 残差（毫米），`255` = 饱和 |
+> | `[22]` | zone_id | 这个解是**在哪个区**解出来的（`DL_ZONE_NONE` = 无效）—— **只从 ≥26 B 的帧读**（P1-3） |
+> | `[23]` | flags2 | bit0 EXTRAPOLATED / bit1 SPEED_CAPPED / bit2 VEL_VALID / bit3~5 拒绝原因 / **bit7~6 格式版本**（P3）—— **只从满 32 B 的帧读**（P1-3） |
+> | `[24-25]` | `vx` | int16 cm/s；`VEL_VALID=0` 时装**被拒拟合的量级**，`vy` 为 0（P2-8） |
+> | `[26-27]` | `vy` | int16 cm/s |
+> | `[28-29]` | `age_ms` | uint16，**测量**的年龄（P2-7），与拟合无关 |
+> | `[30-31]` | pad | `0xCC 0xDD` 吸收垫 —— **必须最后两字节**（DW3210 会破坏收到的**最后两字节**） |
+>
+> **帧头 `[0-9]` 与网关帧头同形同长**（`DL_POS_HDR_LEN == GW_HDR_LEN` == 10），
+> 这条约定由**编译期断言**钉住（标签与网关各一份）—— 长度不一致就**编译不过**，
+> 而不是**整体移位**、帧**看起来完全正常**（P3-11）。
 
 旁路流程：**降级/保活**（Root 静默 2 s → 2 Hz 降级帧；全网静默 → 1 s 本地保活帧）、**OTA**（`gw_ota.c` SW-ARQ + `AT+OTA_BCAST`）。
 
@@ -181,7 +210,7 @@ L-1 平台/驱动层 decadriver(deca_device) · platform(SPI/port) · Drivers/ST
 ④  求解
     Gauss-Newton，锚点坐标来自帧内坐标，n<5 退化为 2D，多起点（上一解 + 质心）
 ⑤  输出
-    位置帧 0xE3（24B）→ Gateway "+POS,…" → Host 地图
+    位置帧 0xE3（32B，字节表见 §2.2）→ Gateway "+POS,…" → Host 地图
 ```
 
 **四个最常见的误判都出在这条链上**：

@@ -49,6 +49,7 @@ import clkmodel                   # noqa: E402
 # --------------------------------------------------------------------------- #
 C_FILES = (
     "shared/shared_data/downlink_protocol.h",
+    "shared/shared_data/gateway_protocol.h",
     "shared/shared_data/shared_defines.h",
     "shared/shared_data/tdoa_window.h",
     "shared/shared_data/tdoa_motion.h",
@@ -396,6 +397,15 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_POS2_FORMAT_CURRENT", 1),
         ("proto.DL_POS2_FLAG_CONTENT_MASK", proto.DL_POS2_FLAG_CONTENT_MASK,
          "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_CONTENT_MASK", 1),
+        # --- P3-11: the position report's HEADER length ------------------- #
+        # The header the position report rides on and the header the gateway
+        # parses must have the SAME length -- the offsets in the protocol are
+        # counted from the first byte of the frame, so a mismatch would
+        # silently shift every field.
+        ("proto.DL_POS_HDR_LEN", proto.DL_POS_HDR_LEN,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_HDR_LEN", 1),
+        ("proto.GW_HDR_LEN", proto.GW_HDR_LEN,
+         "shared/shared_data/gateway_protocol.h", "GW_HDR_LEN", 1),
 
         # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
         # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.

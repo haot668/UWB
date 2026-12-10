@@ -13,6 +13,7 @@ Mirrors:
 import os
 import re
 import struct
+import math
 
 _HDR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                         "..", "shared", "shared_data")
@@ -39,7 +40,8 @@ def _parse_value(raw):
 
 def _parse_headers():
     consts = {}
-    for fname in ("downlink_protocol.h", "shared_defines.h"):
+    for fname in ("downlink_protocol.h", "shared_defines.h",
+                  "gateway_protocol.h"):
         path = os.path.join(_HDR_DIR, fname)
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
@@ -195,6 +197,15 @@ DL_POS_TAIL_PAD_IDX = _c("DL_POS_TAIL_PAD_IDX", 30)
 #: 24-byte one had its absorber on the zone byte itself, so the zone of
 #: a 23/24-byte frame is one of the two bytes the DW3210 corrupts)
 DL_POS_MIN_ZONE_LEN = _c("DL_POS_MIN_ZONE_LEN", 26)
+#: P3-11: the length of the position report's HEADER -- the bytes before
+#: the payload starts.  Every offset in the protocol is counted from the
+#: FIRST byte of the frame; the tag's header and the gateway's header have
+#: the same shape and the same length, and the firmware checks that at
+#: compile time.
+DL_POS_HDR_LEN = _c("DL_POS_HDR_LEN", 10)
+#: the length of the DOWNLINK frame header (FC[2]+SEQ[1]+PAN[2]+DST[2]+
+#: SRC[2]+FUNC[1]) -- the same header the position report rides on.
+GW_HDR_LEN = _c("GW_HDR_LEN", 10)
 
 
 def pos_frame_zone(buf):
@@ -265,6 +276,35 @@ def pos_frame_format(buf):
         DL_POS2_FORMAT_MASK
 
 
+def i16_clamp(v):
+    """P2-6: a number into an int16 -- CLAMPED, never wrapped.
+
+    The firmware does this in dl_pos_i16(): a value above the range is
+    clamped to the boundary, a NaN becomes 0.  Wrapping around (what a
+    plain C cast does) turns a coordinate of 40000 cm into -25536 cm --
+    a position on the other side of the world, and the consumer cannot
+    tell it from a real one.
+    """
+    if v != v:                      # NaN: the only test that is true of it
+        return 0
+    if v > 32767:
+        return 32767
+    if v < -32768:
+        return -32768
+    return int(v)
+
+
+def u16_clamp(v):
+    """P2-6: a number into a uint16 -- clamped (the mirror of dl_pos_u16())."""
+    if v != v:
+        return 0
+    if v > 65535:
+        return 65535
+    if v < 0:
+        return 0
+    return int(v)
+
+
 class PosReport(object):
     """The tag's position report -- mirror of tag_build_pos_report().
 
@@ -308,7 +348,7 @@ class PosReport(object):
         pkt[8] = (self.src_id >> 8) & 0xFF
         pkt[9] = FUNC_DL_POS_REPORT
         for off, val in ((10, self.x_cm), (12, self.y_cm), (14, self.z_cm)):
-            v = val & 0xFFFF
+            v = i16_clamp(val) & 0xFFFF
             pkt[off] = v & 0xFF
             pkt[off + 1] = (v >> 8) & 0xFF
         q = self.quality & 0xFFFF
@@ -326,13 +366,15 @@ class PosReport(object):
         pkt[DL_POS_FLAGS2_IDX] = ((self.flags2 & DL_POS2_FLAG_CONTENT_MASK) |
                                   ((self.format & DL_POS2_FORMAT_MASK)
                                    << DL_POS2_FLAG_FORMAT_SHIFT)) & 0xFF
-        v = self.vx_cm_s & 0xFFFF
+        # P2-6: the signed fields are CLAMPED, not wrapped (the mirror of
+        # dl_pos_i16() in the firmware).
+        v = i16_clamp(self.vx_cm_s) & 0xFFFF
         pkt[DL_POS_VX_IDX] = v & 0xFF
         pkt[DL_POS_VX_IDX + 1] = (v >> 8) & 0xFF
-        v = self.vy_cm_s & 0xFFFF
+        v = i16_clamp(self.vy_cm_s) & 0xFFFF
         pkt[DL_POS_VY_IDX] = v & 0xFF
         pkt[DL_POS_VY_IDX + 1] = (v >> 8) & 0xFF
-        a = self.age_ms & 0xFFFF
+        a = u16_clamp(self.age_ms) & 0xFFFF
         pkt[DL_POS_AGE_MS_IDX] = a & 0xFF
         pkt[DL_POS_AGE_MS_IDX + 1] = (a >> 8) & 0xFF
         pkt[DL_POS_TAIL_PAD_IDX] = 0xCC
@@ -362,6 +404,27 @@ class PosReport(object):
         r.vy_cm_s = s16(DL_POS_VY_IDX)
         r.age_ms = u16(DL_POS_AGE_MS_IDX)
         return r
+
+    # ------------------------------------------------------------------ #
+    @property
+    def vel_valid(self):
+        """VEL_VALID: the velocity in the frame is a REAL fit."""
+        return bool(self.flags2 & DL_POS2_FLAG_VEL_VALID)
+
+    @property
+    def fit_speed_cm_s(self):
+        """P2-8: the speed the velocity fit CLAIMED (cm/s).
+
+        When VEL_VALID is set the frame carries a real velocity, so the
+        speed is the magnitude of that velocity.  When the fit was REFUSED
+        the frame carries no velocity -- but the tag still knows how fast
+        the fit wanted to go, and that number is worth reporting ("the fit
+        said 30000 cm/s"): the tag put the MAGNITUDE into vx and left vy
+        at 0.
+        """
+        if self.vel_valid:
+            return math.hypot(self.vx_cm_s, self.vy_cm_s)
+        return abs(self.vx_cm_s)
 
 
 def pack_40bit_ts(buf, offset, value):

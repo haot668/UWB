@@ -2085,6 +2085,32 @@ def handle_pos(parts):
         if dt < 0.0:
             dt = 0.0
         jump_max = max(OUTLIER_MIN_M, OUTLIER_SPEED_MPS * dt)
+        # P2-9: the jump guard must not throw away the frames that are
+        # hardest to replace.
+        #
+        # The threshold above is "how far the tag could have walked while
+        # nothing was measured" -- it knows about the tag's SPEED only as a
+        # fixed 3 m/s.  But a frame that carries a velocity says how fast
+        # the tag is REALLY going, and a frame that was carried forward
+        # (EXTRAPOLATED) describes the position at the epoch of its
+        # measurement, not at this instant: two frames of the same tag can
+        # therefore differ by the CARRY as well as by the walk.
+        #
+        # The guard threw those frames away -- and it threw them away at
+        # exactly the moment they matter most (a fast-moving tag), leaving
+        # a HOLE in the trail right where the operator is looking.
+        #
+        # So the allowance grows by what the tag itself says:
+        #   - the walk at the reported speed over the gap (dt),
+        #   - the carry: the position of an extrapolated frame belongs to
+        #     the epoch of its measurement, so it may differ from the
+        #     previous frame by the carry itself (speed x age).
+        # The guard still catches a jump that the tag's own numbers do
+        # NOT explain -- which is what a glitch looks like.
+        if flags2 & 0x04:
+            _v_mps = math.hypot(vx, vy) * 0.01
+            jump_max += _v_mps * dt
+            jump_max += _v_mps * (age_ms / 1000.0)
         dist = math.hypot(x - prev_x, y - prev_y)
         if zone_switched:
             # P4-2: the zone changed under the tag's feet — smooth it
@@ -2199,6 +2225,22 @@ def handle_pos(parts):
     d["reject"] = (flags2 >> 3) & 0x07
     d["vx"] = vx
     d["vy"] = vy
+    # P2-8: what the velocity field carries depends on ONE flag.
+    #
+    #   VEL_VALID = 1  the frame carries a REAL velocity -- vx/vy are its
+    #                  components and the magnitude is their length.
+    #   VEL_VALID = 0  there is no usable velocity, and vx carries the
+    #                  MAGNITUDE the refused fit claimed (vy is 0).  The
+    #                  fit was refused, but it did say something, and
+    #                  without this the operator sees "0 cm/s" and cannot
+    #                  tell "the tag is quick" from "the fit fell apart".
+    #
+    # The magnitude is NOT a velocity: it must never be used to move the
+    # tag.  The rule is the flag, and the flag is in the frame.
+    if d["vel_valid"]:
+        d["fit_speed_cm_s"] = math.hypot(vx, vy)
+    else:
+        d["fit_speed_cm_s"] = abs(vx)
     d["age_ms"] = age_ms
     S.last_update[uid] = time.time()
     S.timed_out.discard(uid)

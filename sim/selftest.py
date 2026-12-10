@@ -1589,6 +1589,118 @@ def run():
              "host=%.1f solver=%.1f" % (_r["tag0"]["err_host_mean_cm"],
                                         _r["tag0"]["err_mean_cm"]))
 
+    # --------------------------------------------------------------- #
+    #  3l. 防御性加固与帧头约定（P2-6 / P2-7 / P2-8 / P2-9 / P3-11）
+    #
+    #  这一批改的都是**不容易被看见**的地方：
+    #    P2-6  写进帧里的数必须夹住——不夹就绕圈（40000 cm/s → -25536），
+    #          上位机会拿这个负速度把标签往回搬；
+    #    P2-7  age 是**测量**的年龄，和速度拟合无关：以前拟合被拒的帧
+    #          报 age = 0，读成"新鲜"就是**反的**；
+    #    P2-8  被拒的拟合也报出**量级**（VEL_VALID = 0 时 vx 装量级），
+    #          否则"标签很快"和"拟合散了"看起来一模一样；
+    #    P2-9  跳变守卫不能把**最该留下**的帧丢掉：门槛只知道 3 m/s，
+    #          而帧里带着标签**真实的**速度；
+    #    P3-11 位置报与网关的帧头长度由**编译期**断言钉住——下标是从帧的
+    #          第一个字节数起的，长度对不上就整体移位，而移位之后的帧
+    #          看起来完全正常。
+    # --------------------------------------------------------------- #
+
+    # --- P2-6: the clamp ------------------------------------------------ #
+    ck.eq("P2-6: an int16 is clamped, not wrapped",
+          proto.i16_clamp(40000), 32767)
+    ck.eq("P2-6: the lower bound is clamped too",
+          proto.i16_clamp(-40000), -32768)
+    ck.eq("P2-6: a NaN becomes 0", proto.i16_clamp(float("nan")), 0)
+    _cl = proto.PosReport.unpack(proto.PosReport(x_cm=40000,
+                                                  y_cm=-40000).pack())
+    ck.eq("P2-6: the packed frame does not wrap around",
+          (_cl.x_cm, _cl.y_cm), (32767, -32768))
+    _fw4 = _read("shared/fusion_tag/fusion_tag.c")
+    _pp4 = _read("shared/shared_data/downlink_protocol.h")
+    ck.check("P2-6: the clamp lives in the protocol header",
+             ("dl_pos_i16" in _pp4) and ("dl_pos_u16" in _pp4) and
+             ("32767" in _pp4) and ("-32768" in _pp4), "")
+    ck.check("P2-6: the firmware tests for NaN FIRST",
+             "if (!(v == v))" in _pp4, "")
+    ck.check("P2-6: every signed field of the report goes through the clamp",
+             ("out->x_cm    = dl_pos_i16(x_cm);" in _fw4) and
+             ("out->vx_cm_s     = dl_pos_i16" in _fw4), "")
+    ck.check("P2-6: the age goes through the unsigned clamp",
+             "out->age_ms      = dl_pos_u16(motion_age_ms);" in _fw4, "")
+
+    # --- P2-7: the age is the age of the MEASUREMENT -------------------- #
+    ck.check("P2-7: the age is measured outside the 'fit accepted' branch",
+             ("if (age_n > 0 && ep_use > 0.0f)" in _fw4) and
+             ("motion_age_ms = dl_motion_age_since(ep_use, HAL_GetTick());"
+              in _fw4), "")
+    ck.check("P2-7: the carry is still inside the 'fit accepted' branch",
+             "if (fit_ok && age_n > 0)" in _fw4, "")
+    _tm4 = _read("sim/tagmodel.py")
+    ck.check("P2-7: the simulator measures the age on its own too",
+             ('info["motion_age_ms"] = age' in _tm4), "")
+
+    # --- P2-8: the magnitude of a REFUSED fit -------------------------- #
+    _mh = _read("shared/shared_data/tdoa_motion.h")
+    ck.check("P2-8: the magnitude is recorded before the gates",
+             ("out->speed_cm_s = speed;" in _mh) and
+             (_mh.find("out->speed_cm_s = speed;") <
+              _mh.find("if (speed > DL_MOTION_MAX_SPEED_CMS)")), "")
+    ck.check("P2-8: the tag publishes it when there is no velocity",
+             "dl_pos_i16(motion_speed_cm_s)" in _fw4, "")
+    _mo4 = _read("sim/motion.py")
+    ck.check("P2-8: the simulator records the magnitude before the gates",
+             ('out["speed_cm_s"] = speed' in _mo4) and
+             (_mo4.find('out["speed_cm_s"] = speed') <
+              _mo4.find("if speed > MAX_SPEED_CMS")), "")
+    _r8 = proto.PosReport(flags2=0, vx_cm_s=30000, vy_cm_s=0)
+    ck.eq("P2-8: a refused fit still reports its magnitude",
+          int(_r8.fit_speed_cm_s), 30000)
+    _r8b = proto.PosReport(flags2=proto.DL_POS2_FLAG_VEL_VALID,
+                           vx_cm_s=300, vy_cm_s=400)
+    ck.eq("P2-8: a real velocity reports its own magnitude",
+          int(_r8b.fit_speed_cm_s), 500)
+    _host4 = _read("uwb_gateway_py/uwb_host.py")
+    ck.check("P2-8: the host reads the magnitude out of the frame",
+             'd["fit_speed_cm_s"]' in _host4, "")
+
+    # --- P2-9: the jump guard must keep the frames worth keeping ------- #
+    _hs3 = host_smoothing.HostSmoother()
+    _hs3.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=1000)
+    _r9 = _hs3.apply(t_s=0.05, x_m=1.0, y_m=0.0, q=2,
+                     vel_valid=True, vx_cm_s=100.0, vy_cm_s=0.0, age_ms=900.0)
+    ck.check("P2-9: a jump the tag's own numbers explain is kept",
+             _r9["accepted"], "reason=%s" % _r9["reason"])
+    _hs4 = host_smoothing.HostSmoother()
+    _hs4.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=1000)
+    _r9b = _hs4.apply(t_s=0.05, x_m=1.0, y_m=0.0, q=2,
+                      vel_valid=False, vx_cm_s=0.0, vy_cm_s=0.0, age_ms=0.0)
+    ck.check("P2-9: a jump the tag's numbers do NOT explain is dropped",
+             (not _r9b["accepted"]) and _r9b["reason"] == "jump",
+             "reason=%s" % _r9b["reason"])
+    ck.check("P2-9: the host widens the guard by the speed and the age",
+             ("jump_max += _v_mps * dt" in _host4) and
+             ("jump_max += _v_mps * (age_ms / 1000.0)" in _host4), "")
+    ck.check("P2-9: the simulator's engine passes the age on",
+             "age_ms=(info.get(\"motion_age_ms\") or 0.0)" in
+             _read("sim/engine.py"), "")
+
+    # --- P3-11: the header length is pinned at compile time ------------- #
+    ck.eq("P3-11: the position report's header is 10 bytes",
+          proto.DL_POS_HDR_LEN, 10)
+    ck.eq("P3-11: the gateway's header is 10 bytes too",
+          proto.GW_HDR_LEN, 10)
+    ck.eq("P3-11: the two headers have the same length",
+          proto.DL_POS_HDR_LEN, proto.GW_HDR_LEN)
+    ck.check("P3-11: the tag checks the header length at compile time",
+             "dl_pos_hdr_len_check" in _fw4, "")
+    _gw4 = _read("uwb_gateway/Src/gateway_cmd.c")
+    ck.check("P3-11: the gateway checks it too",
+             "dl_pos_hdr_len_check" in _gw4, "")
+    ck.check("P3-11: the protocol defines DL_POS_HDR_LEN",
+             ("DL_POS_HDR_LEN" in
+              _read("shared/shared_data/downlink_protocol.h")), "")
+
     return ck
 
 def main():

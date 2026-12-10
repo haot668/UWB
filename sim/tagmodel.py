@@ -725,6 +725,10 @@ class SimTag(object):
         info["vx_cm_s"] = 0.0
         info["vy_cm_s"] = 0.0
         info["motion_age_ms"] = 0.0
+        # P2-8: the MAGNITUDE the velocity fit claimed -- published even
+        # when the fit was refused (the firmware puts it into the vx field
+        # when VEL_VALID is not set).
+        info["speed_cm_s"] = 0.0
         # P2-4: the flags the tag publishes about the motion.
         #   extrap       the position was CARRIED FORWARD to the present
         #   speed_capped a velocity fit hit the speed ceiling and was
@@ -762,26 +766,42 @@ class SimTag(object):
                 info["speed_capped"] = 1
             # P3-12: WHY the fit was refused (0 = it was not refused).
             info["reject"] = int(diag.get("reject", 0))
+            # P2-8: the MAGNITUDE the fit claimed, whether it was used or
+            # refused -- the same number the firmware publishes (in the vx
+            # field, when VEL_VALID is not set).
+            info["speed_cm_s"] = diag.get("speed_cm_s", 0.0)
+            # P2-7: the age is the age of the MEASUREMENT, and it does not
+            # depend on the velocity fit.  It used to be computed inside the
+            # "the fit was accepted" branch, so a frame whose fit was
+            # refused reported age = 0 -- and that frame's position is just
+            # as old as ever (it was solved from the same window, it was
+            # simply not carried forward).  A consumer that read age = 0 as
+            # "this position is fresh" was told the opposite of the truth.
+            #
+            # The age is therefore measured first, on its own; the fit only
+            # decides whether the position is CARRIED FORWARD by it.
+            #
+            # The age is ONE value (P1-4/P1-5): the epoch of the window with
+            # the MOST samples; among equally long windows, the FRESHEST one
+            # -- the common epoch every anchor's TDOA is brought to (P1-4),
+            # so it is the one the compensation is measured from.  It is the
+            # SAME epoch the TDOAs were brought to above.
+            ep_use = epoch_common_ms
+            age_n = 0
+            for k in range(1, len(anch_trk)):
+                if anch_trk[k].tdoa_win.n < 1:
+                    continue
+                age_n += 1
+            age = 0.0
+            if age_n > 0:
+                age = motion.age_since(ep_use, now_ms)
+                info["motion_age_ms"] = age
             if mv is not None:
-                # The age is ONE value (P1-4/P1-5): the epoch of the window
-                # with the MOST samples; among equally long windows, the
-                # FRESHEST one -- the common epoch every anchor's TDOA is
-                # brought to (P1-4), so it is the one the compensation is
-                # measured from.  It is the SAME epoch the TDOAs were
-                # brought to above.
-                ep_use = epoch_common_ms
-                age_n = 0
-                for k in range(1, len(anch_trk)):
-                    if anch_trk[k].tdoa_win.n < 1:
-                        continue
-                    age_n += 1
                 if age_n > 0:
-                    age = motion.age_since(ep_use, now_ms)
                     res["x_cm"] += mv["vx_cm_s"] * age / 1000.0
                     res["y_cm"] += mv["vy_cm_s"] * age / 1000.0
                     info["vx_cm_s"] = mv["vx_cm_s"]
                     info["vy_cm_s"] = mv["vy_cm_s"]
-                    info["motion_age_ms"] = age
                     info["motion_resid_cm_s"] = mv["resid_cm_s"]
                     info["motion_n_used"] = mv["n_used"]
                     # P1-2: the velocity is a REAL fit -- say so, and say

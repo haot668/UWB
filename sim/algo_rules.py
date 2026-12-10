@@ -32,6 +32,7 @@ sys.path.insert(0, _HERE)
 import proto                      # noqa: E402
 import solver                     # noqa: E402
 import sysmodel                   # noqa: E402
+import host_smoothing             # noqa: E402
 
 SOLVER_C = "shared/downlink/tdoa_solver.c"
 WINDOW_C = "shared/shared_data/tdoa_window.h"
@@ -844,11 +845,13 @@ def _r_motion_report_flags():
             return False, "协议里没有 %s" % name
 
     # --- the flag has to be raised EXACTLY where the position moves --- #
-    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+    # (P2-7: the carry is done only when the fit was ACCEPTED *and* the
+    # window had samples -- so the guard is the conjunction of both.)
+    if not _in_guard(TAG_C, r"if\s*\(\s*fit_ok\s*&&\s*age_n\s*>\s*0\s*\)",
                      r"DL_POS2_FLAG_EXTRAPOLATED"):
-        return False, ("tag 的外推标志不在 age_n > 0 的守卫里面"
+        return False, ("tag 的外推标志不在外推真正发生的守卫里面"
                        "（位置没被外推的时候也会被标成外推？）")
-    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+    if not _in_guard(TAG_C, r"if\s*\(\s*fit_ok\s*&&\s*age_n\s*>\s*0\s*\)",
                      r"motion_vx\s*\*\s*motion_age_ms"):
         return False, "tag 的外推量和外推标志不在同一个守卫里面"
     # --- a REFUSED (too fast) fit still has to be visible ------------ #
@@ -934,10 +937,11 @@ def _r_extrap_displacement():
                        "事情）")
 
     # --- VEL_VALID is raised OUTSIDE that test (they are independent) -- #
-    # it must sit in the age_n guard, but NOT inside the carry_cm one.
-    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+    # it must sit in the guard where the velocity is taken (the fit was
+    # accepted and the window had samples), but NOT inside the carry_cm one.
+    if not _in_guard(TAG_C, r"if\s*\(\s*fit_ok\s*&&\s*age_n\s*>\s*0\s*\)",
                      r"DL_POS2_FLAG_VEL_VALID"):
-        return False, "VEL_VALID 不在 age_n > 0 的守卫里面"
+        return False, "VEL_VALID 不在外推真正发生的守卫里面"
     if _in_guard(TAG_C,
                  r"if\s*\(\s*carry_cm\s*>\s*DL_POS2_EXTRAP_MIN_CM\s*\)",
                  r"DL_POS2_FLAG_VEL_VALID"):
@@ -1250,6 +1254,240 @@ def _r_host_smoothing():
                      _py_const(host, "OUTLIER_SPEED_MPS")))
 
 
+def _r_tag_clamp():
+    """P2-6: 写进帧里的数必须**夹住**，不能绕圈。
+
+    C 里 float -> int16 的转换**不是**饱和的：40000 cm/s 会变成
+    -25536 cm/s——一个**负速度**，上位机会用它把标签往回搬。注释里写着
+    "夹到字段能装下的范围"，代码却没夹。
+
+    今天速度上限（1000 cm/s）挡住了这件事，但那是一个**常量**，不是保证：
+    改掉它，绕圈就回来了。所以夹取发生在**转换发生的地方**。
+
+    NaN / 无穷不是数、也没有正负号：它变成 0（"没有速度"、"没有位置"），
+    这比一个消费者会当成测量值读进去的位模式诚实得多。NaN 的判定必须
+    **排在最前面**——和 NaN 的任何比较都是假。
+    """
+    # --- C: the conversion clamps -------------------------------------- #
+    # The clamp lives in the PROTOCOL HEADER (dl_pos_i16 / dl_pos_u16):
+    # it is a property of the wire format, so the tag, the gateway and the
+    # host test must all use ONE definition of it.
+    if not _has(PROTO_C, r"dl_pos_i16"):
+        return False, "协议里没有 dl_pos_i16()"
+    if not _has(PROTO_C, r"dl_pos_u16"):
+        return False, "协议里没有 dl_pos_u16()"
+    if not _has(PROTO_C, r"32767"):
+        return False, "协议里没有 int16 的上界"
+    if not _has(PROTO_C, r"-32768"):
+        return False, "协议里没有 int16 的下界"
+    if not _has(PROTO_C, r"!\(\s*v\s*==\s*v\s*\)"):
+        return False, "协议里没有 NaN 的判定（NaN 必须先判）"
+    if not _has(TAG_C, r"out->x_cm\s*=\s*dl_pos_i16"):
+        return False, "位置报的位置字段没有走 dl_pos_i16()"
+    if not _has(TAG_C, r"out->age_ms\s*=\s*dl_pos_u16"):
+        return False, "位置报的 age 字段没有走 dl_pos_u16()"
+    if not _has(TAG_C, r"out->vx_cm_s\s*=\s*dl_pos_i16"):
+        return False, "位置报的速度字段没有走 dl_pos_i16()"
+    # a bare cast would wrap around
+    if _has(TAG_C, r"out->x_cm\s*=\s*\(\s*int16_t\s*\)"):
+        return False, "标签里还有裸的 (int16_t) 转换（会绕圈）"
+
+    # --- Python: the mirror behaves the same way ----------------------- #
+    if proto.i16_clamp(40000) != 32767:
+        return False, "模拟器没有把越界的 int16 夹到上界"
+    if proto.i16_clamp(-40000) != -32768:
+        return False, "模拟器没有把越界的 int16 夹到下界"
+    if proto.i16_clamp(float("nan")) != 0:
+        return False, "模拟器没有把 NaN 变成 0"
+    if proto.u16_clamp(-5) != 0 or proto.u16_clamp(70000) != 65535:
+        return False, "模拟器的 uint16 夹取不对"
+    _r = proto.PosReport(x_cm=40000, y_cm=-40000)
+    _b = proto.PosReport.unpack(_r.pack())
+    if _b.x_cm != 32767 or _b.y_cm != -32768:
+        return False, ("模拟器打包时绕圈了（x=%d y=%d，应该是 32767 / -32768）"
+                       % (_b.x_cm, _b.y_cm))
+    return True, ("越界的数被夹住（不绕圈）、NaN 归零；固件的 dl_pos_i16/dl_pos_u16 "
+                  "与模拟器的 i16_clamp/u16_clamp 一致")
+
+
+def _r_age_is_the_measurement_age():
+    """P2-7: age 是**测量**的年龄，和速度拟合**无关**。
+
+    它以前是在"拟合被接受"的分支里算的，所以拟合被拒的帧报 age = 0——
+    而那一帧的位置和别的帧一样旧（它是从同一个窗口解出来的，只是没有
+    被往前搬）。把 age = 0 读成"这个位置是新鲜的"，读到的是**反的**。
+
+    所以年龄**先单独**量出来，拟合只决定位置**要不要**按它往前搬。
+    帧里的 age 于是只有**一个**意思："这个位置是从多老的一次测量解出来的"。
+    """
+    # --- C: the age is measured on its own ----------------------------- #
+    if not _has(TAG_C, r"motion_age_ms\s*=\s*dl_motion_age_since"):
+        return False, "标签里没有 age 的计算"
+    if _in_guard(TAG_C, r"if\s*\(\s*fit_ok", r"dl_motion_age_since"):
+        return False, "age 还是在 fit_ok 的分支里算的（拟合被拒就报 age=0）"
+    # ... and the CARRY is still inside it
+    if not _in_guard(TAG_C, r"if\s*\(\s*fit_ok\s*&&\s*age_n\s*>\s*0\s*\)",
+                     r"motion_vx\s*=\s*mv\.vx_cm_s"):
+        return False, "位置的往前搬不再受 fit_ok 约束"
+
+    # --- Python: the mirror behaves the same way ----------------------- #
+    tm = _py_text(TAGMODEL_PY)
+    _lines = tm.splitlines()
+
+    def _indent(_ln):
+        return len(_ln) - len(_ln.lstrip())
+
+    i_age = -1
+    for _k, _ln in enumerate(_lines):
+        if 'info["motion_age_ms"] = age' in _ln:
+            i_age = _k
+            break
+    if i_age < 0:
+        return False, "模拟器没有报 motion_age_ms"
+    # the age must not be INSIDE the "the fit was accepted" block
+    for _k, _ln in enumerate(_lines):
+        if "if mv is not None:" not in _ln:
+            continue
+        _base = _indent(_ln)
+        _j = _k + 1
+        while _j < len(_lines):
+            if not _lines[_j].strip():
+                _j += 1
+                continue
+            if _indent(_lines[_j]) <= _base:
+                break
+            if _j == i_age:
+                return False, ("模拟器的 age 还是在 'if mv is not None:' 里面算的"
+                               "（拟合被拒就报 age=0）")
+            _j += 1
+    return True, ("age 与速度拟合**无关**（在 fit_ok 之外测量）；"
+                  "往前搬仍然只在拟合被接受时发生")
+
+
+def _r_speed_magnitude_published():
+    """P2-8: 被拒的拟合**也报出它的量级**。
+
+    拟合被拒说的是"别用这个速度"，不是"这里没有速度"——**方向**是噪声
+    （所以不发），但**量级**是有用的："标签很快"和"拟合散了"是两种完全
+    不同的故障，而只有量级能区分它们。
+
+    帧里没有地方放一个新字段（32 字节是定死的），所以用**已有的**字段：
+    VEL_VALID = 0 时 vx 装的是被拒拟合的**量级**（vy 是 0）。
+    """
+    # --- C: the magnitude is recorded BEFORE any gate ------------------ #
+    mt = _c_text(MOTION_C)
+    i_spd = mt.find("out->speed_cm_s = speed")
+    i_gate = mt.find("if (speed > DL_MOTION_MAX_SPEED_CMS)")
+    if i_spd < 0:
+        return False, "运动估计里没有记录 speed_cm_s"
+    if i_gate < 0:
+        return False, "运动估计里找不到速度上限的判定"
+    if i_spd > i_gate:
+        return False, "speed_cm_s 是在门限之后才记的（被拒时就丢了）"
+    # --- and the tag publishes it when there is no usable velocity ---- #
+    if not _has(TAG_C, r"out->vx_cm_s\s*=\s*dl_pos_i16\(motion_speed_cm_s\)"):
+        return False, "标签没有在被拒时把量级写进 vx"
+    if not _has(TAG_C, r"out->vy_cm_s\s*=\s*0"):
+        return False, "标签在被拒时没有把 vy 归零"
+
+    # --- Python: the mirror behaves the same way ----------------------- #
+    mo = _py_text("sim/motion.py")
+    i_spd = mo.find('out["speed_cm_s"] = speed')
+    i_gate = mo.find("if speed > MAX_SPEED_CMS")
+    if i_spd < 0:
+        return False, "模拟器没有记录 speed_cm_s"
+    if i_spd > i_gate:
+        return False, "模拟器的 speed_cm_s 是在门限之后才记的"
+    _rep = proto.PosReport(flags2=0, vx_cm_s=30000, vy_cm_s=0)
+    if abs(_rep.fit_speed_cm_s - 30000.0) > 1e-6:
+        return False, "模拟器读不出被拒拟合的量级"
+    _rep2 = proto.PosReport(flags2=proto.DL_POS2_FLAG_VEL_VALID,
+                             vx_cm_s=300, vy_cm_s=400)
+    if abs(_rep2.fit_speed_cm_s - 500.0) > 1e-6:
+        return False, "模拟器读不出有效速度的量级"
+    return True, ("被拒的拟合也报出量级（VEL_VALID=0 时 vx 装量级、vy 为 0）；"
+                  "固件与模拟器都把量级记在门限之前")
+
+
+def _r_jump_guard_keeps_extrapolated():
+    """P2-9: 跳变守卫不能把**最该留下**的帧丢掉。
+
+    守卫的门槛只知道"3 m/s"这个固定速度，而帧里带着标签**真实的**速度；
+    被外推过的帧描述的是它**测量历元**上的位置，不是此刻的位置——所以
+    相邻两帧之差可以大出"走过的路"，还可以大出"外推过的距离"
+    （speed × age）。
+
+    守卫丢掉的恰恰是快速移动时最该看的帧 ⇒ 轨迹上出现空洞。所以门槛按
+    标签自己说的数放宽：走过的路（dt）+ 外推本身（speed × age）。标签
+    自己的数**解释不了**的跳变仍然会被丢——那才是野值。
+    """
+    host = _py_text(HOST_PY)
+    model = _py_text(HOSTMODEL_PY)
+    for pat, what in ((r"jump_max\s*\+=\s*_v_mps\s*\*\s*dt",
+                       "上位机没有按速度放宽门槛（走过的路）"),
+                      (r"jump_max\s*\+=\s*_v_mps\s*\*\s*\(\s*age_ms\s*/\s*1000\.0\s*\)",
+                       "上位机没有按速度×age 放宽门槛（外推的距离）")):
+        if not re.search(pat, host):
+            return False, what
+    for pat, what in ((r"jump_max\s*\+=\s*v_mps\s*\*\s*dt",
+                       "仿真模型没有按速度放宽门槛"),
+                      (r"jump_max\s*\+=\s*v_mps\s*\*\s*\(\s*age_ms\s*/\s*1000\.0\s*\)",
+                       "仿真模型没有按速度×age 放宽门槛")):
+        if not re.search(pat, model):
+            return False, what
+
+    # --- and the behaviour --------------------------------------------- #
+    hs = host_smoothing.HostSmoother()
+    hs.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=1000)
+    # a frame that moved 1 m in 50 ms, carried forward by 900 ms at 1 m/s:
+    # the tag's own numbers explain the whole jump
+    r1 = hs.apply(t_s=0.05, x_m=1.0, y_m=0.0, q=2,
+                  vel_valid=True, vx_cm_s=100.0, vy_cm_s=0.0, age_ms=900.0)
+    if not r1["accepted"]:
+        return False, ("标签自己说得清的一跳被守卫丢掉了（reason=%s）"
+                       % r1["reason"])
+    # ... but a jump the tag's numbers do NOT explain is still a wild value
+    hs2 = host_smoothing.HostSmoother()
+    hs2.apply(t_s=0.0, x_m=0.0, y_m=0.0, q=1000)
+    r2 = hs2.apply(t_s=0.05, x_m=1.0, y_m=0.0, q=2,
+                   vel_valid=False, vx_cm_s=0.0, vy_cm_s=0.0, age_ms=0.0)
+    if r2["accepted"]:
+        return False, "守卫把野值放过去了"
+    return True, ("门槛按标签自己说的速度放宽（走过的路 + 外推的距离）；"
+                  "标签说不清的跳变仍然被丢")
+
+
+def _r_hdr_len_is_checked():
+    """P3-11: 位置报的帧头长度必须**编译期**钉住。
+
+    协议里每一个下标都是从帧的**第一个字节**数起的，而位置报骑在网关的
+    帧头上——两个帧头形状一样、长度也一样，这件事本身是**约定**而不是
+    **保证**：谁改了一个的长度而没改另一个，所有字段会**整体移位**，而
+    移位之后的帧看起来完全正常（长度对、校验对，只是值全错了）。
+
+    所以这个约定由**编译期**的断言守住（标签和网关各一份）：长度不同就
+    **编译不过**。
+    """
+    if not _has(PROTO_C, r"define\s+DL_POS_HDR_LEN"):
+        return False, "协议里没有 DL_POS_HDR_LEN"
+    if not _has(GW_PROTO_C, r"define\s+GW_HDR_LEN"):
+        return False, "网关协议里没有 GW_HDR_LEN"
+    # the compile-time check, on BOTH sides
+    for rel, who in ((TAG_C, "标签"), (GW_C, "网关")):
+        if not _has(rel, r"dl_pos_hdr_len_check"):
+            return False, "%s没有编译期的帧头长度断言" % who
+        if not _has(rel, r"DL_POS_HDR_LEN\s*==\s*GW_HDR_LEN"):
+            return False, "%s的断言没有比较两个帧头长度" % who
+    # --- and the numbers ------------------------------------------------ #
+    if proto.DL_POS_HDR_LEN != proto.GW_HDR_LEN:
+        return False, ("位置报的帧头是 %d 字节，网关的帧头是 %d 字节"
+                       % (proto.DL_POS_HDR_LEN, proto.GW_HDR_LEN))
+    if proto.DL_POS_HDR_LEN != 10:
+        return False, "帧头长度是 %d 字节，应该是 10" % proto.DL_POS_HDR_LEN
+    return True, ("位置报与网关的帧头长度一致（10 字节），"
+                  "标签与网关各有一份编译期断言")
+
+
 RULES = (
     ("solver", "n_distinct<3 拒绝出解", _r_distinct3),
     ("solver", "n_distinct<4 走 2D_FEW", _r_distinct4),
@@ -1276,7 +1514,13 @@ RULES = (
     ("motion", "位置报带拒绝原因枚举（P3-12）", _r_reject_reason),
     ("motion", "位置报只能读到它够得着的地方（P1-3）", _r_pos_frame_thresholds),
     ("motion", "位置报带着自己的格式版本（P3）", _r_pos_frame_version),
+    ("motion", "写进帧里的数夹住不绕圈（P2-6）", _r_tag_clamp),
+    ("motion", "age 是测量的年龄，与拟合无关（P2-7）",
+     _r_age_is_the_measurement_age),
+    ("motion", "被拒的拟合也报出量级（P2-8）", _r_speed_magnitude_published),
+    ("motion", "帧头长度由编译期断言钉住（P3-11）", _r_hdr_len_is_checked),
     ("host", "上位机的平滑层不再抵消外推（P0-1）", _r_host_smoothing),
+    ("host", "跳变守卫不丢外推帧（P2-9）", _r_jump_guard_keeps_extrapolated),
 )
 
 
