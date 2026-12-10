@@ -204,7 +204,7 @@ slot 表**不删除**，改为：
 
 #### 4.2.1 关键约束
 
-* **帧长保持 67 B**，不触碰 `DL_TS_TAIL_PAD_IDX 65`（DW3210 会破坏最后 2 字节，`downlink_protocol.h:305`、`:313`）
+* **帧长保持 67 B**，不触碰 `DL_TS_TAIL_PAD_IDX 65`（帧尾两字节是 **FCS 槽** —— DW3210 在硬件里算 IEEE 802.15.4 的 CRC-16 并写在那儿，`downlink_protocol.h:305`、`:313`）
 * 不新增 Anchor→Anchor 转发语义（bitcraze TDoA3 的 `remoteCount×{id,seq,rxTs,distance}` 中继格式在本期**不引入**，见 §4.2.5）
 
 #### 4.2.2 定位帧字段表（Type A）

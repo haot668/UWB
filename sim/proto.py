@@ -182,10 +182,10 @@ DX_TIME_GRANULARITY_DTU = 256
 # ── the tag's position report (P2-4) ───────────────────────────────────────
 #
 # The frame the tag publishes: 32 bytes, of which the last two are the
-# absorber pad (a DW3210 corrupts the last two bytes of a frame it
-# receives).  The layout is mirrored here so that the simulator and the
-# firmware cannot disagree about it -- the offsets are read out of the
-# header, not written down here.
+# absorber pad (the LAST TWO BYTES of a frame are the FCS slot -- the
+# DW3210's IEEE 802.15.4 CRC-16 lands there).  The layout is mirrored here
+# so that the simulator and the firmware cannot disagree about it -- the
+# offsets are read out of the header, not written down here.
 DL_POS_REPORT_LEN = _c("DL_POS_REPORT_LEN", 32)
 DL_POS_ZONE_IDX = _c("DL_POS_ZONE_IDX", 22)
 DL_POS_FLAGS2_IDX = _c("DL_POS_FLAGS2_IDX", 23)
@@ -195,7 +195,7 @@ DL_POS_AGE_MS_IDX = _c("DL_POS_AGE_MS_IDX", 28)
 DL_POS_TAIL_PAD_IDX = _c("DL_POS_TAIL_PAD_IDX", 30)
 #: the shortest report that carries a ZONE (the 26-byte format -- the
 #: 24-byte one had its absorber on the zone byte itself, so the zone of
-#: a 23/24-byte frame is one of the two bytes the DW3210 corrupts)
+#: a 23/24-byte frame is IN the FCS slot)
 DL_POS_MIN_ZONE_LEN = _c("DL_POS_MIN_ZONE_LEN", 26)
 #: P3-11: the length of the position report's HEADER -- the bytes before
 #: the payload starts.  Every offset in the protocol is counted from the
@@ -206,6 +206,67 @@ DL_POS_HDR_LEN = _c("DL_POS_HDR_LEN", 10)
 #: the length of the DOWNLINK frame header (FC[2]+SEQ[1]+PAN[2]+DST[2]+
 #: SRC[2]+FUNC[1]) -- the same header the position report rides on.
 GW_HDR_LEN = _c("GW_HDR_LEN", 10)
+
+
+# ── the FCS slot (IEEE 802.15.4 CRC-16) ────────────────────────────────────
+#
+# The LAST TWO bytes of a frame are the FCS slot: the DW3210 computes the
+# IEEE 802.15.4 CRC-16 in hardware and writes it over them, so whatever we
+# put there never reaches the air.  NO live field may live inside it.
+#
+# The firmware pins this with DL_STATIC_ASSERT (downlink_protocol.h); the
+# same rules are mirrored here, so the simulator checks the same invariants
+# the compiler does.
+DL_TS_TAIL_PAD_IDX = _c("DL_TS_TAIL_PAD_IDX")
+DL_TS_TWTT_AGE_IDX = _c("DL_TS_TWTT_AGE_IDX")
+DL_TS_NETACK_PAD_IDX = _c("DL_TS_NETACK_PAD_IDX")
+DL_TS_NETACK_REF_RANK_IDX = _c("DL_TS_NETACK_REF_RANK_IDX")
+FUNC_NETWORK_ACK_LEN = _c("FUNC_NETWORK_ACK_LEN")
+DL_ZS_REQ_PAD_IDX = _c("DL_ZS_REQ_PAD_IDX")
+DL_ZS_TXTS_IDX = _c("DL_ZS_TXTS_IDX")
+DL_ZS_TXTS_LEN = _c("DL_ZS_TXTS_LEN")
+FUNC_ZONE_SYNC_REQ_LEN = _c("FUNC_ZONE_SYNC_REQ_LEN")
+DL_ZS_RSP_PAD_IDX = _c("DL_ZS_RSP_PAD_IDX")
+FUNC_ZONE_SYNC_RSP_LEN = _c("FUNC_ZONE_SYNC_RSP_LEN")
+DL_ZS_ECHO_IDX = _c("DL_ZS_ECHO_IDX")
+
+#: every compile-time guard of the firmware header, as (tag, condition).
+#: The condition is evaluated here the same way the C compiler evaluates it,
+#: so a frame that grows into the FCS slot fails HERE as well as in Keil.
+FCS_ASSERTIONS = (
+    ("ts_fcs_slot_is_the_last_two_bytes",
+     DL_TS_TAIL_PAD_IDX + 2 == DL_TIMESYNC_LEN),
+    ("ts_live_fields_stop_before_the_fcs_slot",
+     DL_TS_TWTT_AGE_IDX + 2 <= DL_TS_TAIL_PAD_IDX),
+    ("pos_fcs_slot_is_the_last_two_bytes",
+     DL_POS_TAIL_PAD_IDX + 2 == DL_POS_REPORT_LEN),
+    ("pos_live_fields_stop_before_the_fcs_slot",
+     DL_POS_AGE_MS_IDX + 2 <= DL_POS_TAIL_PAD_IDX),
+    ("netack_fcs_slot_is_the_last_two_bytes",
+     DL_TS_NETACK_PAD_IDX + 2 == FUNC_NETWORK_ACK_LEN),
+    ("netack_live_fields_stop_before_the_fcs_slot",
+     DL_TS_NETACK_REF_RANK_IDX + 2 <= DL_TS_NETACK_PAD_IDX),
+    ("zsreq_fcs_slot_is_the_last_two_bytes",
+     DL_ZS_REQ_PAD_IDX + 2 == FUNC_ZONE_SYNC_REQ_LEN),
+    ("zsreq_live_fields_stop_before_the_fcs_slot",
+     DL_ZS_TXTS_IDX + DL_ZS_TXTS_LEN <= DL_ZS_REQ_PAD_IDX),
+    ("zsrsp_fcs_slot_is_the_last_two_bytes",
+     DL_ZS_RSP_PAD_IDX + 2 == FUNC_ZONE_SYNC_RSP_LEN),
+    ("zsrsp_live_fields_stop_before_the_fcs_slot",
+     DL_ZS_ECHO_IDX + DL_ZS_TXTS_LEN <= DL_ZS_RSP_PAD_IDX),
+)
+
+
+def _read_proto_header():
+    path = os.path.join(_HDR_DIR, "downlink_protocol.h")
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+#: the raw text of the firmware header -- the self-test looks for the
+#: DL_STATIC_ASSERT tags in it, so the mirror cannot drift away from the
+#: compiler-time guards.
+PROTO_HEADER_TEXT = _read_proto_header()
 
 
 def pos_frame_zone(buf):

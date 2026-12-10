@@ -208,7 +208,9 @@ q   = q_r × q_n / 1000                       /* 两者都好才算好 */
 
 > ⚠️ **破坏性协议变更（M7/P0-1）**：信标 `[27]` 的角色位极性翻转成 `DL_ZONE_ROLE_*`（**1 = 区参考锚点，0 = 成员**，与 `[67]` 一致）。**基站 / 标签 / 网关必须全量刷写成同一版** —— 新基站 + 旧标签 ⇒ 永远配不出 TDOA 对；旧基站 + 新标签 ⇒ 时基基线取错。发射侧一律置 `[15]` 的 `ROLE_V2` 位，标签见不到位就**拒收**该帧（而不是拿反了的角色位继续解算）。
 
-> 🐛 **DW3210 铁律**：SPI 读回的帧，**最后 2 字节会被损坏**。所以吸收垫必须放在帧**末尾**，所有 `frame_len` 判断都是**下限**（`DL_TIMESYNC_MIN_LEN` = 63），不能用 `DL_TIMESYNC_LEN`（67）。旧固件发的 63 B 信标仍能被解析，只是 `rx_ref_cycle` 是垃圾值 → 该条 DS-TWR 链路作废，其余功能照常（半刷新的网络会降级而不是全黑）。
+> 🐛 **DW3210 铁律**：**帧的最后 2 字节是 FCS 槽** —— DW3210 在硬件里算 IEEE 802.15.4 的 CRC-16 并写在那两字节上（`dwt_writetxdata()` 只把 `len-2` 字节拷进发送缓冲），接收方读回来的那两字节就是芯片的 CRC，**不是我们写进去的内容**。这不是芯片缺陷、也不是配置错误，是 802.15.4 的标准帧尾。所以吸收垫必须放在帧**末尾**，所有 `frame_len` 判断都是**下限**（`DL_TIMESYNC_MIN_LEN` = 63），不能用 `DL_TIMESYNC_LEN`（67）。旧固件发的 63 B 信标仍能被解析，只是 `rx_ref_cycle` 是垃圾值 → 该条 DS-TWR 链路作废，其余功能照常（半刷新的网络会降级而不是全黑）。
+>
+> 协议头里有一组**编译期断言**（`DL_STATIC_ASSERT`）钉死这条铁律：吸收垫必须是帧的最后两字节，且所有活字段都必须落在吸收垫之前。改帧长时忘了挪吸收垫 ⇒ **编不过**，而不是等到上机才发现。
 
 ### 2. 位置报告（24 字节，func = 0xE3，Tag → Gateway）
 
@@ -300,8 +302,8 @@ cd sim
 & "<python>" run.py --list              # 列出全部场景
 & "<python>" run.py --scenario nominal   # 跑单个场景
 & "<python>" run.py --all                # 跑全部场景
-& "<python>" run.py --selftest           # 自检（342 项）：常量 + 31 条算法规则是否漂移
-& "<python>" run.py --parity             # parity：116 个常量 + 31 条算法规则，逐项列出 OK / DRIFT / MISSING
+& "<python>" run.py --selftest           # 自检（365 项）：常量 + 31 条算法规则是否漂移
+& "<python>" run.py --parity             # parity：128 个常量 + 31 条算法规则，逐项列出 OK / DRIFT / MISSING
 & "<python>" run.py --baseline           # 建立/刷新回归基线 sim/baseline.json
 & "<python>" run.py --regress            # 与基线对比，worse>0 时退出码非零（可直接进 CI）
 & "<python>" run.py --compare-gates      # 对比旧判据(cond3) 与现判据(σ_z)

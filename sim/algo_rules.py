@@ -1056,8 +1056,9 @@ def _r_reject_reason():
 def _r_pos_frame_thresholds():
     """位置报只能读到它**够得着**的地方（网关解析收口）。
 
-    位置报长过三次（22 → 24 → 26 → 32 字节），而 DW3210 **破坏收到的
-    帧的最后两个字节**。所以每一种格式的最后两个字节都是坏的：
+    位置报长过三次（22 → 24 → 26 → 32 字节），而**帧的最后两个字节是 FCS
+    槽**（DW3210 在硬件里算 IEEE 802.15.4 的 CRC-16 并写在那儿）。所以每
+    一种格式的最后两个字节都读不到有效数据：
       - zone 在 [22]，24 字节格式的吸收垫就在 [22-23] ⇒ 23/24 字节的帧
         带的是**随机的 zone**（比没有 zone 更糟：同一个 (x,y) 在不同的
         zone 里意思不同）；
@@ -1075,7 +1076,7 @@ def _r_pos_frame_thresholds():
     # --- the gateway may NOT use the old thresholds ------------------ #
     if _has(GW_C, r"DL_POS_ZONE_IDX\s*\+\s*1"):
         return False, ("网关还在用 'zone 的下标 + 1' 当门槛"
-                       "（23 字节的帧里那正是被破坏的字节）")
+                       "（23 字节的帧里那正是 FCS 槽里的字节）")
     if _has(GW_C, r"DL_POS_TAIL_PAD_IDX\s*\+\s*1"):
         return False, ("网关还在用 'pad 的下标 + 1' 当门槛"
                        "（31 字节的帧里 age 少一截）")

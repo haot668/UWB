@@ -179,7 +179,15 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TS_DISC_RANK_IDX       10u
 #define DL_TS_DISC_FW_IDX         12u
 #define DL_TS_DISC_STATE_IDX      14u
-#define DL_TS_DISC_UID_IDX        16u   /* 8 bytes */
+#define DL_TS_DISC_UID_IDX        16u   /* 8 bytes.
+                                         * ⚠ THE LAST TWO OF THEM ARE THE FCS
+                                         * SLOT: the discovery frame is 24
+                                         * bytes long, so the chip's CRC
+                                         * lands on [22-23] and the gateway
+                                         * reads a fingerprint whose low two
+                                         * bytes change with every frame.
+                                         * Known defect, fix pending — see
+                                         * THE FCS SLOT above. */
 
 /*============================================================================
  * NETWORK_START frame (Gateway → All anchors, broadcast)
@@ -246,7 +254,14 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TS_NET_SLOT_TBL_IDX  32u
 #define DL_TS_NET_SLOT_TBL_LEN  (DL_ZONE_MAX_MEMBERS * 2u)    /* 16 bytes   */
 #define DL_TS_NET_ZTBASE_IDX    48u     /* 5 bytes, 40-bit DTU              */
-#define DL_TS_NET_ZREF_IDX      53u     /* uint16 LE, the zone's clock ref  */
+#define DL_TS_NET_ZREF_IDX      53u     /* uint16 LE, the zone's clock ref.
+                                         * ⚠ THIS FIELD IS CURRENTLY INSIDE
+                                         * THE FCS SLOT: the frame is 55 bytes
+                                         * long and the chip writes its CRC
+                                         * over [53-54], so the anchor reads
+                                         * the CRC instead of the rank.
+                                         * Known defect, fix pending — see
+                                         * THE FCS SLOT above. */
 
 /*============================================================================
  * NETWORK_ACK frame (Anchor → Gateway, unicast to rank 0)
@@ -268,7 +283,7 @@ typedef char dl_zone_role_polarity_check[
  *   [15]    zone_id          (uint8, the zone I joined)
  *   [16-17] ref_rank         (uint16 LE, the anchor I chose as my clock
  *                              reference; 0xFFFF = none chosen yet)
- *   [18-19] pad 0xCC 0xDD    (DW3210 corrupts the last two bytes)
+ *   [18-19] pad 0xCC 0xDD    (the FCS slot — see THE FCS SLOT above)
  *============================================================================*/
 #define FUNC_NETWORK_ACK_LEN      20u
 #define DL_TS_NETACK_ROOT_IDX    10u
@@ -367,15 +382,13 @@ typedef char dl_zone_role_polarity_check[
  *                             it to check that all the members of a zone
  *                             really do share one time axis.  Only valid
  *                             when DL_TS_FLAG_ZONE_REF_VALID is set.
- *   [73-74] tail pad 0xCC 0xDD — the absorber for the DW3210 RX
- *                             last-2-byte corruption.  It has to be
- *                             exactly at the END of the frame: a
- *                             DW3210 receiver corrupts the LAST two
- *                             bytes of a frame it reads back over
- *                             SPI, so the absorber has to be the last
- *                             thing in the frame.  DW3000/DW3210 append
- *                             its own 2-byte CRC after the frame; that
- *                             CRC is not part of the frame.
+ *   [73-74] tail pad 0xCC 0xDD — the FCS slot (see THE FCS SLOT above).
+ *                             The DW3210 writes its own 2-byte CRC over
+ *                             the last two bytes of every frame, so the
+ *                             absorber has to be exactly at the END of
+ *                             the frame: the two bytes we write there
+ *                             never reach the air, and the receiver
+ *                             reads the chip's CRC there.
  *
  * WHY THE ZONE FIELDS GO AT THE END AND NOT INTO THE ROLE BYTE
  * -------------------------------------------------------------------
@@ -418,14 +431,15 @@ typedef char dl_zone_role_polarity_check[
  *
  * WHY THE FRAME USED TO BE 63 BYTES (a real bug, fixed):
  *   The frame was 63 bytes and [61-62] carried rx_ref_cycle — live data
- *   in exactly the corrupted tail.  The Root reads those two bytes to
- *   close the DS-TWR round trip, so the Root's DS-TWR never completed
- *   (the cycle-id delta check rejected the garbage), corr_valid stayed
+ *   in exactly the FCS slot.  The Root reads those two bytes to
+ *   close the DS-TWR round trip, but the chip put its CRC there, so the
+ *   Root's DS-TWR never completed
+ *   (the cycle-id delta check rejected the CRC), corr_valid stayed
  *   0, no path correction was ever unicasted, and every child anchor
  *   kept its Root->child propagation delay as a constant offset in its
  *   grid placement — a per-anchor bias of tens of metres in the Tag's
  *   TDOA, which collapses the solution towards the centroid.
- *   Note the pad at [50-51] does NOT protect anything: the corruption is
+ *   Note the pad at [50-51] does NOT protect anything: the FCS slot is
  *   at the end of the frame, not 12 bytes before it.
  *
  * TX DEPARTURE ERROR (tx_err, [63-64]):
@@ -497,26 +511,59 @@ typedef char dl_zone_role_polarity_check[
  *       the zone grid.
  *============================================================================*/
 /*============================================================================
+ * THE FCS SLOT — IEEE 802.15.4 CRC-16 (corrected 2026-12-10)
+ *
+ * The LAST TWO BYTES of every frame this project puts on the air are the
+ * FCS slot, and what sits there is NOT our data:
+ *
+ *   • IEEE 802.15.4 ends every MAC frame with a 2-byte FCS (CRC-16).
+ *   • The DW3210 computes it in hardware.  dwt_writetxdata(len, buf, 0)
+ *     takes the FULL frame length but copies only len-2 bytes: the chip
+ *     writes the CRC over the last two bytes of the buffer we hand it.
+ *     Qorvo's own DW3000 example says so in as many words
+ *     (API/Src/examples/ex_03a_tx_wait_resp/tx_wait_resp.c:206, note 7):
+ *     "dwt_writetxdata() takes the full size of tx_msg as a parameter but
+ *      only copies (size - 2) bytes as the check-sum at the end of the
+ *      frame is automatically appended by the DW IC."
+ *   • The receiver reads the chip's CRC into the last two bytes of the RX
+ *     buffer, and RXFLEN is the length we passed to dwt_writetxdata() —
+ *     the FCS slot is PART OF the frame length, not something after it.
+ *     Qorvo's RX example subtracts FCS_LEN for exactly this reason
+ *     (API/Src/examples/ex_02a_simple_rx/simple_rx.c:161).
+ *
+ * SO: the two bytes we write at the end of a frame NEVER REACH THE AIR.
+ * They are not "corrupted" and the chip is not broken — they are simply
+ * replaced by the CRC before the frame goes out.  This project used to
+ * believe the opposite ("the DW3210 destroys the last two bytes of a
+ * frame read back over SPI") and that misdiagnosis cost a real hunt: the
+ * P2-M4 review raised length gates and moved pads around because it took
+ * a protocol rule for a chip defect.  The CONVENTION (a void pad in the
+ * last two bytes) was right all along — it is just the standard 802.15.4
+ * frame tail, not a workaround for a broken radio.
+ *
+ *============================================================================*/
+/*============================================================================
  * THE FRAME-LAYOUT HARD CONSTRAINT (R4-7)
  *
- * Every frame this project puts on the air obeys the same three rules.  They
+ * Every frame this project puts on the air obeys the same five rules.  They
  * are not style — each of them exists because breaking it produced a bug that
  * could not be seen in the code:
  *
- *   1. THE LAST TWO BYTES ARE THE ABSORBER.  The DW3210 corrupts the last
- *      two bytes of a frame read back over SPI.  The absorber (0xCC 0xDD)
- *      therefore has to be the LAST thing in the frame — a pad in the middle
- *      of the frame protects nothing, and the field that really needed the
- *      protection (the beacon's rx_ref_cycle) was corrupted for a long time
- *      because the pad sat at [50-51] instead of at the end.  The rule:
+ *   1. THE LAST TWO BYTES ARE THE FCS SLOT (the absorber).  The chip writes
+ *      the CRC there, so the absorber (0xCC 0xDD) has to be the LAST thing
+ *      in the frame — a pad in the middle of the frame protects nothing, and
+ *      the field that really needed the room (the beacon's rx_ref_cycle)
+ *      was dead for a long time because the pad sat at [50-51] instead of
+ *      at the end.  The rule:
  *
  *          DL_TS_TAIL_PAD_IDX + 2 == DL_TIMESYNC_LEN
  *
  *      A frame that grows must move the pad with it, never leave it behind.
  *
- *   2. EVERY LIVE FIELD IS IN FRONT OF THE ABSORBER.  A receiver may read
- *      the pad (it is garbage), but it must never depend on it, and it must
- *      never put a live field behind it.
+ *   2. EVERY LIVE FIELD IS IN FRONT OF THE ABSORBER.  The absorber is the
+ *      CRC on the air and garbage on the receiver — a receiver may read it,
+ *      but it must never depend on it, and it must never put a live field
+ *      behind it.
  *
  *   3. THE LENGTH IS A COMPILE-TIME CONSTANT AND EVERY OFFSET IS A NAMED
  *      CONSTANT.  No magic number may appear in a frame builder: the frame
@@ -544,15 +591,16 @@ typedef char dl_zone_role_polarity_check[
 #define DL_TIMESYNC_V2_LEN         67u
 /* The SHORTEST beacon a receiver still accepts.  A beacon sent by an old
  * firmware (63 bytes, no tail pad) is still parsed — it just has a
- * corrupted rx_ref_cycle, so the DS-TWR drops that link and everything
- * else keeps working.  That way a half-flashed network degrades instead
- * of going dark.  All frame_len checks are LOWER bounds and use this,
- * never DL_TIMESYNC_LEN. */
+ * rx_ref_cycle that reads back as the FCS, so the DS-TWR drops that link
+ * and everything else keeps working.  That way a half-flashed network
+ * degrades instead of going dark.  All frame_len checks are LOWER bounds
+ * and use this, never DL_TIMESYNC_LEN. */
 #define DL_TIMESYNC_MIN_LEN        63u
-#define DL_TS_TAIL_PAD_IDX         84u    /* 2 pad bytes 0xCC 0xDD — the DW3210
-                                           * corrupts the LAST two bytes of an
-                                           * SPI read, so the absorber has to
-                                           * be the last thing in the frame.  It
+#define DL_TS_TAIL_PAD_IDX         84u    /* 2 pad bytes 0xCC 0xDD — the FCS
+                                           * slot: the DW3210 writes its CRC
+                                           * over the last two bytes of every
+                                           * frame, so the absorber has to be
+                                           * the last thing in the frame.  It
                                            * MOVES with the frame: see the
                                            * frame-layout hard constraint above. */
 #define DL_TS_TX_TS_IDX           10u    /* 5-byte TX timestamp (lower 40 bits)    */
@@ -914,6 +962,13 @@ typedef char dl_zone_role_polarity_check[
  *             corr_dtu     (uint16 LE, reference→member path delay in DTU)
  *
  *   corr_dtu fits in 16 bit: the plausible range is 40..22,000 DTU.
+ *
+ *   ⚠ THIS FRAME HAS NO ABSORBER: its length is variable
+ *   (12 + 4N), so the FCS slot lands on the LAST TWO BYTES of the last
+ *   entry — the last member's corr_dtu reads back as the chip's CRC and
+ *   is garbage.  Known defect (the code-review report has always flagged
+ *   this frame as "no tail pad"); the fix is two pad bytes at the end of
+ *   the frame, which shifts nothing else.  See THE FCS SLOT above.
  *============================================================================*/
 #define FUNC_TWR_CORR           0xE7u   /* ref → broadcast: path corrections       */
 #define DL_TWR_CORR_HDR_LEN     12u    /* header + count + quality               */
@@ -983,7 +1038,7 @@ typedef char dl_zone_role_polarity_check[
  *                          itself is reported on every frame, so a
  *                          consumer can tell how old a fix is even when
  *                          the tag did not move it.)
- *   [30-31] pad 0xCC 0xDD (DW3210 RX corruption)
+ *   [30-31] pad 0xCC 0xDD (the FCS slot — see THE FCS SLOT above)
  *
  * THE QUALITY SCALE
  * ------------------
@@ -1021,8 +1076,8 @@ typedef char dl_zone_role_polarity_check[
  *
  * The frame grew from 22 to 24 bytes so that the flags and the residual
  * sit BEFORE the trailing pad, and from 24 to 26 bytes in M2 for the
- * zone_id.  A DW3210 receiver corrupts the LAST TWO
- * BYTES of a received frame, so the pad has to stay at the very end.
+ * zone_id.  The DW3210 writes its CRC over the LAST TWO BYTES of every
+ * frame, so the pad has to stay at the very end.
  *
  * P2-4: it grew again, to 32 bytes, for the MOTION of the tag: the
  * position of a moving tag is carried forward to the present (P0-M1), and
@@ -1034,8 +1089,8 @@ typedef char dl_zone_role_polarity_check[
  * instead of stealing bits from the height flags.
  *
  * The pad moved with the growth: it is at [30-31], the last two bytes of
- * the frame, which is where the DW3210 corrupts.  (Before this change it
- * sat at [23-24] of a 26-byte frame, so one of the two corrupt bytes
+ * the frame, which is where the FCS lands.  (Before this change it
+ * sat at [23-24] of a 26-byte frame, so one of the two FCS bytes
  * fell on the payload's tail and not on the absorber.)
  *
  * The tag is a pure receiver in the TDMA grid.  Its report goes out in the
@@ -1083,20 +1138,22 @@ typedef char dl_zone_role_polarity_check[
 #define DL_POS_VX_IDX              24u   /* int16 LE, cm/s */
 #define DL_POS_VY_IDX              26u   /* int16 LE, cm/s */
 #define DL_POS_AGE_MS_IDX          28u   /* uint16 LE, ms */
-#define DL_POS_TAIL_PAD_IDX        30u   /* the two absorber bytes         */
+#define DL_POS_TAIL_PAD_IDX        30u   /* the two absorber bytes (the FCS
+                                           * slot — see THE FCS SLOT above)  */
 /* The zone the fix was solved in (M2).  DL_ZONE_ID_NONE means "this report
  * carries no position" — the consumer must not draw it. */
 #define DL_POS_ZONE_IDX            22u
 /* --- how LONG a report has to be before a field may be READ -------------
  *
- * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and a
- * DW3210 corrupts the LAST TWO bytes of every received frame.  So in
- * each format the two bytes at its end are the corrupt ones, and a field
- * that sits behind them in a LONGER format is garbage in a shorter one:
+ * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and the
+ * DW3210 writes its CRC over the LAST TWO bytes of every frame — the FCS
+ * slot.  So in each format the two bytes at its end are the FCS, and a
+ * field that sits behind them in a LONGER format reads back as the CRC in
+ * a shorter one:
  *
  *   - the ZONE is at [22].  In the 24-byte format the absorber was at
- *     [22-23] -- so in a 23/24-byte frame the zone is one of the two
- *     CORRUPTED bytes: a random zone.  A tag that suddenly reads as
+ *     [22-23] -- so in a 23/24-byte frame the zone IS one of the two
+ *     FCS bytes: a random zone.  A tag that suddenly reads as
  *     "solved in zone 3" is a tag whose coordinates are about to be
  *     read in the WRONG coordinate system.  The zone is therefore only
  *     read from a frame of at least DL_POS_MIN_ZONE_LEN (26) bytes,
@@ -1104,8 +1161,9 @@ typedef char dl_zone_role_polarity_check[
  *     it.
  *   - the MOTION fields sit at [23..29].  They are only read from a
  *     FULL DL_POS_REPORT_LEN (32) frame: in a shorter one the tail of
- *     the age is missing, and the age would be read as a random large
- *     number (which then extrapolates the position by metres).
+ *     the age is missing (or is the CRC), and the age would be read as a
+ *     random large number (which then extrapolates the position by
+ *     metres).
  *
  * These are the ONLY thresholds: a consumer that wants a field has to
  * ask for it by name, and gets "not there" instead of noise. */
@@ -1503,7 +1561,7 @@ static inline uint16_t dl_pos_u16(float v)
  * that reads the fields by their OFFSET cannot tell the layouts apart: the
  * offsets are the same, but the MEANING of the tail is not -- in the
  * 26-byte layout there is no second flag byte at all, and the two bytes
- * that follow the zone are the absorber (which a DW3210 corrupts).
+ * that follow the zone are the absorber (the FCS slot — see THE FCS SLOT).
  *
  * So the second flag byte carries a two-bit FORMAT VERSION (bit 7..6):
  *
@@ -2050,6 +2108,56 @@ int tdoa_solve_tracked(const dl_anchor_entry_t *anchors,
  * dl_set_beacon_interval()" and the later "void ... (uint16_t)" definition
  * is a hard error ("conflicting types"). */
 void dl_set_beacon_interval(uint16_t ms);
+
+/*============================================================================
+ * COMPILE-TIME GUARDS FOR THE FCS SLOT
+ *
+ * The rule (see THE FCS SLOT at the top of this file): the FCS slot is the
+ * last two bytes of a frame, and NO live field may live inside it.  These
+ * assertions make the rule a COMPILE ERROR instead of a comment, so a
+ * frame that grows a field into the FCS slot cannot be merged.
+ *
+ * armcc5 has no _Static_assert, so the project uses the negative-array-size
+ * trick (the same one P3-11 uses for the frame header):
+ *
+ *     typedef char check[cond ? 1 : -1];
+ *
+ * The typedef is at file scope, so it costs nothing at run time, and every
+ * translation unit that includes this header checks the rule — including
+ * the host tests, which is why the rule is verified even though nothing has
+ * been flashed yet.
+ *==========================================================================*/
+#define DL_STATIC_ASSERT(cond, tag) \
+    typedef char dl_static_assert_##tag[(cond) ? 1 : -1]
+
+/* the beacon: the absorber IS the FCS slot, and the last live field
+ * (the TWTT age at [82..83]) stops exactly in front of it */
+DL_STATIC_ASSERT(DL_TS_TAIL_PAD_IDX + 2u == DL_TIMESYNC_LEN,
+                 ts_fcs_slot_is_the_last_two_bytes);
+DL_STATIC_ASSERT(DL_TS_TWTT_AGE_IDX + 2u <= DL_TS_TAIL_PAD_IDX,
+                 ts_live_fields_stop_before_the_fcs_slot);
+
+/* the position report: same shape */
+DL_STATIC_ASSERT(DL_POS_TAIL_PAD_IDX + 2u == DL_POS_REPORT_LEN,
+                 pos_fcs_slot_is_the_last_two_bytes);
+DL_STATIC_ASSERT(DL_POS_AGE_MS_IDX + 2u <= DL_POS_TAIL_PAD_IDX,
+                 pos_live_fields_stop_before_the_fcs_slot);
+
+/* the network ack */
+DL_STATIC_ASSERT(DL_TS_NETACK_PAD_IDX + 2u == FUNC_NETWORK_ACK_LEN,
+                 netack_fcs_slot_is_the_last_two_bytes);
+DL_STATIC_ASSERT(DL_TS_NETACK_REF_RANK_IDX + 2u <= DL_TS_NETACK_PAD_IDX,
+                 netack_live_fields_stop_before_the_fcs_slot);
+
+/* the two TWTT frames */
+DL_STATIC_ASSERT(DL_ZS_REQ_PAD_IDX + 2u == FUNC_ZONE_SYNC_REQ_LEN,
+                 zsreq_fcs_slot_is_the_last_two_bytes);
+DL_STATIC_ASSERT(DL_ZS_TXTS_IDX + DL_ZS_TXTS_LEN <= DL_ZS_REQ_PAD_IDX,
+                 zsreq_live_fields_stop_before_the_fcs_slot);
+DL_STATIC_ASSERT(DL_ZS_RSP_PAD_IDX + 2u == FUNC_ZONE_SYNC_RSP_LEN,
+                 zsrsp_fcs_slot_is_the_last_two_bytes);
+DL_STATIC_ASSERT(DL_ZS_ECHO_IDX + DL_ZS_TXTS_LEN <= DL_ZS_RSP_PAD_IDX,
+                 zsrsp_live_fields_stop_before_the_fcs_slot);
 
 #ifdef __cplusplus
 }

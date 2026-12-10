@@ -549,8 +549,9 @@ static void ota_send_ack(uint16_t dst_addr, uint16_t src_addr,
                           uint16_t seq, uint8_t status)
 {
     /* 16 bytes = 10B header + 3B payload + 3B pad.
-     * DW3210 corrupts last 2 bytes of SPI read; 3B pad ensures the
-     * critical status byte (ack[12]) is 4 bytes from frame end.
+     * The LAST two bytes of a frame are the FCS slot (the DW3210's IEEE
+     * 802.15.4 CRC-16 lands there); the 3B pad keeps the critical status
+     * byte (ack[12]) 4 bytes from the frame end.
      * Seq is now 16-bit (2B) — fixes overflow at 256 chunks. */
     uint8_t ack[16];
 
@@ -576,8 +577,8 @@ static void ota_send_ack(uint16_t dst_addr, uint16_t src_addr,
     ack[11] = (seq >> 8) & 0xFF;   /* seq high */
     ack[12] = status;              /* 0=OK, 1=CRC error, 2=flash error */
     ack[13] = 0xCC;                /* pad */
-    ack[14] = 0xDD;                /* pad — these last 2 bytes may be */
-    ack[15] = 0xEE;                /*       corrupted by DW3210 SPI bug */
+    ack[14] = 0xDD;                /* pad — the last two bytes of the */
+    ack[15] = 0xEE;                /*       frame are the FCS slot */
 
     /* 1× burst — sufficient for reliable ACK.
      * MUST disable EXTI IRQ during TX: a frame arriving during the

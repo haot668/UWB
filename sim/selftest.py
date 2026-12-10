@@ -1390,8 +1390,9 @@ def run():
     # --------------------------------------------------------------- #
     #  3j-quater. 位置报只能读到它够得着的地方（P1-3）
     #
-    #  位置报长过三次（22 → 24 → 26 → 32 字节），而 DW3210 破坏收到的
-    #  帧的**最后两个字节**。于是每种格式的最后两个字节都是坏的：
+    #  位置报长过三次（22 → 24 → 26 → 32 字节），而**帧的最后两个字节是
+    #  FCS 槽**（DW3210 在硬件里算 IEEE 802.15.4 的 CRC-16 并写在那儿）。
+    #  于是每种格式的最后两个字节都读不到有效数据：
     #  zone 在 [22]，24 字节格式的吸收垫就在 [22-23] ⇒ 23/24 字节的帧
     #  带的是**随机的 zone**；运动字段在 [23..29]，必须满 32 字节才能
     #  读，否则 age 少一截、读出来是随机大数（上位机再拿它外推几米）。
@@ -1402,9 +1403,9 @@ def run():
           proto.DL_POS_REPORT_LEN, 32)
     _b = bytearray(proto.DL_POS_REPORT_LEN)
     _b[proto.DL_POS_ZONE_IDX] = 3
-    ck.eq("P1-3: a 24-byte frame has no zone (the byte is corrupted)",
+    ck.eq("P1-3: a 24-byte frame has no zone (the byte is in the FCS slot)",
           proto.pos_frame_zone(_b[:24]), proto.DL_ZONE_ID_NONE)
-    ck.eq("P1-3: a 23-byte frame has no zone (the byte is corrupted)",
+    ck.eq("P1-3: a 23-byte frame has no zone (the byte is in the FCS slot)",
           proto.pos_frame_zone(_b[:23]), proto.DL_ZONE_ID_NONE)
     ck.eq("P1-3: a 26-byte frame carries its zone",
           proto.pos_frame_zone(_b[:26]), 3)
@@ -1491,6 +1492,34 @@ def run():
              ("PV_LEGACY" in _host3) and ("PV_CURRENT" in _host3), "")
     ck.check("P3: the host refuses an unknown version",
              "pv not in (PV_LEGACY, PV_CURRENT)" in _host3, "")
+
+    # --------------------------------------------------------------- #
+    #  3j-seis. FCS 槽不变量（IEEE 802.15.4 CRC-16）
+    #
+    #  **帧的最后两个字节是 FCS 槽**：DW3210 在硬件里算 CRC-16 并写在那
+    #  两字节上（dwt_writetxdata 只拷 len−2 字节），所以我们写在那儿的
+    #  东西从不上天。**任何活字段都不许落进 FCS 槽**。
+    #
+    #  固件用 DL_STATIC_ASSERT 把这条钉死（armcc5 没有 _Static_assert，
+    #  用 typedef char x[cond?1:-1]）。这里镜像同一组断言：条件在 Python
+    #  里重算一遍，标签也在头文件里查一遍 —— 少一个都不行。
+    #
+    #  ⚠ 曾经把这件事写成"DW3210 破坏帧的最后两字节"，那个因果是错的
+    #  （是 802.15.4 的标准帧尾，不是芯片缺陷），错一次就让 P2-M4 审查
+    #  按错误前提白查了一轮。所以措辞本身也要有人守着。
+    # --------------------------------------------------------------- #
+    _hdr = proto.PROTO_HEADER_TEXT
+    ck.check("FCS: the header defines the compile-time guard",
+             "define DL_STATIC_ASSERT" in _hdr, "")
+    for _tag, _cond in proto.FCS_ASSERTIONS:
+        ck.check("FCS: the guard '%s' holds" % _tag, bool(_cond), "")
+        ck.check("FCS: the guard '%s' is in the header" % _tag,
+                 _tag in _hdr, "")
+    ck.eq("FCS: there are ten compile-time guards",
+          len(proto.FCS_ASSERTIONS), 10)
+    ck.check("FCS: the old wrong wording is gone from the header",
+             ("corrupts the LAST TWO bytes" not in _hdr) and
+             ("破坏" not in _hdr), "")
 
     # --------------------------------------------------------------- #
     #  3k. 上位机的平滑层（P0-1）

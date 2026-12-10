@@ -2033,8 +2033,9 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         /* P1-3 (batch 3): the zone may only be read from a frame that is
          * LONG ENOUGH to carry it with a clean absorber behind it.  In the
          * 24-byte format the absorber sat at [22-23] -- the very byte the
-         * zone lives in -- and a DW3210 corrupts exactly those two bytes,
-         * so a 23/24-byte frame carried a RANDOM zone.  A random zone is
+         * zone lives in -- and that pair IS the FCS slot (the DW3210's
+         * IEEE 802.15.4 CRC-16 lands there), so a 23/24-byte frame
+         * carried a RANDOM zone.  A random zone is
          * worse than no zone: the same (x,y) means different things in
          * different zones, so the tag's coordinates would be read in the
          * wrong coordinate system.  DL_POS_MIN_ZONE_LEN (26) is the first
@@ -3133,13 +3134,15 @@ static void gateway_find(const char *cmd)
         uint16_t dst = parse_uid(uid_str);
 
         /* Forward FIND to anchor via UWB, wait for FIND_ACK (0xF3).
-         * FIND_REQ is only 11B — DW3210 corrupts last 2B of short frames.
-         * Pad 2 extra bytes (13B total) to move func+payload out of danger zone. */
+         * FIND_REQ is only 11B — the last two bytes of a frame are the
+         * FCS slot (the DW3210's IEEE 802.15.4 CRC-16 lands there).
+         * Pad 2 extra bytes (13B total) to move func+payload out of the
+         * FCS slot. */
         {
             int _r, ack_ok = 0;
             uint8_t payload[3];
             payload[0] = (uint8_t)on_off;
-            payload[1] = 0xCC;  /* padding — avoids DW3210 last-2B RX bug */
+            payload[1] = 0xCC;  /* padding — keeps the payload out of the FCS slot */
             payload[2] = 0xDD;  /* padding */
             for (_r = 0; _r < 3 && !ack_ok; _r++) {
                 gateway_send_uwb_ack(dst, FUNC_FIND_REQ, payload, 3);
@@ -3274,7 +3277,7 @@ static void gateway_coord_write(const char *cmd)
         payload[0] = x & 0xFF;  payload[1] = (x >> 8) & 0xFF;
         payload[2] = y & 0xFF;  payload[3] = (y >> 8) & 0xFF;
         payload[4] = z & 0xFF;  payload[5] = (z >> 8) & 0xFF;
-        payload[6] = 0xCC;       /* pad — avoid DW3210 last-2B RX corruption */
+        payload[6] = 0xCC;       /* pad — keeps the payload out of the FCS slot */
         payload[7] = 0xDD;       /* pad */
 
         /* Write coordinate directly — do NOT send PREP_CMD first.
@@ -4246,8 +4249,9 @@ void gateway_poll_uart(void)
          * Master responds with 0xF1 ACK.  30 rapid sends at 10ms intervals
          * (300ms total) guarantees at least one lands in an RX window.
          * Payload: total_size(4B LE) + pad(2B) = 6B.
-         * Pad absorbs DW3210 last-2B RX corruption — without it the
-         * upper 2 bytes of total_size get clobbered. */
+         * The pad keeps the payload out of the FCS slot (the last two
+         * bytes of a frame carry the DW3210's CRC-16) — without it the
+         * upper 2 bytes of total_size land in the FCS slot. */
         {
             int ack_ok = 0, burst;
             uint8_t prep_pay[6];
@@ -4255,8 +4259,8 @@ void gateway_poll_uart(void)
             prep_pay[1] = (uint8_t)((ota_total_size >> 8) & 0xFF);
             prep_pay[2] = (uint8_t)((ota_total_size >> 16) & 0xFF);
             prep_pay[3] = (uint8_t)((ota_total_size >> 24) & 0xFF);
-            prep_pay[4] = 0xCC;  /* pad — absorbed by DW3210 RX corruption */
-            prep_pay[5] = 0xDD;  /* pad — absorbed by DW3210 RX corruption */
+            prep_pay[4] = 0xCC;  /* pad — keeps the payload out of the FCS slot */
+            prep_pay[5] = 0xDD;  /* pad */
 
             /* Diagnostic: print ota_total_size and prep_pay content */
             { char _d[32]; const char _h[] = "0123456789ABCDEF"; int _di = 0;
@@ -4467,7 +4471,7 @@ void gateway_poll_uart(void)
         ota_active    = 0;
         ota_arq_state = OTA_ARQ_IDLE;
 
-        /* Pad to 13B to avoid DW3210 last-2B RX corruption (func=byte9).
+        /* Pad to 13B to keep the payload out of the FCS slot (func=byte9).
          * Send 3× with 100ms spacing — OTA_END has no ACK, must not be lost. */
         { int _r;
           for (_r = 0; _r < 3; _r++) {

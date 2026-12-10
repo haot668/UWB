@@ -587,8 +587,9 @@ static uint8_t  s_report_buf[DL_POS_REPORT_LEN];
  *
  * The frame grew to 24 bytes so that the flags byte and the residual sit
  * BEFORE the two-byte tail pad, then to 26 for the zone (M2) and to 32 for
- * the motion (P2-4): a DW3210 receiver corrupts the LAST two bytes of a
- * frame, so the pad has to stay at the very end.  It is at [30-31] now.
+ * the motion (P2-4): the LAST two bytes of a frame are the FCS slot (the
+ * DW3210's IEEE 802.15.4 CRC-16 lands there), so the pad has to stay at
+ * the very end.  It is at [30-31] now.
  *==========================================================================*/
 static void tag_build_pos_report(uint8_t *pkt)
 {
@@ -704,10 +705,11 @@ static void tag_build_pos_report(uint8_t *pkt)
     pkt[DL_POS_VY_IDX + 1] = (uint8_t)(((uint16_t)vy >> 8) & 0xFF);
     pkt[DL_POS_AGE_MS_IDX]     = (uint8_t)(age_ms & 0xFF);
     pkt[DL_POS_AGE_MS_IDX + 1] = (uint8_t)((age_ms >> 8) & 0xFF);
-    /* [30..31] pad — the last two bytes of a received frame are corrupted
-     * by a DW3210, so they carry nothing but the absorber.  The pad MOVED
-     * with the growth of the frame (P2-4): it has to be the last two
-     * bytes of the frame, and the frame grew by six bytes. */
+    /* [30..31] pad — the last two bytes of a frame are the FCS slot (the
+     * DW3210's IEEE 802.15.4 CRC-16 lands there), so they carry nothing
+     * but the absorber.  The pad MOVED with the growth of the frame
+     * (P2-4): it has to be the last two bytes of the frame, and the frame
+     * grew by six bytes. */
     pkt[DL_POS_TAIL_PAD_IDX]     = 0xCC;
     pkt[DL_POS_TAIL_PAD_IDX + 1] = 0xDD;
 }

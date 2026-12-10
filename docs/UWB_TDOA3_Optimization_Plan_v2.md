@@ -483,7 +483,9 @@ v1 §4.2.2 的新表**与实际布局全面冲突**（P0-1）：
 
 ### 6.3 帧尾 pad 规则（不可破）
 
-DW3210 通过 SPI 读帧时**最后 2 字节会被破坏**。因此：
+**帧的最后 2 字节是 FCS 槽** —— IEEE 802.15.4 的标准帧尾：DW3210 在硬件里算
+CRC-16 并写在那两字节上（`dwt_writetxdata()` 只拷 `len-2` 字节），接收方读回来的
+那两字节就是芯片的 CRC。因此：
 - 每帧的**最后 2 字节必须是吸收 pad**（现有 `0xCC 0xDD`）；
 - 所有 `frame_len` 检查是**下限**（`DL_TIMESYNC_MIN_LEN 63` < `DL_TIMESYNC_LEN 67`）；
 - §5.1.3 扩宽 `FUNC_TWR_CORR` 后，**必须补尾部 pad**，且 `DL_TWR_CORR_MIN_LEN` 同步下调。

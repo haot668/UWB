@@ -1515,9 +1515,9 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
      * contributes the distance to the ORIGIN and drags the whole solution
      * towards (0,0) — the Tag must be able to tell that case apart. */
     if (s_coord_valid) pkt[DL_TS_FLAGS_IDX] |= DL_TS_FLAG_COORD_VALID;
-    /* Legacy filler at [50-51].  It does NOT absorb anything: the DW3210
-     * corrupts the LAST two bytes of the frame, which are now the
-     * 0xCC 0xDD tail pad at [63-64]. */
+    /* Legacy filler at [50-51].  It does NOT absorb anything: the FCS slot
+     * is the LAST two bytes of the frame, which are now the
+     * 0xCC 0xDD tail pad at [84-85]. */
     pkt[DL_TS_COORD_IDX + 6] = 0xCC;
     pkt[DL_TS_COORD_IDX + 7] = 0xDD;
 
@@ -1576,14 +1576,15 @@ static void anchor_tx_timesync(uint64_t scheduled_tx, uint16_t cycle_id)
         pkt[DL_TS_FLAGS_IDX] &= (uint8_t)~DL_TS_FLAG_ZONE_REF_VALID;
     }
 
-    /* The tail pad — the LAST two bytes of a frame read back over SPI are
-     * corrupted by the DW3210 (see downlink_protocol.h), so the absorber
-     * has to be exactly there.  That is why rx_ref_cycle stays at [61-62]
-     * and the pad sits at the very end of the frame: the frame is
-     * DL_TIMESYNC_LEN bytes long, and every live field (the reception
-     * counters and the TWTT status included) is in front of the absorber.
-     * With the old 63-byte frame the cycle id itself was the corrupted
-     * pair and the Root's DS-TWR could never close.
+    /* The tail pad — the LAST two bytes of a frame are the FCS slot: the
+     * DW3210 computes the IEEE 802.15.4 CRC-16 and writes it over them,
+     * so the two bytes we write there never reach the air (see
+     * downlink_protocol.h, "THE FCS SLOT").  That is why rx_ref_cycle
+     * stays at [61-62] and the pad sits at the very end of the frame: the
+     * frame is DL_TIMESYNC_LEN bytes long, and every live field (the
+     * reception counters and the TWTT status included) is in front of the
+     * absorber.  With the old 63-byte frame the cycle id itself was in
+     * the FCS slot and the Root's DS-TWR could never close.
      *
      * R4: when the frame grew (the counters at [73-80] and the TWTT
      * status at [81]), the pad MOVED with it — the rule is
@@ -2416,8 +2417,8 @@ static void anchor_send_network_ack(void)
     ack[DL_TS_NETACK_ZONE_IDX] = g_anchor.zone_id;
     ack[DL_TS_NETACK_REF_RANK_IDX]     = (uint8_t)(g_anchor.zone_ref_rank & 0xFF);
     ack[DL_TS_NETACK_REF_RANK_IDX + 1] = (uint8_t)(g_anchor.zone_ref_rank >> 8);
-    /* Tail pad — the last two bytes of a received frame are corrupted by the
-     * DW3210, and the gateway reads this frame. */
+    /* Tail pad — the last two bytes of a frame are the FCS slot (the
+     * DW3210's CRC lands there), and the gateway reads this frame. */
     ack[DL_TS_NETACK_PAD_IDX]     = 0xCC;
     ack[DL_TS_NETACK_PAD_IDX + 1] = 0xDD;
 
@@ -3304,8 +3305,9 @@ static void anchor_handle_coord_read(uint16_t src_uid)
      * one -- and an anchor without a coordinate contributes a (0,0) point
      * to the TDOA solve, which drags the answer towards the origin.
      *
-     * The tail stays pad: a DW3210 corrupts the LAST TWO bytes of a
-     * received frame, so the absorber has to be the last thing in it. */
+     * The tail stays pad: the LAST TWO bytes of a frame are the FCS slot
+     * (the DW3210's CRC lands there), so the absorber has to be the last
+     * thing in it. */
     rep[16] = s_coord_valid ? GW_COORD_FLAG_VALID : 0x00;
     rep[17] = 0xEE;
     rep[18] = 0xCC; rep[19] = 0xDD;

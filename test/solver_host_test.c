@@ -1551,11 +1551,12 @@ int main(void)
 
     /* ── case 28: a report may only be read as far as it REACHES ────────
      *
-     * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and a
-     * DW3210 corrupts the LAST TWO bytes of a received frame.  In the
-     * 24-byte format the absorber sat at [22-23] -- the very byte the
-     * zone lives in -- so a 23/24-byte frame carried a RANDOM zone, and
-     * a random zone is read in the WRONG coordinate system.  The motion
+     * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and the
+     * LAST TWO bytes of a received frame are the FCS slot (the DW3210's
+     * IEEE 802.15.4 CRC-16 lands there).  In the 24-byte format the
+     * absorber sat at [22-23] -- the very byte the zone lives in -- so a
+     * 23/24-byte frame carried a RANDOM zone, and a random zone is read
+     * in the WRONG coordinate system.  The motion
      * fields are only read out of a FULL 32-byte frame: a shorter one is
      * missing the tail of the age, and the age would be read as a random
      * large number.
@@ -1608,9 +1609,9 @@ int main(void)
         expect(dl_pos_frame_age_ms(f, DL_POS_MIN_ZONE_LEN) == 0u,
                "case 28: a 26-byte frame must not report an age");
 
-        /* the 23/24-byte formats: the zone byte IS one of the two the
-         * DW3210 corrupts -- it must not be believed */
-        f[DL_POS_ZONE_IDX] = 3u;   /* what the corrupted byte may read */
+        /* the 23/24-byte formats: the zone byte IS in the FCS slot -- it
+         * must not be believed */
+        f[DL_POS_ZONE_IDX] = 3u;   /* what the FCS-slot byte may read */
         expect(dl_pos_frame_zone(f, 24u) == DL_ZONE_ID_NONE,
                "case 28: a 24-byte frame must not be believed about the zone");
         expect(dl_pos_frame_zone(f, 23u) == DL_ZONE_ID_NONE,
@@ -1620,7 +1621,7 @@ int main(void)
         expect(dl_pos_frame_age_ms(f, 24u) == 0u,
                "case 28: a 24-byte frame must not report an age");
         printf("    a 23/24-byte frame: the zone reads 'none', the motion"
-               " reads zero (the bytes are the DW3210's)\n");
+               " reads zero (those bytes are the FCS slot)\n");
     }
 
     /* ── case 29: WHICH FORMAT is this report? (P3) ────────────────────
