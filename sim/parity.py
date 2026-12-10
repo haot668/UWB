@@ -383,6 +383,8 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_POS_FLAG_ALL", 1),
         ("proto.DL_POS2_FLAG_ALL", proto.DL_POS2_FLAG_ALL,
          "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_ALL", 1),
+        ("proto.DL_POS_MIN_ZONE_LEN", proto.DL_POS_MIN_ZONE_LEN,
+         "shared/shared_data/downlink_protocol.h", "DL_POS_MIN_ZONE_LEN", 1),
 
         # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
         # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.

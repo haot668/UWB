@@ -948,7 +948,7 @@ typedef char dl_zone_role_polarity_check[
 #define DL_FB_CONFIDENCE_IDX       24u
 
 /*============================================================================
- * Tag Position Report (26 bytes)
+ * Tag Position Report (32 bytes -- see DL_POS_REPORT_LEN)
  *   [0-1]   frame type 0x41 0x88
  *   [2]     sequence (per tag, incremented per report)
  *   [3-4]   source EUI64 tag 0xCA 0xDE
@@ -1057,6 +1057,76 @@ typedef char dl_zone_role_polarity_check[
 /* The zone the fix was solved in (M2).  DL_ZONE_ID_NONE means "this report
  * carries no position" — the consumer must not draw it. */
 #define DL_POS_ZONE_IDX            22u
+/* --- how LONG a report has to be before a field may be READ -------------
+ *
+ * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and a
+ * DW3210 corrupts the LAST TWO bytes of every received frame.  So in
+ * each format the two bytes at its end are the corrupt ones, and a field
+ * that sits behind them in a LONGER format is garbage in a shorter one:
+ *
+ *   - the ZONE is at [22].  In the 24-byte format the absorber was at
+ *     [22-23] -- so in a 23/24-byte frame the zone is one of the two
+ *     CORRUPTED bytes: a random zone.  A tag that suddenly reads as
+ *     "solved in zone 3" is a tag whose coordinates are about to be
+ *     read in the WRONG coordinate system.  The zone is therefore only
+ *     read from a frame of at least DL_POS_MIN_ZONE_LEN (26) bytes,
+ *     the first format that carried it with a clean absorber behind
+ *     it.
+ *   - the MOTION fields sit at [23..29].  They are only read from a
+ *     FULL DL_POS_REPORT_LEN (32) frame: in a shorter one the tail of
+ *     the age is missing, and the age would be read as a random large
+ *     number (which then extrapolates the position by metres).
+ *
+ * These are the ONLY thresholds: a consumer that wants a field has to
+ * ask for it by name, and gets "not there" instead of noise. */
+#define DL_POS_MIN_ZONE_LEN       26u
+/* The zone of a report, or DL_ZONE_ID_NONE when the frame is too short to
+ * carry one.  ONE place decides it, so that the gateway and the host
+ * test cannot drift apart. */
+static inline uint8_t dl_pos_frame_zone(const uint8_t *f, uint16_t len)
+{
+    if (len < (uint16_t)DL_POS_MIN_ZONE_LEN) {
+        return (uint8_t)DL_ZONE_ID_NONE;
+    }
+    return f[DL_POS_ZONE_IDX];
+}
+/* Does this frame carry the MOTION part at all?  Only a FULL frame
+ * does -- see the note above. */
+static inline int dl_pos_frame_has_motion(uint16_t len)
+{
+    return (len >= (uint16_t)DL_POS_REPORT_LEN);
+}
+static inline uint8_t dl_pos_frame_flags2(const uint8_t *f, uint16_t len)
+{
+    if (!dl_pos_frame_has_motion(len)) {
+        return (uint8_t)0;
+    }
+    return f[DL_POS_FLAGS2_IDX];
+}
+static inline int16_t dl_pos_frame_vx(const uint8_t *f, uint16_t len)
+{
+    if (!dl_pos_frame_has_motion(len)) {
+        return (int16_t)0;
+    }
+    return (int16_t)(f[DL_POS_VX_IDX] |
+                     ((uint16_t)f[DL_POS_VX_IDX + 1] << 8));
+}
+static inline int16_t dl_pos_frame_vy(const uint8_t *f, uint16_t len)
+{
+    if (!dl_pos_frame_has_motion(len)) {
+        return (int16_t)0;
+    }
+    return (int16_t)(f[DL_POS_VY_IDX] |
+                     ((uint16_t)f[DL_POS_VY_IDX + 1] << 8));
+}
+static inline uint16_t dl_pos_frame_age_ms(const uint8_t *f, uint16_t len)
+{
+    if (!dl_pos_frame_has_motion(len)) {
+        return (uint16_t)0;
+    }
+    return (uint16_t)(f[DL_POS_AGE_MS_IDX] |
+                      ((uint16_t)f[DL_POS_AGE_MS_IDX + 1] << 8));
+}
 #define TAG_REPORT_DELAY_US       3000u  /* 3.0 ms after the guard start      */
 /* The ALOHA jitter spreads the reports of the tags that share the guard
  * time of slot 0.  The window used to be 2.0 ms, i.e. the reports of N tags

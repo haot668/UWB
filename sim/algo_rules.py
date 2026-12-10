@@ -856,11 +856,17 @@ def _r_motion_report_flags():
         return False, "tag 没有把超速的拟合标成 SPEED_CAPPED"
 
     # --- the frame has to carry them, tag writes / gateway reads ------ #
-    for name in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
-                 "DL_POS_AGE_MS_IDX"):
+    # The gateway may read the field itself (frame[SYM]) or through the
+    # header's helper (dl_pos_frame_*), which owns the offset AND the
+    # "is the frame long enough" rule (P1-3).
+    for name, fn in (("DL_POS_FLAGS2_IDX", "dl_pos_frame_flags2"),
+                     ("DL_POS_VX_IDX", "dl_pos_frame_vx"),
+                     ("DL_POS_VY_IDX", "dl_pos_frame_vy"),
+                     ("DL_POS_AGE_MS_IDX", "dl_pos_frame_age_ms")):
         if not _has(TAG_C, r"pkt\s*\[\s*%s\s*\]" % name):
             return False, "tag 的位置报里没有写 %s" % name
-        if not _has(GW_C, r"frame\s*\[\s*%s\s*\]" % name):
+        if not (_has(GW_C, r"frame\s*\[\s*%s\s*\]" % name) or
+                _has(GW_C, r"%s\s*\(\s*frame\s*,\s*len\s*\)" % fn)):
             return False, "网关没有从 %s 读" % name
 
     # --- the Python codec: the same contract on the third side -------- #
@@ -1042,6 +1048,61 @@ def _r_reject_reason():
                   "SPEED_CAP），放在 flags2 的 bit3~5；固件与模拟器同码同序")
 
 
+def _r_pos_frame_thresholds():
+    """位置报只能读到它**够得着**的地方（网关解析收口）。
+
+    位置报长过三次（22 → 24 → 26 → 32 字节），而 DW3210 **破坏收到的
+    帧的最后两个字节**。所以每一种格式的最后两个字节都是坏的：
+      - zone 在 [22]，24 字节格式的吸收垫就在 [22-23] ⇒ 23/24 字节的帧
+        带的是**随机的 zone**（比没有 zone 更糟：同一个 (x,y) 在不同的
+        zone 里意思不同）；
+      - 运动字段在 [23..29]，必须**满 32 字节**才能读，否则 age 少一截、
+        读出来是随机大数。
+    """
+    # --- the thresholds live in the header --------------------------- #
+    for name in ("DL_POS_MIN_ZONE_LEN", "DL_POS_REPORT_LEN"):
+        if not _has(PROTO_C, name):
+            return False, "协议里没有 %s" % name
+    for fn in ("dl_pos_frame_zone", "dl_pos_frame_has_motion"):
+        if not _has(PROTO_C, fn):
+            return False, "协议里没有 %s()（网关与宿主测试共用它）" % fn
+
+    # --- the gateway may NOT use the old thresholds ------------------ #
+    if _has(GW_C, r"DL_POS_ZONE_IDX\s*\+\s*1"):
+        return False, ("网关还在用 'zone 的下标 + 1' 当门槛"
+                       "（23 字节的帧里那正是被破坏的字节）")
+    if _has(GW_C, r"DL_POS_TAIL_PAD_IDX\s*\+\s*1"):
+        return False, ("网关还在用 'pad 的下标 + 1' 当门槛"
+                       "（31 字节的帧里 age 少一截）")
+    if not _has(GW_C, r"dl_pos_frame_zone\s*\(\s*frame\s*,\s*len\s*\)"):
+        return False, "网关没有用 dl_pos_frame_zone() 读 zone"
+    if not _has(GW_C, r"dl_pos_frame_has_motion\s*\(\s*len\s*\)"):
+        return False, "网关没有用 dl_pos_frame_has_motion() 判断运动字段"
+
+    # --- the numbers ------------------------------------------------- #
+    if proto.DL_POS_MIN_ZONE_LEN != 26:
+        return False, ("zone 的门槛是 %d 字节，应该是 26"
+                       % proto.DL_POS_MIN_ZONE_LEN)
+    if proto.DL_POS_REPORT_LEN != 32:
+        return False, ("位置报是 %d 字节，应该是 32" % proto.DL_POS_REPORT_LEN)
+
+    # --- the Python mirror behaves the same way ---------------------- #
+    _b = bytearray(proto.DL_POS_REPORT_LEN)
+    _b[proto.DL_POS_ZONE_IDX] = 3
+    if proto.pos_frame_zone(_b[:24]) != proto.DL_ZONE_ID_NONE:
+        return False, "模拟器还相信 24 字节帧里的 zone（那是坏字节）"
+    if proto.pos_frame_zone(_b[:23]) != proto.DL_ZONE_ID_NONE:
+        return False, "模拟器还相信 23 字节帧里的 zone（那是坏字节）"
+    if proto.pos_frame_zone(_b[:26]) != 3:
+        return False, "模拟器读不出 26 字节帧里的 zone"
+    if proto.pos_frame_has_motion(_b[:26]):
+        return False, "模拟器在 26 字节的帧里读出了运动字段"
+    if not proto.pos_frame_has_motion(_b):
+        return False, "模拟器读不出 32 字节帧里的运动字段"
+    return True, ("zone 至少 26 字节、运动字段必须满 32 字节；"
+                  "网关与宿主测试共用头文件里的同一套判据")
+
+
 def _py_const(text, name):
     """取一个 Python 源码里的常量值（``NAME = 12.5``）。取不到返回 None。"""
     m = re.search(r"^\s*%s\s*=\s*([0-9.]+)" % re.escape(name), text,
@@ -1123,6 +1184,7 @@ RULES = (
     ("motion", "位置报带外推标志与速度（P2-4）", _r_motion_report_flags),
     ("motion", "外推标志按位移量置位（P1-2）", _r_extrap_displacement),
     ("motion", "位置报带拒绝原因枚举（P3-12）", _r_reject_reason),
+    ("motion", "位置报只能读到它够得着的地方（P1-3）", _r_pos_frame_thresholds),
     ("host", "上位机的平滑层不再抵消外推（P0-1）", _r_host_smoothing),
 )
 

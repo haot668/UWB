@@ -8,7 +8,7 @@
  *    3. Every ~50 ms: collect active trackers, compute pairwise TDOAs,
  *       solve 2D position with Gauss-Newton
  *    4. UART output: P,seq,X=...,Y=...,Z=...,Q=...
- *    5. TX 22-byte Position Report to gateway for +POS display
+ *    5. TX 32-byte Position Report to gateway for +POS display
  *
  *  No TDMA, no slot sync, no DLY_RS calibration.
  *
@@ -544,13 +544,14 @@ static uint8_t  s_report_buf[DL_POS_REPORT_LEN];
  * version, the UWB frame a sequence counter) — so a parser had to know
  * which link it was looking at, and the two could not be compared.
  *
- * Now ONE builder fills ONE 24-byte frame, and the very same bytes go out
+ * Now ONE builder fills ONE 32-byte frame, and the very same bytes go out
  * over the air and over the wire.  (The local frame also used to send
  * z = 0 while the radio frame sent the real height.)
  *
  * The frame grew to 24 bytes so that the flags byte and the residual sit
- * BEFORE the two-byte tail pad: a DW3210 receiver corrupts the LAST two
- * bytes of a frame, so the pad has to stay at the very end.
+ * BEFORE the two-byte tail pad, then to 26 for the zone (M2) and to 32 for
+ * the motion (P2-4): a DW3210 receiver corrupts the LAST two bytes of a
+ * frame, so the pad has to stay at the very end.  It is at [30-31] now.
  *==========================================================================*/
 static void tag_build_pos_report(uint8_t *pkt)
 {

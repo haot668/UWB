@@ -1975,9 +1975,10 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         int16_t x, y, z;
         uint16_t q;
         /* The flags and the residual live at bytes 20 and 21 of the report
-         * (the two-byte tail pad sits at 22-23).  A report from an older
-         * tag is only 22 bytes long, so both are only read when the frame
-         * is long enough -- otherwise they stay "unknown". */
+         * (the two-byte tail pad of the CURRENT 32-byte format sits at
+         * 30-31).  A report from an older tag is shorter, so both are only
+         * read when the frame is long enough -- otherwise they stay
+         * "unknown". */
         uint8_t  pos_flags = 0;
         uint8_t  pos_rms_mm = 0;
         /* The zone the fix was solved in (M2).  The same (x,y) means
@@ -2012,25 +2013,32 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
             pos_flags  = frame[GW_HDR_LEN + 10];
             pos_rms_mm = frame[GW_HDR_LEN + 11];
         }
-        if (len >= (uint16_t)(DL_POS_ZONE_IDX + 1)) {
-            pos_zone = frame[DL_POS_ZONE_IDX];
-        }
+        /* P1-3 (batch 3): the zone may only be read from a frame that is
+         * LONG ENOUGH to carry it with a clean absorber behind it.  In the
+         * 24-byte format the absorber sat at [22-23] -- the very byte the
+         * zone lives in -- and a DW3210 corrupts exactly those two bytes,
+         * so a 23/24-byte frame carried a RANDOM zone.  A random zone is
+         * worse than no zone: the same (x,y) means different things in
+         * different zones, so the tag's coordinates would be read in the
+         * wrong coordinate system.  DL_POS_MIN_ZONE_LEN (26) is the first
+         * format that carried the zone with a clean absorber behind it. */
+        pos_zone = dl_pos_frame_zone(frame, len);
         /* P2-4: the motion fields live at the end of the (now 32-byte)
          * report.  The frame the gateway receives IS the tag's frame, so
          * the DL_POS_* offsets are absolute — the same way the zone above
          * is read.
          *
-         * A tag that runs the old firmware sends 26 bytes, and then the
-         * report carries no motion at all — which is exactly what the
-         * missing bytes mean. */
-        if (len >= (uint16_t)(DL_POS_TAIL_PAD_IDX + 1)) {
-            pos_flags2 = frame[DL_POS_FLAGS2_IDX];
-            pos_vx_cm_s = (int16_t)(frame[DL_POS_VX_IDX] |
-                            ((uint16_t)frame[DL_POS_VX_IDX + 1] << 8));
-            pos_vy_cm_s = (int16_t)(frame[DL_POS_VY_IDX] |
-                            ((uint16_t)frame[DL_POS_VY_IDX + 1] << 8));
-            pos_age_ms  = (uint16_t)(frame[DL_POS_AGE_MS_IDX] |
-                            ((uint16_t)frame[DL_POS_AGE_MS_IDX + 1] << 8));
+         * ONLY a FULL 32-byte frame may be parsed for the motion: in a
+         * shorter one the tail of the age is missing, and the age would be
+         * read as a random large number — which the consumer then
+         * extrapolates by metres.  A tag that runs the old firmware sends
+         * 26 bytes, and then the report carries no motion at all — which
+         * is exactly what the missing bytes mean. */
+        if (dl_pos_frame_has_motion(len)) {
+            pos_flags2 = dl_pos_frame_flags2(frame, len);
+            pos_vx_cm_s = dl_pos_frame_vx(frame, len);
+            pos_vy_cm_s = dl_pos_frame_vy(frame, len);
+            pos_age_ms  = dl_pos_frame_age_ms(frame, len);
         }
         /* Mark tag online + extract firmware version */
         {
@@ -2065,7 +2073,7 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         out[pos++] = ',';
         pos += fmt_dec(&out[pos], (int)q);
         /* The flags and the residual are ALWAYS appended, even when the
-         * report is too short to carry them (an old 22-byte tag): the
+         * report is too short to carry them (an old 26-byte tag): the
          * sequence number is appended after them, so the host reads
          * fixed positions.  When the fields were omitted the host used to
          * read the sequence number as the flags -- a sequence of 1 looked

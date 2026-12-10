@@ -1548,5 +1548,79 @@ int main(void)
         }
     }
 
+    /* ── case 28: a report may only be read as far as it REACHES ────────
+     *
+     * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and a
+     * DW3210 corrupts the LAST TWO bytes of a received frame.  In the
+     * 24-byte format the absorber sat at [22-23] -- the very byte the
+     * zone lives in -- so a 23/24-byte frame carried a RANDOM zone, and
+     * a random zone is read in the WRONG coordinate system.  The motion
+     * fields are only read out of a FULL 32-byte frame: a shorter one is
+     * missing the tail of the age, and the age would be read as a random
+     * large number.
+     *
+     * These are the rules the gateway obeys, so they live in the header
+     * and are tested HERE (the gateway itself cannot be compiled on the
+     * host -- it pulls in the HAL). */
+    {
+        uint8_t  f[DL_POS_REPORT_LEN];
+        uint16_t i;
+
+        for (i = 0u; i < (uint16_t)DL_POS_REPORT_LEN; i++) {
+            f[i] = 0x00u;
+        }
+        f[DL_POS_ZONE_IDX]         = 7u;
+        f[DL_POS_FLAGS2_IDX]       = 0x35u;
+        f[DL_POS_VX_IDX]           = (uint8_t)(0x85u);        /* -123 */
+        f[DL_POS_VX_IDX + 1]       = (uint8_t)(0xFFu);
+        f[DL_POS_VY_IDX]           = (uint8_t)(0xC8u);        /*  456 */
+        f[DL_POS_VY_IDX + 1]       = (uint8_t)(0x01u);
+        f[DL_POS_AGE_MS_IDX]       = (uint8_t)(0x15u);        /*  789 */
+        f[DL_POS_AGE_MS_IDX + 1]   = (uint8_t)(0x03u);
+        f[DL_POS_TAIL_PAD_IDX]     = 0xCCu;
+        f[DL_POS_TAIL_PAD_IDX + 1] = 0xDDu;
+
+        /* the full frame carries everything */
+        expect(dl_pos_frame_zone(f, DL_POS_REPORT_LEN) == 7u,
+               "case 28: the full frame must carry its zone");
+        expect(dl_pos_frame_has_motion(DL_POS_REPORT_LEN) == 1,
+               "case 28: the full frame must carry the motion");
+        expect(dl_pos_frame_flags2(f, DL_POS_REPORT_LEN) == 0x35u,
+               "case 28: the full frame must carry the second flag byte");
+        expect(dl_pos_frame_vx(f, DL_POS_REPORT_LEN) == (int16_t)-123,
+               "case 28: the full frame must carry vx");
+        expect(dl_pos_frame_vy(f, DL_POS_REPORT_LEN) == (int16_t)456,
+               "case 28: the full frame must carry vy");
+        expect(dl_pos_frame_age_ms(f, DL_POS_REPORT_LEN) == 789u,
+               "case 28: the full frame must carry the age");
+
+        /* the 26-byte format carries the zone (its absorber was at
+         * [24-25]) but no motion at all */
+        expect(dl_pos_frame_zone(f, DL_POS_MIN_ZONE_LEN) == 7u,
+               "case 28: a 26-byte frame must still carry its zone");
+        expect(dl_pos_frame_has_motion(DL_POS_MIN_ZONE_LEN) == 0,
+               "case 28: a 26-byte frame must NOT carry the motion");
+        expect(dl_pos_frame_flags2(f, DL_POS_MIN_ZONE_LEN) == 0u,
+               "case 28: a 26-byte frame must not report a flag byte");
+        expect(dl_pos_frame_vx(f, DL_POS_MIN_ZONE_LEN) == 0,
+               "case 28: a 26-byte frame must not report a velocity");
+        expect(dl_pos_frame_age_ms(f, DL_POS_MIN_ZONE_LEN) == 0u,
+               "case 28: a 26-byte frame must not report an age");
+
+        /* the 23/24-byte formats: the zone byte IS one of the two the
+         * DW3210 corrupts -- it must not be believed */
+        f[DL_POS_ZONE_IDX] = 3u;   /* what the corrupted byte may read */
+        expect(dl_pos_frame_zone(f, 24u) == DL_ZONE_ID_NONE,
+               "case 28: a 24-byte frame must not be believed about the zone");
+        expect(dl_pos_frame_zone(f, 23u) == DL_ZONE_ID_NONE,
+               "case 28: a 23-byte frame must not be believed about the zone");
+        expect(dl_pos_frame_has_motion(24u) == 0,
+               "case 28: a 24-byte frame must NOT carry the motion");
+        expect(dl_pos_frame_age_ms(f, 24u) == 0u,
+               "case 28: a 24-byte frame must not report an age");
+        printf("    a 23/24-byte frame: the zone reads 'none', the motion"
+               " reads zero (the bytes are the DW3210's)\n");
+    }
+
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
 }

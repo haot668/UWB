@@ -191,6 +191,24 @@ DL_POS_VX_IDX = _c("DL_POS_VX_IDX", 24)
 DL_POS_VY_IDX = _c("DL_POS_VY_IDX", 26)
 DL_POS_AGE_MS_IDX = _c("DL_POS_AGE_MS_IDX", 28)
 DL_POS_TAIL_PAD_IDX = _c("DL_POS_TAIL_PAD_IDX", 30)
+#: the shortest report that carries a ZONE (the 26-byte format -- the
+#: 24-byte one had its absorber on the zone byte itself, so the zone of
+#: a 23/24-byte frame is one of the two bytes the DW3210 corrupts)
+DL_POS_MIN_ZONE_LEN = _c("DL_POS_MIN_ZONE_LEN", 26)
+
+
+def pos_frame_zone(buf):
+    """The zone of a report, or DL_ZONE_ID_NONE when the frame is too
+    short to carry one.  The mirror of dl_pos_frame_zone() in the header:
+    a frame that does not reach the zone must not be believed about it."""
+    if len(buf) < DL_POS_MIN_ZONE_LEN:
+        return DL_ZONE_ID_NONE
+    return buf[DL_POS_ZONE_IDX]
+
+
+def pos_frame_has_motion(buf):
+    """Does this frame carry the MOTION part?  Only a FULL frame does."""
+    return len(buf) >= DL_POS_REPORT_LEN
 
 #: the first flag byte -- the height and the mode of the solve
 DL_POS_FLAG_Z_VALID = _c("DL_POS_FLAG_Z_VALID", 0x01)

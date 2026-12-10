@@ -1181,10 +1181,16 @@ def run():
         ck.check("report: the tag writes %s" % _sym,
                  ("pkt[%s]" % _sym) in _fw, "")
     _gw = _read("uwb_gateway/Src/gateway_cmd.c")
-    for _sym in ("DL_POS_FLAGS2_IDX", "DL_POS_VX_IDX", "DL_POS_VY_IDX",
-                 "DL_POS_AGE_MS_IDX"):
+    # The gateway may read the field itself (frame[SYM]) or through the
+    # header's helper (dl_pos_frame_*), which owns the offset AND the
+    # "is the frame long enough" rule (P1-3).  Both are the same contract.
+    for _sym, _fn in (("DL_POS_FLAGS2_IDX", "dl_pos_frame_flags2"),
+                      ("DL_POS_VX_IDX", "dl_pos_frame_vx"),
+                      ("DL_POS_VY_IDX", "dl_pos_frame_vy"),
+                      ("DL_POS_AGE_MS_IDX", "dl_pos_frame_age_ms")):
         ck.check("report: the gateway reads %s" % _sym,
-                 ("frame[%s]" % _sym) in _gw, "")
+                 (("frame[%s]" % _sym) in _gw) or
+                 (("%s(frame, len)" % _fn) in _gw), "")
 
     # the SEMANTICS: a moving tag is marked, a standing one is not
     _sim_m, _rep_m = scenarios.SCENARIOS["moving_tag"](duration_ms=3000)
@@ -1380,6 +1386,43 @@ def run():
                  "DL_POS2_REJECT_SPEED_CAP"):
         ck.check("P3-12: the firmware refuses with %s" % _why,
                  ("reject = %s" % _why) in _mc2, "")
+
+    # --------------------------------------------------------------- #
+    #  3j-quater. 位置报只能读到它够得着的地方（P1-3）
+    #
+    #  位置报长过三次（22 → 24 → 26 → 32 字节），而 DW3210 破坏收到的
+    #  帧的**最后两个字节**。于是每种格式的最后两个字节都是坏的：
+    #  zone 在 [22]，24 字节格式的吸收垫就在 [22-23] ⇒ 23/24 字节的帧
+    #  带的是**随机的 zone**；运动字段在 [23..29]，必须满 32 字节才能
+    #  读，否则 age 少一截、读出来是随机大数（上位机再拿它外推几米）。
+    # --------------------------------------------------------------- #
+    ck.eq("P1-3: the zone needs a 26-byte frame",
+          proto.DL_POS_MIN_ZONE_LEN, 26)
+    ck.eq("P1-3: the motion needs a full frame",
+          proto.DL_POS_REPORT_LEN, 32)
+    _b = bytearray(proto.DL_POS_REPORT_LEN)
+    _b[proto.DL_POS_ZONE_IDX] = 3
+    ck.eq("P1-3: a 24-byte frame has no zone (the byte is corrupted)",
+          proto.pos_frame_zone(_b[:24]), proto.DL_ZONE_ID_NONE)
+    ck.eq("P1-3: a 23-byte frame has no zone (the byte is corrupted)",
+          proto.pos_frame_zone(_b[:23]), proto.DL_ZONE_ID_NONE)
+    ck.eq("P1-3: a 26-byte frame carries its zone",
+          proto.pos_frame_zone(_b[:26]), 3)
+    ck.check("P1-3: a 26-byte frame carries no motion",
+             not proto.pos_frame_has_motion(_b[:26]), "")
+    ck.check("P1-3: a full frame carries the motion",
+             proto.pos_frame_has_motion(_b), "")
+    _gw2 = _read("uwb_gateway/Src/gateway_cmd.c")
+    ck.check("P1-3: the gateway reads the zone through the header's rule",
+             "dl_pos_frame_zone(frame, len)" in _gw2, "")
+    ck.check("P1-3: the gateway reads the motion through the header's rule",
+             "dl_pos_frame_has_motion(len)" in _gw2, "")
+    ck.check("P1-3: the gateway does NOT use the old zone threshold",
+             "DL_POS_ZONE_IDX + 1" not in _gw2, "")
+    ck.check("P1-3: the gateway does NOT use the old motion threshold",
+             "DL_POS_TAIL_PAD_IDX + 1" not in _gw2, "")
+    ck.check("P1-3: the host test covers the four frame lengths",
+             "case 28" in _read("test/solver_host_test.c"), "")
 
     # --------------------------------------------------------------- #
     #  3k. 上位机的平滑层（P0-1）
