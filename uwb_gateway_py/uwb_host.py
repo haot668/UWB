@@ -76,6 +76,18 @@ NET_RECHECK_MS = 2000
 # BETTER.  65535 is the "no solution" marker and is NOT a quality value.
 QUALITY_NONE = 65535
 
+# P3: the FORMAT of the position report (the "PV=" field the gateway
+# appends to its +POS line; the version itself lives in the top two bits
+# of the second flag byte of the frame -- DL_POS2_FLAG_FORMAT_SHIFT in
+# shared/shared_data/downlink_protocol.h).
+#
+#   PV_LEGACY   the old 26-byte report: no motion fields at all.
+#   PV_CURRENT  the 32-byte report of today, with the motion fields.
+#   anything else is a layout this host does NOT know -- the report must
+#   not be interpreted (its bytes are not the fields of this layout).
+PV_LEGACY = 0
+PV_CURRENT = 1
+
 # THE QUALITY THRESHOLDS (R6/H7) — ONE source of truth.
 #
 # The numbers live in the firmware: shared/shared_data/downlink_protocol.h
@@ -1882,13 +1894,58 @@ def handle_pos(parts):
         vx     = int(parts[11]) if len(parts) > 11 else 0
         vy     = int(parts[12]) if len(parts) > 12 else 0
         age_ms = int(parts[13]) if len(parts) > 13 else 0
+        # P3: the FORMAT of the report.  The gateway appends "PV=<n>" to
+        # the line; a line without it comes from a gateway that is too old
+        # to say which layout it is looking at.
+        pv = int(parts[14]) if len(parts) > 14 else None
     except (ValueError, IndexError):
         return
+    # P3: DISPATCH ON THE FORMAT.
+    #
+    # The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and a
+    # tag that runs an old firmware still sends the old layout.  The
+    # offsets are the same in every layout, but the MEANING of the tail is
+    # not -- so "the field is at this index" is not a reason to read it:
+    # the consumer has to be told WHICH layout it is looking at.
+    #
+    #   PV = 0 (LEGACY)   the old report: no motion fields at all.  They
+    #                      are zeroed -- not "read and believed".
+    #   PV = 1 (CURRENT)  the report of today: the motion fields are read.
+    #   PV = 2, 3          a layout this host does not know.  The report
+    #                      is REFUSED: it is not drawn and not smoothed,
+    #                      because its bytes are not the fields this host
+    #                      would read.
+    #
+    # A line WITHOUT the PV field comes from a gateway that predates the
+    # version.  Such a gateway forwards the motion fields only if it is
+    # the one that was updated with them (P2-4) -- so the presence of the
+    # fields in the line is what decides, and the behaviour is exactly
+    # what it was before this change.
+    if pv is None:
+        pv = PV_CURRENT if len(parts) > 13 else PV_LEGACY
+    if pv == PV_LEGACY:
+        flags2 = 0; vx = 0; vy = 0; age_ms = 0
+    elif pv != PV_CURRENT:
+        # An unknown format: refuse the whole report (see below).
+        pass
     if uid not in S.devices:
         S.devices[uid] = {"trail": [], "type": "TAG", "coord_known": False}
     d = S.devices[uid]
     if seq is not None:
         d["seq"] = seq
+    # P3: an UNKNOWN format is refused.  The report is not drawn, not
+    # smoothed and not counted as a fix: the bytes of a layout this host
+    # does not know are not the fields it would read out of them, and a
+    # position that was read out of the wrong bytes is worse than no
+    # position at all.  The tag stays in the device list (it is alive) and
+    # the operator is told, once per report.
+    if pv not in (PV_LEGACY, PV_CURRENT):
+        d["pos_format"] = pv
+        d["pos_format_bad"] = d.get("pos_format_bad", 0) + 1
+        set_status(f"标签 {get_label(uid)} 的位置报格式无法识别（PV={pv}），已拒绝绘制",
+                   "warning")
+        return
+    d["pos_format"] = pv
     # P4-2: a ZONE SWITCH is not a jump.
     #
     # The same (x, y) means different things in different zones — the tag

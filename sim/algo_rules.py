@@ -36,6 +36,7 @@ import sysmodel                   # noqa: E402
 SOLVER_C = "shared/downlink/tdoa_solver.c"
 WINDOW_C = "shared/shared_data/tdoa_window.h"
 PROTO_C = "shared/shared_data/downlink_protocol.h"
+GW_PROTO_C = "shared/shared_data/gateway_protocol.h"
 MOTION_C = "shared/shared_data/tdoa_motion.h"
 TAG_C = "shared/fusion_tag/fusion_tag.c"
 GW_C = "uwb_gateway/Src/gateway_cmd.c"
@@ -1076,8 +1077,13 @@ def _r_pos_frame_thresholds():
                        "（31 字节的帧里 age 少一截）")
     if not _has(GW_C, r"dl_pos_frame_zone\s*\(\s*frame\s*,\s*len\s*\)"):
         return False, "网关没有用 dl_pos_frame_zone() 读 zone"
-    if not _has(GW_C, r"dl_pos_frame_has_motion\s*\(\s*len\s*\)"):
-        return False, "网关没有用 dl_pos_frame_has_motion() 判断运动字段"
+    # The motion is gated either by the header's helper (dl_pos_frame_has_motion)
+    # or -- since P3 -- by the FORMAT version (dl_pos_frame_format), which
+    # includes the length rule.  Both are the header's decision, not one
+    # written out in the gateway.
+    if not (_has(GW_C, r"dl_pos_frame_has_motion\s*\(\s*len\s*\)") or
+            _has(GW_C, r"dl_pos_frame_format\s*\(\s*frame\s*,\s*len\s*\)")):
+        return False, "网关没有用头文件的判据判断运动字段"
 
     # --- the numbers ------------------------------------------------- #
     if proto.DL_POS_MIN_ZONE_LEN != 26:
@@ -1101,6 +1107,90 @@ def _r_pos_frame_thresholds():
         return False, "模拟器读不出 32 字节帧里的运动字段"
     return True, ("zone 至少 26 字节、运动字段必须满 32 字节；"
                   "网关与宿主测试共用头文件里的同一套判据")
+
+
+def _r_pos_frame_version():
+    """位置报必须带着自己的**格式版本**（P3）。
+
+    位置报长过三次（22 → 24 → 26 → 32 字节），而老固件的标签还在发老
+    格式。**下标在每一种格式里都一样，含义却不一样**——所以"这个字段在
+    第几个字节"不是读它的理由，消费者必须被告知它看的是哪一种格式。
+
+    版本放在第二个标志字节的高两位（bit 7~6）：
+      0 LEGACY   老的 26 字节报告：没有运动字段；
+      1 CURRENT  今天的 32 字节报告：有运动字段；
+      2, 3       保留——消费者**必须拒绝**解释它。
+
+    帧短到装不下版本时，按定义就是 LEGACY；标签把版本写进帧里，网关把
+    版本转述成 +POS 行末尾的 "PV="，上位机按版本分派、遇到不认识的版本
+    就整帧拒收（不画、不平滑）。
+    """
+    # --- the header owns the version --------------------------------- #
+    for name in ("DL_POS2_FLAG_FORMAT_SHIFT", "DL_POS2_FORMAT_MASK",
+                 "DL_POS2_FORMAT_LEGACY", "DL_POS2_FORMAT_CURRENT",
+                 "DL_POS2_FLAG_CONTENT_MASK", "dl_pos_frame_format"):
+        if not _has(PROTO_C, name):
+            return False, "协议里没有 %s" % name
+
+    # --- the tag writes it -------------------------------------------- #
+    if not _has(TAG_C, r"flags2\s*&\s*DL_POS2_FLAG_CONTENT_MASK"):
+        return False, "标签没有把内容位和版本位分开（版本位会被内容位污染）"
+    if not _has(TAG_C, r"DL_POS2_FORMAT_CURRENT\s*<<\s*DL_POS2_FLAG_FORMAT_SHIFT"):
+        return False, "标签没有把格式版本写进位置报"
+
+    # --- the gateway reads it and passes it on ------------------------- #
+    if not _has(GW_C, r"dl_pos_frame_format\s*\(\s*frame\s*,\s*len\s*\)"):
+        return False, "网关没有用 dl_pos_frame_format() 读格式版本"
+    if not _has(GW_C, r"pos_pv\s*==\s*DL_POS2_FORMAT_CURRENT"):
+        return False, "网关没有按版本决定要不要读运动字段"
+    if not _has(GW_C, r"out\[pos\+\+\]\s*=\s*'P';\s*out\[pos\+\+\]\s*=\s*'V';"
+                     r"\s*out\[pos\+\+\]\s*=\s*'='"):
+        return False, "网关没有把 PV= 追加到 +POS 行的末尾"
+
+    # --- the gateway's RX filter may not be a written-out 32 ---------- #
+    if _has(GW_C, r"fl\s*<=\s*32\b"):
+        return False, ("网关还在用写死的 32 字节上限——多一个字节的帧会被"
+                       "悄悄丢掉（而且连分发器都进不去）")
+    if not _has(GW_C, r"GW_RX_MAX_FRAME_LEN"):
+        return False, "网关没有用 GW_RX_MAX_FRAME_LEN 这个上限"
+    if not _has(GW_C, r"rb\[GW_RX_MAX_FRAME_LEN\]"):
+        return False, "网关的 RX 缓冲区比上限还短（会溢出）"
+    if not _has(GW_PROTO_C, "GW_RX_MAX_FRAME_LEN"):
+        return False, "网关协议里没有 GW_RX_MAX_FRAME_LEN"
+
+    # --- the host dispatches on the version --------------------------- #
+    host = _py_text(HOST_PY)
+    if "PV_LEGACY" not in host or "PV_CURRENT" not in host:
+        return False, "上位机没有按格式版本分派"
+    if not re.search(r"pv\s*not\s*in\s*\(\s*PV_LEGACY\s*,\s*PV_CURRENT\s*\)",
+                      host):
+        return False, "上位机没有拒绝无法识别的格式版本"
+
+    # --- the numbers -------------------------------------------------- #
+    if proto.DL_POS2_FLAG_FORMAT_SHIFT != 6:
+        return False, ("版本在标志字节的 bit %d，应该在 bit 6"
+                       % proto.DL_POS2_FLAG_FORMAT_SHIFT)
+    if proto.DL_POS2_FORMAT_MASK != 3:
+        return False, "版本掩码是 %d，应该是 3" % proto.DL_POS2_FORMAT_MASK
+    if proto.DL_POS2_FORMAT_LEGACY != 0 or proto.DL_POS2_FORMAT_CURRENT != 1:
+        return False, "版本编号必须是 LEGACY=0 / CURRENT=1"
+    if proto.DL_POS2_FLAG_CONTENT_MASK != 0x3F:
+        return False, ("内容位掩码是 0x%02X，应该是 0x3F（版本占高位）"
+                       % proto.DL_POS2_FLAG_CONTENT_MASK)
+
+    # --- the Python mirror behaves the same way ---------------------- #
+    _b = bytearray(proto.DL_POS_REPORT_LEN)
+    _b[proto.DL_POS_FLAGS2_IDX] = (proto.DL_POS2_FORMAT_CURRENT
+                                   << proto.DL_POS2_FLAG_FORMAT_SHIFT)
+    if proto.pos_frame_format(_b) != proto.DL_POS2_FORMAT_CURRENT:
+        return False, "模拟器读不出 32 字节帧里的当前格式"
+    if proto.pos_frame_format(_b[:26]) != proto.DL_POS2_FORMAT_LEGACY:
+        return False, "模拟器没有把短帧当成老格式"
+    _b[proto.DL_POS_FLAGS2_IDX] = (2 << proto.DL_POS2_FLAG_FORMAT_SHIFT)
+    if proto.pos_frame_format(_b) != 2:
+        return False, "模拟器没有把保留的版本号读出来"
+    return True, ("版本在 flags2 的 bit 6~7（LEGACY=0 / CURRENT=1）；"
+                  "标签写、网关转述成 PV=、上位机按版本分派并拒绝未知版本")
 
 
 def _py_const(text, name):
@@ -1185,6 +1275,7 @@ RULES = (
     ("motion", "外推标志按位移量置位（P1-2）", _r_extrap_displacement),
     ("motion", "位置报带拒绝原因枚举（P3-12）", _r_reject_reason),
     ("motion", "位置报只能读到它够得着的地方（P1-3）", _r_pos_frame_thresholds),
+    ("motion", "位置报带着自己的格式版本（P3）", _r_pos_frame_version),
     ("host", "上位机的平滑层不再抵消外推（P0-1）", _r_host_smoothing),
 )
 

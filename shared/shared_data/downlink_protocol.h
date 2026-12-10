@@ -1420,6 +1420,62 @@ static inline uint16_t dl_pos_frame_age_ms(const uint8_t *f, uint16_t len)
 #define DL_POS2_REJECT_NOT_SIGNIFICANT 3u
 #define DL_POS2_REJECT_SPEED_CAP       4u
 
+/*============================================================================
+ * P3: WHICH FORMAT is this report?
+ *
+ * The report has grown three times (22 -> 24 -> 26 -> 32 bytes) and every
+ * tag that runs an older firmware still sends the older layout.  A consumer
+ * that reads the fields by their OFFSET cannot tell the layouts apart: the
+ * offsets are the same, but the MEANING of the tail is not -- in the
+ * 26-byte layout there is no second flag byte at all, and the two bytes
+ * that follow the zone are the absorber (which a DW3210 corrupts).
+ *
+ * So the second flag byte carries a two-bit FORMAT VERSION (bit 7..6):
+ *
+ *   0  LEGACY   the 26-byte report: a flag byte without a version, no
+ *                motion fields, no extrapolation.  A tag that runs the old
+ *                firmware sends this -- its byte 23 is zero.
+ *   1  CURRENT  the 32-byte report of today, with the motion fields.
+ *   2, 3        RESERVED.  A consumer MUST refuse to interpret a report of
+ *                a version it does not know: the bytes it would read are
+ *                not the ones it thinks they are.
+ *
+ * The version is only believable in a frame long enough to carry it, so a
+ * SHORT frame is LEGACY by definition -- which is also what a tag that runs
+ * the old firmware sends.
+ *
+ * (The version could not be given the whole of bit 6 and bit 7 alone: the
+ * reject reason of P3-12 needs three bits, and 3 + 3 + 2 = 8 is exactly
+ * the second flag byte.  The NO_DATA reason that was proposed for bit 6
+ * would have collided with the version field -- one of the two had to go,
+ * and the version is the one that says what the OTHER bits mean.)
+ *==========================================================================*/
+#define DL_POS2_FLAG_FORMAT_SHIFT  6u
+#define DL_POS2_FORMAT_MASK        3u
+#define DL_POS2_FORMAT_LEGACY      0u
+#define DL_POS2_FORMAT_CURRENT     1u
+/* The bits of the second flag byte that carry CONTENT (the motion flags
+ * and the reject reason).  The two bits above them carry the format
+ * version, so the content is masked off before the version is put in --
+ * a stray bit in the content must not be able to change the version. */
+#define DL_POS2_FLAG_CONTENT_MASK  0x3Fu
+
+/* Which format is this report?  ONE place decides it, so that the tag,
+ * the gateway, the host test and the simulator cannot drift apart.
+ *
+ * A frame that is not long enough to carry the version is LEGACY (the old
+ * firmware), and a frame whose version bits say 2 or 3 is a version this
+ * firmware does not know -- the caller must not read the motion out of
+ * it. */
+static inline uint8_t dl_pos_frame_format(const uint8_t *f, uint16_t len)
+{
+    if (!dl_pos_frame_has_motion(len)) {
+        return (uint8_t)DL_POS2_FORMAT_LEGACY;
+    }
+    return (uint8_t)((f[DL_POS_FLAGS2_IDX] >> DL_POS2_FLAG_FORMAT_SHIFT) &
+                     DL_POS2_FORMAT_MASK);
+}
+
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */
 #define DL_POS_QUALITY_NONE     65535u  /* "no solution" (same as TAG_REPORT_QUALITY_NONE) */

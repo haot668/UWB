@@ -1702,8 +1702,8 @@ static int gateway_cmd_tx_wait(uint16_t dst, uint8_t cmd_func,
                 /* Check for received frame FIRST. */
                 if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                     uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                    if (fl >= GW_HDR_LEN && fl <= 32) {
-                        uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                    if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                        uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                         dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
 #if GW_DIAG_RX_VERBOSE
                         /* Diagnostic: print func code of every RX frame */
@@ -1996,6 +1996,11 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         int16_t  pos_vx_cm_s = 0;
         int16_t  pos_vy_cm_s = 0;
         uint16_t pos_age_ms  = 0;
+        /* P3: WHICH FORMAT the report is.  The report has grown three times
+         * and an old tag still sends the old layout, so the consumer has to
+         * be told -- otherwise it reads the motion out of a frame that has
+         * none (or, worse, out of a frame whose tail is the absorber). */
+        uint8_t  pos_pv = DL_POS2_FORMAT_LEGACY;
 
         /* P0: the coordinates and the quality are read from bytes 10..17.
          * A truncated frame (the caller only guarantees the 10-byte
@@ -2033,8 +2038,15 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * read as a random large number — which the consumer then
          * extrapolates by metres.  A tag that runs the old firmware sends
          * 26 bytes, and then the report carries no motion at all — which
-         * is exactly what the missing bytes mean. */
-        if (dl_pos_frame_has_motion(len)) {
+         * is exactly what the missing bytes mean.
+         *
+         * P3: and the frame must also SAY that it is the current format.
+         * A full frame whose version bits say 2 or 3 is a report of a
+         * layout this firmware does not know: its bytes are NOT the motion
+         * fields, so they must not be read as such — the gateway forwards
+         * the version and lets the consumer refuse it. */
+        pos_pv = dl_pos_frame_format(frame, len);
+        if (pos_pv == DL_POS2_FORMAT_CURRENT) {
             pos_flags2 = dl_pos_frame_flags2(frame, len);
             pos_vx_cm_s = dl_pos_frame_vx(frame, len);
             pos_vy_cm_s = dl_pos_frame_vy(frame, len);
@@ -2060,7 +2072,9 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
          * The coords are in meters and the quality is the 0..1000 SCORE
          * (bigger is better; 65535 means "no solution").  The flags and the
          * residual are APPENDED at the end, so a parser that only knows the
-         * old six fields still reads the old line correctly. */
+         * old six fields still reads the old line correctly.  So are the
+         * round counter, the zone, the motion and (P3) the format version
+         * "PV=" -- every one of them is appended, never inserted. */
         out[0] = '+'; out[1] = 'P'; out[2] = 'O'; out[3] = 'S'; out[4] = ',';
         pos = 5;
         pos += fmt_hex4(&out[pos], src_addr);
@@ -2107,6 +2121,14 @@ void gateway_handle_uwb_rx(uint8_t *frame, uint16_t len)
         pos += fmt_dec(&out[pos], (int)pos_vy_cm_s);
         out[pos++] = ',';
         pos += fmt_dec(&out[pos], (int)pos_age_ms);
+        /* P3: the FORMAT of the report, appended last for the same reason.
+         * 0 = the old 26-byte report (no motion at all), 1 = the current
+         * 32-byte one, 2/3 = a layout this firmware does not know -- the
+         * consumer must refuse it rather than read the fields above out of
+         * it. */
+        out[pos++] = ',';
+        out[pos++] = 'P'; out[pos++] = 'V'; out[pos++] = '=';
+        pos += fmt_dec(&out[pos], (int)pos_pv);
         out[pos] = '\0';
         test_run_info((unsigned char *)out);
 
@@ -3119,8 +3141,8 @@ static void gateway_find(const char *cmd)
                         Sleep(1); continue; }
                     if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                         uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                        if (fl >= GW_HDR_LEN && fl <= 32) {
-                            uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                        if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                            uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                             dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                             if (rb[9] == FUNC_FIND_ACK) { ack_ok = 1; break; }
                         } else { dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK); }
@@ -3962,8 +3984,8 @@ void gateway_poll_uart(void)
                         uint32_t st = dwt_read32bitreg(SYS_STATUS_ID);
                         if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                             uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                            if (fl >= GW_HDR_LEN && fl <= 32) {
-                                uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                            if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                                uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                                 dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                                 if (rb[9] == FUNC_PREP_ACK) {
                                     uint16_t dev_uid = (uint16_t)(rb[7] | (rb[8] << 8));
@@ -4103,8 +4125,8 @@ void gateway_poll_uart(void)
 
                             if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                                 uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                                if (fl >= GW_HDR_LEN && fl <= 32) {
-                                    uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                                if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                                    uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                                     dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                                     if (rb[9] == FUNC_OTA_ACK) {
                                         uint16_t aseq  = (uint16_t)(rb[GW_HDR_LEN]) | ((uint16_t)(rb[GW_HDR_LEN+1]) << 8);
@@ -4249,8 +4271,8 @@ void gateway_poll_uart(void)
                         uint32_t st = dwt_read32bitreg(SYS_STATUS_ID);
                         if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                             uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                            if (fl >= GW_HDR_LEN && fl <= 32) {
-                                uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                            if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                                uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                                 dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                                 /* Diagnostic: print func of every RX frame */
                                 { char _rx[20]; int _rxp=0;
@@ -4379,8 +4401,8 @@ void gateway_poll_uart(void)
 
                         if (_st & SYS_STATUS_RXFCG_BIT_MASK) {
                             uint32_t _fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                            if (_fl >= GW_HDR_LEN && _fl <= 32) {
-                                uint8_t _rb[32]; dwt_readrxdata(_rb, _fl, 0);
+                            if (_fl >= GW_HDR_LEN && _fl <= GW_RX_MAX_FRAME_LEN) {
+                                uint8_t _rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(_rb, _fl, 0);
                                 dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                                 /* Diagnostic disabled for OTA speed — was printing <XX> per frame */
                                 if (_rb[9] == FUNC_OTA_ACK) {
@@ -4525,8 +4547,8 @@ void gateway_poll_uart(void)
                             Sleep(1); continue; }
                         if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                             uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                            if (fl >= GW_HDR_LEN && fl <= 32) {
-                                uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                            if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                                uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                                 dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                                 if (rb[9] == FUNC_NETWORK_CFG_ACK) { ack_ok = 1; break; }
                             } else { dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK); }
@@ -4857,8 +4879,8 @@ void gateway_poll_uart(void)
                         Sleep(1); continue; }
                     if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                         uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                        if (fl >= GW_HDR_LEN && fl <= 32) {
-                            uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                        if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                            uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                             dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                             if (rb[9] == FUNC_STOP_ACK) { ack_ok = 1; break; }
                         } else { dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK); }
@@ -4896,8 +4918,8 @@ void gateway_poll_uart(void)
                         Sleep(1); continue; }
                     if (st & SYS_STATUS_RXFCG_BIT_MASK) {
                         uint32_t fl = dwt_read32bitreg(RX_FINFO_ID) & RXFLEN_MASK;
-                        if (fl >= GW_HDR_LEN && fl <= 32) {
-                            uint8_t rb[32]; dwt_readrxdata(rb, fl, 0);
+                        if (fl >= GW_HDR_LEN && fl <= GW_RX_MAX_FRAME_LEN) {
+                            uint8_t rb[GW_RX_MAX_FRAME_LEN]; dwt_readrxdata(rb, fl, 0);
                             dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK);
                             if (rb[9] == FUNC_START_ACK) { ack_ok = 1; break; }
                         } else { dwt_write32bitreg(SYS_STATUS_ID, SYS_STATUS_RXFCG_BIT_MASK); }

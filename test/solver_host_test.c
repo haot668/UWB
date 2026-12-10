@@ -1622,5 +1622,68 @@ int main(void)
                " reads zero (the bytes are the DW3210's)\n");
     }
 
+    /* ── case 29: WHICH FORMAT is this report? (P3) ────────────────────
+     *
+     * The report has grown three times and a tag that runs an old firmware
+     * still sends the old layout.  The OFFSETS are the same in every
+     * layout, but the MEANING of the tail is not -- so a consumer cannot
+     * tell the layouts apart by looking at the fields, and it must be
+     * told.  The version is two bits in the second flag byte (bit 7~6):
+     *
+     *   0  LEGACY   the old 26-byte report: no motion fields at all
+     *   1  CURRENT  the 32-byte report of today
+     *   2, 3        RESERVED -- a consumer must refuse to interpret them
+     *
+     * A frame too short to carry the version is LEGACY by definition (that
+     * is what the old firmware sends), and the frame says which layout it
+     * is, so the gateway can pass it on and the host can refuse a version
+     * it does not know. */
+    {
+        uint8_t  f[DL_POS_REPORT_LEN];
+        uint8_t  content = 0x35u;   /* the motion flags + the reject reason */
+        uint16_t i;
+
+        for (i = 0u; i < (uint16_t)DL_POS_REPORT_LEN; i++) {
+            f[i] = 0x00u;
+        }
+        /* what the tag writes: the content masked off, the version in */
+        f[DL_POS_FLAGS2_IDX] = (uint8_t)((content & DL_POS2_FLAG_CONTENT_MASK) |
+                          (uint8_t)(DL_POS2_FORMAT_CURRENT << DL_POS2_FLAG_FORMAT_SHIFT));
+
+        expect(dl_pos_frame_format(f, DL_POS_REPORT_LEN) == DL_POS2_FORMAT_CURRENT,
+               "case 29: a full frame must say it is the current format");
+        expect((f[DL_POS_FLAGS2_IDX] & DL_POS2_FLAG_CONTENT_MASK) == content,
+               "case 29: the content bits must survive the version");
+        expect((f[DL_POS_FLAGS2_IDX] & ~DL_POS2_FLAG_CONTENT_MASK) ==
+               (uint8_t)(DL_POS2_FORMAT_CURRENT << DL_POS2_FLAG_FORMAT_SHIFT),
+               "case 29: the version must sit above the content bits");
+
+        /* a short frame is the old format by definition */
+        expect(dl_pos_frame_format(f, DL_POS_MIN_ZONE_LEN) == DL_POS2_FORMAT_LEGACY,
+               "case 29: a 26-byte frame must be the old format");
+        expect(dl_pos_frame_format(f, 24u) == DL_POS2_FORMAT_LEGACY,
+               "case 29: a 24-byte frame must be the old format");
+
+        /* a reserved version is read as it is -- the consumer decides */
+        f[DL_POS_FLAGS2_IDX] = (uint8_t)((content & DL_POS2_FLAG_CONTENT_MASK) |
+                          (uint8_t)(2u << DL_POS2_FLAG_FORMAT_SHIFT));
+        expect(dl_pos_frame_format(f, DL_POS_REPORT_LEN) == 2u,
+               "case 29: a reserved version must be reported as it is");
+        f[DL_POS_FLAGS2_IDX] = (uint8_t)((content & DL_POS2_FLAG_CONTENT_MASK) |
+                          (uint8_t)(3u << DL_POS2_FLAG_FORMAT_SHIFT));
+        expect(dl_pos_frame_format(f, DL_POS_REPORT_LEN) == 3u,
+               "case 29: the other reserved version must be reported as it is");
+
+        /* a stray content bit must not be able to change the version */
+        f[DL_POS_FLAGS2_IDX] = (uint8_t)(0xFFu &
+                          (DL_POS2_FLAG_CONTENT_MASK |
+                           (DL_POS2_FORMAT_CURRENT << DL_POS2_FLAG_FORMAT_SHIFT)));
+        expect(dl_pos_frame_format(f, DL_POS_REPORT_LEN) == DL_POS2_FORMAT_CURRENT,
+               "case 29: the content must not be able to change the version");
+
+        printf("    the version rides in flags2 bit7~6: LEGACY=0 / CURRENT=1,"
+               " the reserved ones are passed through\n");
+    }
+
     printf("\n=== %d checks, %d failed ===\n", g_checks, g_fail);    return (g_fail == 0) ? 0 : 1;
 }

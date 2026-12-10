@@ -623,6 +623,56 @@ check("E an old gateway line means no motion at all",
       d.get("extrap") is False and d.get("vx") == 0 and d.get("age_ms") == 0,
       f"got {d.get('extrap')} {d.get('vx')} {d.get('age_ms')}")
 
+# ── F: the FORMAT of the report (P3) ───────────────────────────────────────
+#
+# The report has grown three times and a tag that runs an old firmware
+# still sends the old layout.  The offsets are the same in every layout,
+# but the MEANING of the tail is not -- so the consumer has to be told
+# which layout it is looking at.  The gateway says so in the "PV=" field
+# it appends to the +POS line.
+#
+#   PV = 0  the old report: NO motion fields (they are zeroed, not read)
+#   PV = 1  the report of today: the motion fields are read
+#   PV = 2  a layout the host does not know: the report is REFUSED
+
+
+def _pos_pv(uid, x, y, flags2, vx=0, vy=0, age=0, seq=1, pv=None):
+    parts = ["+POS", uid, str(x), str(y), "0.0", "800",
+             "1", "10", str(seq), "255",
+             str(flags2), str(vx), str(vy), str(age)]
+    if pv is not None:
+        parts.append(str(pv))
+    return parts
+
+
+# the current format: the motion is read
+H.S.devices = {"T400": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_pv("T400", 5.0, 5.0, 0x05, 250, -30, 175, pv=1))
+d = H.S.devices["T400"]
+check("F the current format carries the motion",
+      d.get("extrap") is True and d.get("vx") == 250 and d.get("age_ms") == 175,
+      f"got {d.get('extrap')} {d.get('vx')} {d.get('age_ms')}")
+
+# the OLD format: the fields are there in the line, but the version says
+# this layout has none -- so they must NOT be read
+H.S.devices = {"T500": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_pv("T500", 5.0, 5.0, 0x05, 250, -30, 175, pv=0))
+d = H.S.devices["T500"]
+check("F the old format has no motion, even if the fields are there",
+      d.get("extrap") is False and d.get("vx") == 0 and d.get("age_ms") == 0,
+      f"got {d.get('extrap')} {d.get('vx')} {d.get('age_ms')}")
+
+# an UNKNOWN format: the report is refused -- it is not drawn and not
+# smoothed, because its bytes are not the fields of this layout
+H.S.devices = {"T600": _tag(x=0.0, y=0.0, zone=0, last_acc_t=time.time())}
+H.handle_pos(_pos_pv("T600", 5.0, 5.0, 0x05, 250, -30, 175, pv=2))
+d = H.S.devices["T600"]
+check("F an unknown format is refused",
+      len(d.get("trail") or []) == 0 and d.get("pos_format") == 2,
+      f"got trail={d.get('trail')} format={d.get('pos_format')}")
+check("F an unknown format is counted",
+      d.get("pos_format_bad") == 1, f"got {d.get('pos_format_bad')}")
+
 print()
 if FAILED:
     print(f"=== {len(FAILED)} checks FAILED ===")

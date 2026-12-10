@@ -1416,13 +1416,81 @@ def run():
     ck.check("P1-3: the gateway reads the zone through the header's rule",
              "dl_pos_frame_zone(frame, len)" in _gw2, "")
     ck.check("P1-3: the gateway reads the motion through the header's rule",
-             "dl_pos_frame_has_motion(len)" in _gw2, "")
+             ("dl_pos_frame_has_motion(len)" in _gw2) or
+             ("dl_pos_frame_format(frame, len)" in _gw2), "")
     ck.check("P1-3: the gateway does NOT use the old zone threshold",
              "DL_POS_ZONE_IDX + 1" not in _gw2, "")
     ck.check("P1-3: the gateway does NOT use the old motion threshold",
              "DL_POS_TAIL_PAD_IDX + 1" not in _gw2, "")
     ck.check("P1-3: the host test covers the four frame lengths",
              "case 28" in _read("test/solver_host_test.c"), "")
+
+    # --------------------------------------------------------------- #
+    #  3j-quinque. 位置报带着自己的格式版本（P3）
+    #
+    #  位置报长过三次，而老固件的标签还在发老格式。**下标在每一种格式
+    #  里都一样，含义却不一样**——所以"这个字段在第几个字节"不是读它的
+    #  理由：版本放在第二个标志字节的高两位（bit 7~6），标签写、网关
+    #  转述成 +POS 行末尾的 "PV="、上位机按版本分派。
+    #
+    #  验收：版本号能往返；短帧按定义是老格式；上位机拒绝不认识的版本。
+    # --------------------------------------------------------------- #
+    ck.eq("P3: the version sits at bit6 of the second flag byte",
+          proto.DL_POS2_FLAG_FORMAT_SHIFT, 6)
+    ck.eq("P3: the version is two bits wide",
+          proto.DL_POS2_FORMAT_MASK, 3)
+    ck.eq("P3: the versions are LEGACY=0 / CURRENT=1",
+          (proto.DL_POS2_FORMAT_LEGACY, proto.DL_POS2_FORMAT_CURRENT),
+          (0, 1))
+    ck.eq("P3: the content bits stop below the version",
+          proto.DL_POS2_FLAG_CONTENT_MASK, 0x3F)
+
+    _v = bytearray(proto.DL_POS_REPORT_LEN)
+    _v[proto.DL_POS_FLAGS2_IDX] = (proto.DL_POS2_FORMAT_CURRENT
+                                   << proto.DL_POS2_FLAG_FORMAT_SHIFT)
+    ck.eq("P3: a full frame says it is the current format",
+          proto.pos_frame_format(_v), proto.DL_POS2_FORMAT_CURRENT)
+    ck.eq("P3: a short frame is the old format by definition",
+          proto.pos_frame_format(_v[:26]), proto.DL_POS2_FORMAT_LEGACY)
+    _v[proto.DL_POS_FLAGS2_IDX] = (2 << proto.DL_POS2_FLAG_FORMAT_SHIFT)
+    ck.eq("P3: a reserved version is read as it is",
+          proto.pos_frame_format(_v), 2)
+
+    # the version rides in the frame and comes back out of it
+    _vr = proto.PosReport(x_cm=1, y_cm=2,
+                          flags2=(proto.DL_POS2_FLAG_EXTRAPOLATED |
+                                  proto.DL_POS2_FLAG_VEL_VALID),
+                          vx_cm_s=250, vy_cm_s=-120, age_ms=175)
+    _vraw = _vr.pack()
+    ck.eq("P3: the packed frame carries the version",
+          (_vraw[proto.DL_POS_FLAGS2_IDX] >> proto.DL_POS2_FLAG_FORMAT_SHIFT)
+          & proto.DL_POS2_FORMAT_MASK, proto.DL_POS2_FORMAT_CURRENT)
+    _vback = proto.PosReport.unpack(_vraw)
+    ck.eq("P3: the format round-trips", _vback.format,
+          proto.DL_POS2_FORMAT_CURRENT)
+    ck.eq("P3: the content round-trips without the version",
+          _vback.flags2, proto.DL_POS2_FLAG_EXTRAPOLATED |
+          proto.DL_POS2_FLAG_VEL_VALID)
+
+    # the firmware writes it and the gateway passes it on
+    _fw3 = _read("shared/fusion_tag/fusion_tag.c")
+    ck.check("P3: the tag writes the version into the frame",
+             "DL_POS2_FORMAT_CURRENT << DL_POS2_FLAG_FORMAT_SHIFT" in _fw3, "")
+    _gw3 = _read("uwb_gateway/Src/gateway_cmd.c")
+    ck.check("P3: the gateway reads the version through the header's rule",
+             "dl_pos_frame_format(frame, len)" in _gw3, "")
+    ck.check("P3: the gateway appends PV= to the +POS line",
+             ("out[pos++] = 'P'; out[pos++] = 'V'; out[pos++] = '=';") in _gw3, "")
+    ck.check("P3: the gateway has no hard-coded 32-byte RX limit",
+             ("fl <= 32" not in _gw3) and
+             ("GW_RX_MAX_FRAME_LEN" in _gw3), "")
+    ck.check("P3: the RX buffer is as long as the limit",
+             "rb[GW_RX_MAX_FRAME_LEN]" in _gw3, "")
+    _host3 = _read("uwb_gateway_py/uwb_host.py")
+    ck.check("P3: the host dispatches on the version",
+             ("PV_LEGACY" in _host3) and ("PV_CURRENT" in _host3), "")
+    ck.check("P3: the host refuses an unknown version",
+             "pv not in (PV_LEGACY, PV_CURRENT)" in _host3, "")
 
     # --------------------------------------------------------------- #
     #  3k. 上位机的平滑层（P0-1）

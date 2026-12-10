@@ -659,7 +659,8 @@ static void tag_build_pos_report(uint8_t *pkt)
      * tell a carried-forward fix from a measured one draws a path the tag
      * never walked -- so the frame says which it is, how fast the tag is
      * going and how far the position was carried. */
-    pkt[DL_POS_FLAGS2_IDX] = flags2;
+    pkt[DL_POS_FLAGS2_IDX] = (uint8_t)((flags2 & DL_POS2_FLAG_CONTENT_MASK) |
+                          (uint8_t)(DL_POS2_FORMAT_CURRENT << DL_POS2_FLAG_FORMAT_SHIFT));
     pkt[DL_POS_VX_IDX]     = (uint8_t)((uint16_t)vx & 0xFF);
     pkt[DL_POS_VX_IDX + 1] = (uint8_t)(((uint16_t)vx >> 8) & 0xFF);
     pkt[DL_POS_VY_IDX]     = (uint8_t)((uint16_t)vy & 0xFF);
@@ -2065,7 +2066,7 @@ static void tag_report_publish(void)
     tag_build_pos_report(s_report_buf);
 
 #if TAG_DEBUG_OUTPUT
-    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>,EX=<0|1>,V=<vx>/<vy>,A=<ms>,SC=<0|1>
+    /* ASCII debug: P,SEQ,X=m,Y=m,Z=m,Q=<0..1000>,ZV=<0|1>,R=<residual m>,M=<2D|3D>,ZN=<zone>,EX=<0|1>,V=<vx>/<vy>,A=<ms>,SC=<0|1>,RJ=<0..4>,FV=<format>
      *
      * Q is the SCORE (bigger is better), R is the residual in metres, ZV
      * says whether the height was measured at all and M says whether the
@@ -2174,6 +2175,13 @@ static void tag_report_publish(void)
              * "the fit fell apart" -- this can. */
             out[pos++] = ','; out[pos++] = 'R'; out[pos++] = 'J'; out[pos++] = '=';
             out[pos++] = (char)('0' + ((fl2 >> DL_POS2_FLAG_REJECT_SHIFT) & 0x07u));
+            /* P3: the FORMAT of the frame (0 = the old 26-byte report,
+             * 1 = the 32-byte one of today).  It says which layout the
+             * consumer is looking at -- a consumer that does not know it
+             * must not read the fields above out of an unknown frame. */
+            out[pos++] = ','; out[pos++] = 'F'; out[pos++] = 'V'; out[pos++] = '=';
+            out[pos++] = (char)('0' + ((fl2 >> DL_POS2_FLAG_FORMAT_SHIFT) &
+                                       DL_POS2_FORMAT_MASK));
         }
         out[pos++] = '\r'; out[pos++] = '\n'; out[pos] = 0;
         test_run_info((unsigned char *)out);

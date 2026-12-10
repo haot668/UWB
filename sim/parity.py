@@ -385,6 +385,17 @@ def _checks():
          "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_ALL", 1),
         ("proto.DL_POS_MIN_ZONE_LEN", proto.DL_POS_MIN_ZONE_LEN,
          "shared/shared_data/downlink_protocol.h", "DL_POS_MIN_ZONE_LEN", 1),
+        # --- P3: the FORMAT version of the position report ------------- #
+        ("proto.DL_POS2_FLAG_FORMAT_SHIFT", proto.DL_POS2_FLAG_FORMAT_SHIFT,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_FORMAT_SHIFT", 1),
+        ("proto.DL_POS2_FORMAT_MASK", proto.DL_POS2_FORMAT_MASK,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FORMAT_MASK", 1),
+        ("proto.DL_POS2_FORMAT_LEGACY", proto.DL_POS2_FORMAT_LEGACY,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FORMAT_LEGACY", 1),
+        ("proto.DL_POS2_FORMAT_CURRENT", proto.DL_POS2_FORMAT_CURRENT,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FORMAT_CURRENT", 1),
+        ("proto.DL_POS2_FLAG_CONTENT_MASK", proto.DL_POS2_FLAG_CONTENT_MASK,
+         "shared/shared_data/downlink_protocol.h", "DL_POS2_FLAG_CONTENT_MASK", 1),
 
         # --- motion compensation (shared/shared_data/tdoa_motion.h) ----- #
         # R7-M2 / P0-M1: the velocity of the tag and the lag it makes.

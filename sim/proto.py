@@ -240,6 +240,29 @@ DL_POS2_REJECT_RESIDUAL = _c("DL_POS2_REJECT_RESIDUAL", 2)
 DL_POS2_REJECT_NOT_SIGNIFICANT = _c("DL_POS2_REJECT_NOT_SIGNIFICANT", 3)
 DL_POS2_REJECT_SPEED_CAP = _c("DL_POS2_REJECT_SPEED_CAP", 4)
 DL_POS2_FLAG_ALL = _c("DL_POS2_FLAG_ALL", 0xFF)
+#: the FORMAT of the report (P3) -- the top two bits of the second flag
+#: byte.  0 = the old 26-byte report (no motion), 1 = the 32-byte one of
+#: today, 2/3 = RESERVED (a consumer must refuse to interpret them).
+DL_POS2_FLAG_FORMAT_SHIFT = _c("DL_POS2_FLAG_FORMAT_SHIFT", 6)
+DL_POS2_FORMAT_MASK = _c("DL_POS2_FORMAT_MASK", 3)
+DL_POS2_FORMAT_LEGACY = _c("DL_POS2_FORMAT_LEGACY", 0)
+DL_POS2_FORMAT_CURRENT = _c("DL_POS2_FORMAT_CURRENT", 1)
+#: the bits of the second flag byte that carry CONTENT -- the version
+#: lives above them, so the content is masked off before the version is
+#: put in.
+DL_POS2_FLAG_CONTENT_MASK = _c("DL_POS2_FLAG_CONTENT_MASK", 0x3F)
+
+
+def pos_frame_format(buf):
+    """Which layout is this report?  The mirror of dl_pos_frame_format().
+
+    A frame that is not long enough to carry the version is LEGACY (that
+    is what the old firmware sends), and a frame whose version bits say 2
+    or 3 is a layout this firmware does not know."""
+    if not pos_frame_has_motion(buf):
+        return DL_POS2_FORMAT_LEGACY
+    return (buf[DL_POS_FLAGS2_IDX] >> DL_POS2_FLAG_FORMAT_SHIFT) & \
+        DL_POS2_FORMAT_MASK
 
 
 class PosReport(object):
@@ -253,11 +276,12 @@ class PosReport(object):
 
     __slots__ = ("seq", "src_id", "x_cm", "y_cm", "z_cm", "quality",
                  "fw_version", "flags", "rms_mm", "zone", "flags2",
-                 "vx_cm_s", "vy_cm_s", "age_ms")
+                 "vx_cm_s", "vy_cm_s", "age_ms", "format")
 
     def __init__(self, seq=0, src_id=0, x_cm=0, y_cm=0, z_cm=0, quality=0,
                  fw_version=0, flags=0, rms_mm=0, zone=0xFF, flags2=0,
-                 vx_cm_s=0, vy_cm_s=0, age_ms=0):
+                 vx_cm_s=0, vy_cm_s=0, age_ms=0,
+                 fmt=DL_POS2_FORMAT_CURRENT):
         self.seq = seq
         self.src_id = src_id
         self.x_cm = x_cm
@@ -272,6 +296,7 @@ class PosReport(object):
         self.vx_cm_s = vx_cm_s
         self.vy_cm_s = vy_cm_s
         self.age_ms = age_ms
+        self.format = fmt
 
     def pack(self):
         pkt = bytearray(DL_POS_REPORT_LEN)
@@ -295,7 +320,12 @@ class PosReport(object):
         pkt[20] = self.flags & 0xFF
         pkt[21] = self.rms_mm & 0xFF
         pkt[DL_POS_ZONE_IDX] = self.zone & 0xFF
-        pkt[DL_POS_FLAGS2_IDX] = self.flags2 & 0xFF
+        # P3: the FORMAT version goes into the top two bits of the second
+        # flag byte -- the content is masked off first, so a stray content
+        # bit can never change the version.
+        pkt[DL_POS_FLAGS2_IDX] = ((self.flags2 & DL_POS2_FLAG_CONTENT_MASK) |
+                                  ((self.format & DL_POS2_FORMAT_MASK)
+                                   << DL_POS2_FLAG_FORMAT_SHIFT)) & 0xFF
         v = self.vx_cm_s & 0xFFFF
         pkt[DL_POS_VX_IDX] = v & 0xFF
         pkt[DL_POS_VX_IDX + 1] = (v >> 8) & 0xFF
@@ -326,7 +356,8 @@ class PosReport(object):
         r.flags = buf[20]
         r.rms_mm = buf[21]
         r.zone = buf[DL_POS_ZONE_IDX]
-        r.flags2 = buf[DL_POS_FLAGS2_IDX]
+        r.flags2 = buf[DL_POS_FLAGS2_IDX] & DL_POS2_FLAG_CONTENT_MASK
+        r.format = pos_frame_format(buf)
         r.vx_cm_s = s16(DL_POS_VX_IDX)
         r.vy_cm_s = s16(DL_POS_VY_IDX)
         r.age_ms = u16(DL_POS_AGE_MS_IDX)

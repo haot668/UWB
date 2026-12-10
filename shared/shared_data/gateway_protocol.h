@@ -52,6 +52,18 @@ extern "C" {
 /* Frame header size: FC[2]+SEQ[1]+PAN[2]+DST[2]+SRC[2]+FUNC[1] */
 #define GW_HDR_LEN        10u
 
+/* P2: the longest frame the gateway is willing to look at.
+ *
+ * The filter used to be the literal 32 -- the length of the position
+ * report at the time.  So a frame that grew by ONE byte was SILENTLY
+ * DROPPED, and (worse) it was not even handed to the dispatcher: during
+ * an ACK wait the position reports vanished from the host's map.
+ *
+ * The constant therefore has headroom over the current report, and every
+ * RX buffer is sized to match it -- a buffer that is shorter than the
+ * filter is a stack overflow waiting to happen. */
+#define GW_RX_MAX_FRAME_LEN  64u
+
 /* Max AT command line length — must fit AT+OTA_DATA with 248B hex payload (~526B worst) */
 #define GW_CMD_MAX_LEN    600
 
