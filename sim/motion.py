@@ -16,6 +16,17 @@ sim/algo_rules.py (the behaviour).
 import math
 
 from solver import CM_PER_DTU_F   # cm per DTU, from shared_defines.h
+from proto import (DL_POS2_REJECT_NONE, DL_POS2_REJECT_GEOM,
+                   DL_POS2_REJECT_RESIDUAL, DL_POS2_REJECT_NOT_SIGNIFICANT,
+                   DL_POS2_REJECT_SPEED_CAP)
+
+# WHY the fit was refused (P3-12) -- the same enumeration as the firmware
+# header, read from it so that the two cannot drift.
+REJECT_NONE = DL_POS2_REJECT_NONE
+REJECT_GEOM = DL_POS2_REJECT_GEOM
+REJECT_RESIDUAL = DL_POS2_REJECT_RESIDUAL
+REJECT_NOT_SIGNIFICANT = DL_POS2_REJECT_NOT_SIGNIFICANT
+REJECT_SPEED_CAP = DL_POS2_REJECT_SPEED_CAP
 
 # How many EQUATIONS a velocity is fitted from.  The reference carries no
 # equation of its own, so every other anchor gives one; two would leave
@@ -109,9 +120,11 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
     out.update({"vx_cm_s": 0.0, "vy_cm_s": 0.0, "speed_cm_s": 0.0,
                 "resid_cm_s": 0.0, "sigma_spd_cm_s": 0.0, "n_used": 0,
                 "overflow": False, "used_3d": 1 if use_3d else 0,
+                "reject": REJECT_NONE,
                 "ux": [0.0] * n, "uy": [0.0] * n})
 
     if n < 2:
+        out["reject"] = REJECT_GEOM
         return None
 
     ux = [0.0] * n
@@ -137,6 +150,7 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
     # Without a direction for the REFERENCE there is no equation at all:
     # every equation is a DIFFERENCE of two directions.
     if not dir_ok[0]:
+        out["reject"] = REJECT_GEOM
         return None
 
     saa = sab = sbb = sag = sbg = 0.0
@@ -164,6 +178,7 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
         sbg += w * b * g
         used += 1
     if used < MIN_EQUATIONS:
+        out["reject"] = REJECT_GEOM
         return None
     # how many equations the fit had -- reported also when the fit is
     # refused, because the caller wants to know why
@@ -171,8 +186,10 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
 
     det = saa * sbb - sab * sab
     if not det > 0.0:
+        out["reject"] = REJECT_GEOM
         return None
     if det < MIN_DET_FRAC * saa * sbb:
+        out["reject"] = REJECT_GEOM
         return None
 
     vx = (sag * sbb - sab * sbg) / det
@@ -204,22 +221,33 @@ def estimate(ax, ay, az, drift_cms, drift_sig_cms, win_n, px, py, pz,
         wsum += wv[k]
     resid = math.sqrt(rsum / wsum) if wsum > 0.0 else 0.0
     out["resid_cm_s"] = resid
-    if resid > MAX_RESID_CMS:
-        return None
 
     # The velocity has to be SIGNIFICANT: under the hypothesis that the
     # tag does not move, the fit still returns a velocity whose squared
     # length has the expectation tr(S^-1) = (saa+sbb)/det.
     sigma_spd = math.sqrt((saa + sbb) / det)
     out["sigma_spd_cm_s"] = sigma_spd
+
+    # P3-12: WHY the fit was refused -- the FIRST gate that refused it,
+    # and the gates are read in the order SPEED_CAP -> RESIDUAL ->
+    # NOT_SIGNIFICANT (the same order as the C).  The speed cap comes
+    # first because it is the most specific answer, and because the
+    # SPEED_CAPPED flag is its ALIAS: an operator that sees SPEED_CAPPED
+    # must not then read the reason "RESIDUAL".
+    if out["overflow"]:
+        out["reject"] = REJECT_SPEED_CAP
+        return None
+    if resid > MAX_RESID_CMS:
+        out["reject"] = REJECT_RESIDUAL
+        return None
     if speed < SIG_K * sigma_spd:
+        out["reject"] = REJECT_NOT_SIGNIFICANT
         return None
 
     # A speed above the ceiling is refused, whatever the rest of the fit
     # says: scaling it down to the ceiling would still drag the position
     # by (ceiling x the lag) = 175 cm, towards a place the tag never was.
-    if out["overflow"]:
-        return None
+    # (The refusal itself happens above, with the other gates.)
 
     out.update({"vx_cm_s": vx, "vy_cm_s": vy, "speed_cm_s": speed})
     return out

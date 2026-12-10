@@ -208,6 +208,19 @@ DL_POS_FLAG_ALL = _c("DL_POS_FLAG_ALL", 0xFF)
 DL_POS2_FLAG_EXTRAPOLATED = _c("DL_POS2_FLAG_EXTRAPOLATED", 0x01)
 DL_POS2_FLAG_SPEED_CAPPED = _c("DL_POS2_FLAG_SPEED_CAPPED", 0x02)
 DL_POS2_FLAG_VEL_VALID = _c("DL_POS2_FLAG_VEL_VALID", 0x04)
+#: the EXTRAPOLATED bit means "the position was moved by a MEANINGFUL
+#: amount" -- below this the bit stays clear even when the fit was used
+#: (P1-2).
+DL_POS2_EXTRAP_MIN_CM = _c("DL_POS2_EXTRAP_MIN_CM", 2.0)
+#: where the reject reason sits in the second flag byte (P3-12).
+DL_POS2_FLAG_REJECT_SHIFT = _c("DL_POS2_FLAG_REJECT_SHIFT", 3)
+#: WHY the fit was refused -- the FIRST check that refused it, in code
+#: order (P3-12).
+DL_POS2_REJECT_NONE = _c("DL_POS2_REJECT_NONE", 0)
+DL_POS2_REJECT_GEOM = _c("DL_POS2_REJECT_GEOM", 1)
+DL_POS2_REJECT_RESIDUAL = _c("DL_POS2_REJECT_RESIDUAL", 2)
+DL_POS2_REJECT_NOT_SIGNIFICANT = _c("DL_POS2_REJECT_NOT_SIGNIFICANT", 3)
+DL_POS2_REJECT_SPEED_CAP = _c("DL_POS2_REJECT_SPEED_CAP", 4)
 DL_POS2_FLAG_ALL = _c("DL_POS2_FLAG_ALL", 0xFF)
 
 

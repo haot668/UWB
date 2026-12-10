@@ -139,6 +139,12 @@ typedef struct {
                            *   (the height was held or is the anchor
                            *   plane -- a height that is not a measurement
                            *   must not distort a direction)            */
+    uint8_t reject;       /* WHY the fit was refused (P3-12): one of the
+                           *   DL_POS2_REJECT_* values.  NONE while the
+                           *   fit is good.  It is the FIRST check that
+                           *   refused it, in the order the checks run
+                           *   below -- so a consumer is told the reason
+                           *   and not just "something went wrong".      */
 } dl_motion_t;
 
 /* How old a measurement of a given epoch is, in milliseconds.
@@ -273,12 +279,13 @@ static int dl_motion_estimate(const float *ax,
     out->n_used      = 0;
     out->overflow    = 0;
     out->used_3d     = use_3d ? 1u : 0u;
+    out->reject      = DL_POS2_REJECT_NONE;
 
     /* Two anchors are the smallest input that can be read at all (the
      * reference and one other); whether there are enough EQUATIONS for a
      * fit is decided below. */
-    if (n < 2u) return 0;
-    if (n > DL_MAX_TRACKED_ANCHORS) return 0;
+    if (n < 2u) { out->reject = DL_POS2_REJECT_GEOM; return 0; }
+    if (n > DL_MAX_TRACKED_ANCHORS) { out->reject = DL_POS2_REJECT_GEOM; return 0; }
 
     /* The direction from every anchor to the tag.  An anchor that is
      * exactly on the tag has no direction; its measurement is dropped
@@ -313,7 +320,7 @@ static int dl_motion_estimate(const float *ax,
     }
     /* Without a direction for the REFERENCE there is no equation at all:
      * every equation is a DIFFERENCE of two directions. */
-    if (!dir_ok[0]) return 0;
+    if (!dir_ok[0]) { out->reject = DL_POS2_REJECT_GEOM; return 0; }
     /* The directions are handed back: the caller needs them to bring the
      * TDOAs of the anchors to the common epoch (P1-4). */
     if (ux_out) for (k = 0; k < n; k++) ux_out[k] = ux[k];
@@ -346,15 +353,18 @@ static int dl_motion_estimate(const float *ax,
         sbg += w * b * g;
         used++;
     }
-    if (used < DL_MOTION_MIN_EQUATIONS) return 0;
+    if (used < DL_MOTION_MIN_EQUATIONS) { out->reject = DL_POS2_REJECT_GEOM; return 0; }
     /* How many equations the fit had -- reported also when the fit is
      * refused, because the caller wants to know why. */
     out->n_used = used;
 
     det = saa * sbb - sab * sab;
-    if (!(det > 0.0f)) return 0;
+    if (!(det > 0.0f)) { out->reject = DL_POS2_REJECT_GEOM; return 0; }
     /* The geometry has to separate the two components. */
-    if (det < DL_MOTION_MIN_DET_FRAC * saa * sbb) return 0;
+    if (det < DL_MOTION_MIN_DET_FRAC * saa * sbb) {
+        out->reject = DL_POS2_REJECT_GEOM;
+        return 0;
+    }
 
     vx = (sag * sbb - sab * sbg) / det;
     vy = (saa * sbg - sab * sag) / det;
@@ -388,7 +398,6 @@ static int dl_motion_estimate(const float *ax,
         wsum += wv[k];
     }
     out->resid_cm_s = (wsum > 0.0f) ? sqrtf(rsum / wsum) : 0.0f;
-    if (out->resid_cm_s > DL_MOTION_MAX_RESID_CMS) return 0;
 
     /* The velocity has to be SIGNIFICANT.  Under the hypothesis that the
      * tag does not move, the fit returns a velocity whose squared length
@@ -396,12 +405,35 @@ static int dl_motion_estimate(const float *ax,
      * noise alone produces.  A speed that is not DL_MOTION_SIG_K times
      * that is noise, and noise must not move the position. */
     out->sigma_spd = sqrtf((saa + sbb) / det);
-    if (speed < DL_MOTION_SIG_K * out->sigma_spd) return 0;
 
-    /* An absurd speed is refused, whatever the rest of the fit says:
-     * scaling it down to the ceiling would still drag the position by
-     * (ceiling x the lag) = 175 cm, towards a place the tag never was. */
-    if (out->overflow) return 0;
+    /* P3-12: WHY the fit was refused.  The reason is the FIRST gate that
+     * refused it, and the gates are read in this order:
+     *
+     *   SPEED_CAP -> RESIDUAL -> NOT_SIGNIFICANT
+     *
+     * The SPEED CAP comes FIRST because it is the most specific answer
+     * there is: a fit that says the tag goes faster than a robot can is
+     * not describing a fast tag, it is describing a broken fit.  It also
+     * has to come first for the sake of the SPEED_CAPPED flag, which is
+     * the ALIAS of SPEED_CAP: an operator that sees SPEED_CAPPED and then
+     * reads the reason must not be told "RESIDUAL".  (A fit that is over
+     * the ceiling usually has a big residual as well -- the absurd
+     * velocity was never in the data -- so the order matters.)
+     *
+     * The geometry (DL_POS2_REJECT_GEOM) was decided above: there was no
+     * fit at all. */
+    if (out->overflow) {
+        out->reject = DL_POS2_REJECT_SPEED_CAP;
+        return 0;
+    }
+    if (out->resid_cm_s > DL_MOTION_MAX_RESID_CMS) {
+        out->reject = DL_POS2_REJECT_RESIDUAL;
+        return 0;
+    }
+    if (speed < DL_MOTION_SIG_K * out->sigma_spd) {
+        out->reject = DL_POS2_REJECT_NOT_SIGNIFICANT;
+        return 0;
+    }
 
     out->vx_cm_s    = vx;
     out->vy_cm_s    = vy;

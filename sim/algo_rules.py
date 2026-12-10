@@ -560,7 +560,8 @@ def _r_motion_compensation():
     if not _has(MOTION_C, r"rsum\s*/\s*wsum|sqrtf\(rsum\s*/\s*wsum\)"):
         return False, ("C 里的残差不是**加权**归一化的"
                        "（rsum/wsum）")
-    if not _has(MOTION_C, r"if\s*\(out->overflow\)\s*return\s+0"):
+    if not _has(MOTION_C,
+                r"if\s*\(\s*out->overflow\s*\)[^{;]*\{[^}]*return\s+0"):
         return False, "C 里超速的拟合没有被拒绝（只标记不拒绝）"
 
     # --- the Python side: the same estimate, the same refusals ---------- #
@@ -894,6 +895,153 @@ def _r_motion_report_flags():
                   "帧里往返一致（250/-120 cm/s，175 ms）")
 
 
+def _r_extrap_displacement():
+    """P1-2: the EXTRAPOLATED bit must mean "the position was MOVED".
+
+    Before, the bit meant "a velocity fit existed and the age was
+    positive" -- so a tag that stood still and whose spurious fit
+    returned a small velocity still got the bit on every frame, and the
+    bit told the operator nothing.  Now the bit is raised only when the
+    DISPLACEMENT of the extrapolation is worth saying
+    (DL_POS2_EXTRAP_MIN_CM), and VEL_VALID says "the velocity is a real
+    fit" INDEPENDENTLY of it -- a consumer may want the velocity (an
+    arrow, a dead reckoning) without calling the position an old fix.
+
+    The rule checks both halves:
+      * the firmware: the constant exists, the bit is raised only under
+        the displacement test, and VEL_VALID is raised OUTSIDE that test;
+      * the simulator: it draws the same line, and the host uses the
+        velocity on VEL_VALID alone.
+    """
+    # --- the contract ------------------------------------------------- #
+    if not _has(PROTO_C, r"#define\s+DL_POS2_EXTRAP_MIN_CM"):
+        return False, "协议里没有 DL_POS2_EXTRAP_MIN_CM"
+    if not _has(TAG_C, r"DL_POS2_EXTRAP_MIN_CM"):
+        return False, "标签没有用 DL_POS2_EXTRAP_MIN_CM"
+
+    # --- the bit is raised only under the DISPLACEMENT test ------------ #
+    if not _in_guard(TAG_C,
+                     r"if\s*\(\s*carry_cm\s*>\s*DL_POS2_EXTRAP_MIN_CM\s*\)",
+                     r"DL_POS2_FLAG_EXTRAPOLATED"):
+        return False, ("EXTRAPOLATED 不再由位移量决定（它现在在说别的"
+                       "事情）")
+
+    # --- VEL_VALID is raised OUTSIDE that test (they are independent) -- #
+    # it must sit in the age_n guard, but NOT inside the carry_cm one.
+    if not _in_guard(TAG_C, r"if\s*\(\s*age_n\s*>\s*0\s*\)",
+                     r"DL_POS2_FLAG_VEL_VALID"):
+        return False, "VEL_VALID 不在 age_n > 0 的守卫里面"
+    if _in_guard(TAG_C,
+                 r"if\s*\(\s*carry_cm\s*>\s*DL_POS2_EXTRAP_MIN_CM\s*\)",
+                 r"DL_POS2_FLAG_VEL_VALID"):
+        return False, ("VEL_VALID 被塞进了位移量的守卫里面——两者必须"
+                       "解耦")
+
+    # --- the simulator draws the same line ----------------------------- #
+    tm = _py_text(TAGMODEL_PY)
+    if "DL_POS2_EXTRAP_MIN_CM" not in tm:
+        return False, "模拟器没有用 DL_POS2_EXTRAP_MIN_CM"
+    if 'info["vel_valid"] = 1' not in tm:
+        return False, "模拟器没有独立地标出 vel_valid"
+
+    # --- the host uses the velocity on VEL_VALID ALONE ----------------- #
+    host = _py_text(HOST_PY)
+    if not re.search(r"if\s+flags2\s*&\s*0x04\s*:", host):
+        return False, "上位机没有在 VEL_VALID 上单独使用速度"
+    if re.search(r"flags2\s*&\s*0x04\s*\)\s*and\s*\(?\s*flags2\s*&\s*0x01",
+                 host):
+        return False, "上位机还在要求 EXTRAPOLATED 才用速度（两者已解耦）"
+    model = _py_text(HOSTMODEL_PY)
+    if not re.search(r"if\s+vel_valid\s*:", model):
+        return False, "仿真模型没有在 vel_valid 上单独使用速度"
+    return True, ("EXTRAPOLATED 由位移量（%.1f cm）决定，VEL_VALID 与它"
+                  "解耦；上位机与仿真模型都只用 VEL_VALID"
+                  % proto.DL_POS2_EXTRAP_MIN_CM)
+
+
+def _r_reject_reason():
+    """P3-12: the report has to say WHY the velocity fit was refused.
+
+    "SPEED_CAPPED" alone is not an answer: the fit can be refused because
+    the geometry was bad, because the residual was too large, because the
+    velocity was not significant, or because the speed was absurd -- and
+    the operator cannot tell them apart.  So the second flag byte carries
+    a three-bit REASON (the FIRST check that refused the fit, in code
+    order), and SPEED_CAPPED stays as the alias of SPEED_CAP.
+
+    The rule checks:
+      * the firmware refuses with a reason at every refusal point, and
+        puts it in the frame at DL_POS2_FLAG_REJECT_SHIFT;
+      * the simulator draws the same line, and the codes are the SAME
+        numbers as the header's.
+    """
+    for name in ("DL_POS2_FLAG_REJECT_SHIFT", "DL_POS2_REJECT_NONE",
+                 "DL_POS2_REJECT_GEOM", "DL_POS2_REJECT_RESIDUAL",
+                 "DL_POS2_REJECT_NOT_SIGNIFICANT",
+                 "DL_POS2_REJECT_SPEED_CAP"):
+        if not _has(PROTO_C, r"#define\s+%s" % name):
+            return False, "协议里没有 %s" % name
+    if not _has(PROTO_C, r"#define\s+DL_POS2_FLAG_REJECT_SHIFT\s+3"):
+        return False, "拒绝原因的位位置不是 bit3~5"
+
+    # --- every refusal of the C fit carries a reason ------------------- #
+    mc = _c_text(MOTION_C)
+    for name in ("DL_POS2_REJECT_GEOM", "DL_POS2_REJECT_RESIDUAL",
+                 "DL_POS2_REJECT_NOT_SIGNIFICANT",
+                 "DL_POS2_REJECT_SPEED_CAP"):
+        if not re.search(r"reject\s*=\s*%s" % name, mc):
+            return False, "速度拟合的拒绝分支里没有 %s" % name
+    if not re.search(r"reject\s*=\s*DL_POS2_REJECT_NONE", mc):
+        return False, "速度拟合没有把拒绝原因清零（好帧会带着旧理由）"
+
+    # --- the ORDER of the gates: SPEED_CAP is decided first, so that
+    #     the SPEED_CAPPED flag and the reason never disagree ---------- #
+    _i_cap = mc.find("reject = DL_POS2_REJECT_SPEED_CAP")
+    _i_res = mc.find("reject = DL_POS2_REJECT_RESIDUAL")
+    _i_sig = mc.find("reject = DL_POS2_REJECT_NOT_SIGNIFICANT")
+    if -1 in (_i_cap, _i_res, _i_sig):
+        return False, "速度拟合的拒绝原因顺序读不出来"
+    if not _i_cap < _i_res < _i_sig:
+        return False, ("拒绝原因的顺序变了（必须是 SPEED_CAP -> RESIDUAL"
+                       " -> NOT_SIGNIFICANT：SPEED_CAPPED 是 SPEED_CAP 的"
+                       "别名，两者不能说不同的原因）")
+
+    # --- the reason goes into the frame -------------------------------- #
+    if not _has(TAG_C, r"DL_POS2_FLAG_REJECT_SHIFT"):
+        return False, "标签没有把拒绝原因写进位置报"
+
+    # --- the simulator: the same codes, the same order ------------------ #
+    mm = _py_text("sim/motion.py")
+    for name in ("REJECT_GEOM", "REJECT_RESIDUAL",
+                 "REJECT_NOT_SIGNIFICANT", "REJECT_SPEED_CAP"):
+        if not re.search(r'out\["reject"\]\s*=\s*%s' % name, mm):
+            return False, "模拟器没有在拒绝分支里写 %s" % name
+    if mm.count('out["reject"] = REJECT_') < 6:
+        return False, "模拟器的拒绝分支写得太少（有的分支没写原因？）"
+
+    # --- the simulator draws the line in the SAME order --------------- #
+    _p_cap = mm.find('out["reject"] = REJECT_SPEED_CAP')
+    _p_res = mm.find('out["reject"] = REJECT_RESIDUAL')
+    _p_sig = mm.find('out["reject"] = REJECT_NOT_SIGNIFICANT')
+    if -1 in (_p_cap, _p_res, _p_sig):
+        return False, "模拟器的拒绝原因顺序读不出来"
+    if not _p_cap < _p_res < _p_sig:
+        return False, "模拟器的拒绝原因顺序和固件不一样"
+
+    # --- the codes are the HEADER's codes ------------------------------ #
+    pairs = (("NONE", proto.DL_POS2_REJECT_NONE),
+             ("GEOM", proto.DL_POS2_REJECT_GEOM),
+             ("RESIDUAL", proto.DL_POS2_REJECT_RESIDUAL),
+             ("NOT_SIGNIFICANT", proto.DL_POS2_REJECT_NOT_SIGNIFICANT),
+             ("SPEED_CAP", proto.DL_POS2_REJECT_SPEED_CAP))
+    for name, val in pairs:
+        want = getattr(proto, "DL_POS2_REJECT_%s" % name)
+        if want != val:
+            return False, "拒绝原因 %s 的编号对不上（%d vs %d）" % (name, want, val)
+    return True, ("拒绝原因是五值枚举（NONE/GEOM/RESIDUAL/NOT_SIGNIFICANT/"
+                  "SPEED_CAP），放在 flags2 的 bit3~5；固件与模拟器同码同序")
+
+
 def _py_const(text, name):
     """取一个 Python 源码里的常量值（``NAME = 12.5``）。取不到返回 None。"""
     m = re.search(r"^\s*%s\s*=\s*([0-9.]+)" % re.escape(name), text,
@@ -973,6 +1121,8 @@ RULES = (
     ("motion", "统一历元（P1-4）", _r_motion_common_epoch),
     ("motion", "降级态用水平方向（P2-1）", _r_motion_horizontal_dirs),
     ("motion", "位置报带外推标志与速度（P2-4）", _r_motion_report_flags),
+    ("motion", "外推标志按位移量置位（P1-2）", _r_extrap_displacement),
+    ("motion", "位置报带拒绝原因枚举（P3-12）", _r_reject_reason),
     ("host", "上位机的平滑层不再抵消外推（P0-1）", _r_host_smoothing),
 )
 

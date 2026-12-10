@@ -1157,6 +1157,11 @@ int main(void)
                "case 26: four anchors besides the reference must be used");
         expect(mv.resid_cm_s < 1.0f,
                "case 26: an exact fit must have no residual left");
+        /* P3-12: a good fit carries NO rejection reason -- the reason
+         * field must be cleared, or a good frame would inherit the reason
+         * of the last bad one. */
+        expect(mv.reject == DL_POS2_REJECT_NONE,
+               "case 26: a good fit must carry no rejection reason");
 
         /* the age of a measurement: the distance between its epoch and
          * now -- not "half a window" */
@@ -1248,6 +1253,11 @@ int main(void)
                "case 26b: an absurd speed must be reported as an overflow");
         expect(mv.speed_cm_s > DL_MOTION_MAX_SPEED_CMS,
                "case 26b: the refused speed must still be reported");
+        /* P3-12: the reason has to be the SPEED CAP here -- and it is the
+         * LAST check, so a fit that was refused for the residual is NOT
+         * reported as a speed problem. */
+        expect(mv.reject == DL_POS2_REJECT_SPEED_CAP,
+               "case 26b: an absurd speed must be reported as SPEED_CAP");
 
         /* (2) a residual that the model cannot explain.  The two anchors
          * are pulled apart in opposite directions, which no single
@@ -1265,10 +1275,20 @@ int main(void)
         dr[1] += DRIFT_FROM_DTU(16);   /* the two are pulled apart  */
         dr[2] -= DRIFT_FROM_DTU(16);   /* by about 150 cm/s each   */
         ok = dl_motion_estimate(ax, ay, az, dr, ds, wn, 5, tx, ty, tz, 1, &mv, NULL, NULL);
-        printf("    bad residual: ok=%d resid=%.1f cm/s\n",
-               ok, (double)mv.resid_cm_s);
+        printf("    bad residual: ok=%d resid=%.1f cm/s reject=%u speed=%.0f cm/s\n",
+               ok, (double)mv.resid_cm_s, (unsigned)mv.reject,
+               (double)mv.speed_cm_s);
         expect(ok == 0,
                "case 26b: a residual over the limit must NOT give a velocity");
+        /* P3-12: the refusal has to say WHICH refusal it was.  This one is
+         * the residual: the speed is well under the ceiling, so the
+         * SPEED_CAPPED flag must NOT be raised -- an operator that sees
+         * SPEED_CAPPED would go looking for a robot that moves too fast,
+         * while the truth is that the fit fell apart. */
+        expect(mv.reject == DL_POS2_REJECT_RESIDUAL,
+               "case 26b: a residual over the limit must be reported as RESIDUAL");
+        expect(mv.overflow == 0u,
+               "case 26b: a residual refusal must NOT be reported as a speed overflow");
 
         /* (3) a geometry that cannot tell the two components apart: the
          * anchors are on one line with the tag, so the directions are
@@ -1289,9 +1309,14 @@ int main(void)
             }
             ok = dl_motion_estimate(lax, lay, laz, ldr, lds, lwn, 4,
                                     150.0f, 0.0f, 60.0f, 1, &mv, NULL, NULL);
-            printf("    degenerate geometry: ok=%d\n", ok);
+            printf("    degenerate geometry: ok=%d reject=%u\n",
+                   ok, (unsigned)mv.reject);
             expect(ok == 0,
                    "case 26b: a one-dimensional geometry must NOT give a velocity");
+            /* P3-12: a geometry that cannot separate the components is
+             * the GEOMETRY reason, not a residual or a speed problem. */
+            expect(mv.reject == DL_POS2_REJECT_GEOM,
+                   "case 26b: a degenerate geometry must be reported as GEOM");
         }
 
         /* (4) the significance of the fit: a standing tag gives a
@@ -1305,6 +1330,13 @@ int main(void)
                "case 26b: the speed that the noise alone gives must be reported");
         expect(mv.n_used == 4u,
                "case 26b: the equations that went into the fit must be counted");
+        /* P3-12: a fit that is refused because the velocity is not
+         * SIGNIFICANT has its own reason -- it is neither a bad geometry
+         * nor a fast robot. */
+        expect(mv.reject == DL_POS2_REJECT_NOT_SIGNIFICANT,
+               "case 26b: a standing tag must be reported as NOT_SIGNIFICANT");
+        expect(mv.overflow == 0u,
+               "case 26b: a standing tag must NOT be reported as a speed overflow");
 
         /* (5) the WEIGHTED residual: one noisy anchor (sigma = 40 cm) is
          * out of line by 200 cm/s, the three quiet ones (sigma = 5 cm) are

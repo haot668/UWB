@@ -1868,9 +1868,13 @@ def handle_pos(parts):
         # measurement of where the tag is right now -- and a consumer that
         # cannot tell the two apart draws a path the tag never walked.
         #
-        # flags2 bit 0 = the position was carried forward,
+        # flags2 bit 0 = the position was carried forward (by more than
+        #          DL_POS2_EXTRAP_MIN_CM -- a displacement, not just "there
+        #          was a window"),
         #          bit 1 = a velocity fit hit the speed ceiling (refused),
-        #          bit 2 = vx/vy/age carry real numbers.
+        #          bit 2 = vx/vy/age carry real numbers (a REAL fit),
+        #          bit 3..5 = WHY the fit was refused (P3-12): 0 none,
+        #          1 geometry, 2 residual, 3 not significant, 4 speed cap.
         # A gateway that runs the old firmware sends no such field, and the
         # motion is then "none" -- which is right: an old tag never
         # extrapolates.
@@ -2067,15 +2071,21 @@ def handle_pos(parts):
             # straight line — instead of the position itself, and the lag
             # is gone while the noise smoothing stays.
             #
-            # The velocity is the one in the frame (EXTRAPOLATED +
-            # VEL_VALID).  A frame without one means the tag refused the
-            # fit on THIS frame (it may well still be moving), so the
-            # last velocity seen is used — but only while it is younger
-            # than VEL_REUSE_S, or a tag that stopped long ago would keep
-            # being pushed forward.
+            # The velocity is the one in the frame.  P1-2: VEL_VALID alone
+            # is enough -- it says "the velocity is a real fit", and it is
+            # deliberately INDEPENDENT of EXTRAPOLATED (which says "the
+            # position was moved by more than 2 cm").  A frame whose
+            # displacement was small still carries a usable velocity, and
+            # demanding the EXTRAPOLATED bit as well would throw it away.
+            #
+            # A frame without one means the tag refused the fit on THIS
+            # frame (it may well still be moving), so the last velocity
+            # seen is used — but only while it is younger than
+            # VEL_REUSE_S, or a tag that stopped long ago would keep being
+            # pushed forward.
             vx_mps = 0.0
             vy_mps = 0.0
-            if (flags2 & 0x04) and (flags2 & 0x01):
+            if flags2 & 0x04:
                 # the frame carries a real velocity (cm/s -> m/s)
                 vx_mps = vx * 0.01
                 vy_mps = vy * 0.01
@@ -2126,6 +2136,10 @@ def handle_pos(parts):
     d["extrap"] = bool(flags2 & 0x01)
     d["speed_capped"] = bool(flags2 & 0x02)
     d["vel_valid"] = bool(flags2 & 0x04)
+    # P3-12: WHY the tag refused the velocity fit on this frame (0 = it
+    # did not refuse it): 1 geometry, 2 residual, 3 not significant,
+    # 4 speed ceiling.
+    d["reject"] = (flags2 >> 3) & 0x07
     d["vx"] = vx
     d["vy"] = vy
     d["age_ms"] = age_ms

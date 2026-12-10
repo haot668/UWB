@@ -1547,6 +1547,11 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                                             res.z_valid ? 1 : 0, &mv,
                                             NULL, NULL);
             if (mv.overflow) motion_flags2 |= DL_POS2_FLAG_SPEED_CAPPED;
+            /* P3-12: WHY the fit was refused (or not), in three bits of
+             * the second flag byte.  NONE (0) while the fit is good, so a
+             * good frame carries no extra bits. */
+            motion_flags2 |= (uint8_t)((mv.reject & 0x07u)
+                                       << DL_POS2_FLAG_REJECT_SHIFT);
             if (fit_ok)
             {
             /* The age is ONE value (P1-4/P1-5): the epoch of the window
@@ -1571,14 +1576,28 @@ static bool tag_solve_zone(int zb, const int *set, int n_set, TagZoneFix *out)
                 age_n++;
             }
             if (age_n > 0) {
+                float carry_cm;
                 motion_age_ms = dl_motion_age_since(ep_use, HAL_GetTick());
                 motion_vx = mv.vx_cm_s;
                 motion_vy = mv.vy_cm_s;
                 x_cm += motion_vx * motion_age_ms / 1000.0f;
                 y_cm += motion_vy * motion_age_ms / 1000.0f;
-                /* P2-4: the position was CARRIED FORWARD.  Say so. */
-                motion_flags2 |= DL_POS2_FLAG_EXTRAPOLATED |
-                                 DL_POS2_FLAG_VEL_VALID;
+                /* P1-2: the velocity is a REAL fit -- say so, and say it
+                 * independently of how far the position was moved.  A
+                 * consumer may use the velocity (an arrow, a dead
+                 * reckoning) without having to call the position an old
+                 * fix. */
+                motion_flags2 |= DL_POS2_FLAG_VEL_VALID;
+                /* ... and the position was CARRIED FORWARD -- but only say
+                 * so when the displacement is worth saying.  A point that
+                 * moved a centimetre is not "an old fix pushed forward",
+                 * and a flag that says so on every frame of every tag
+                 * loses its diagnostic value. */
+                carry_cm = sqrtf(motion_vx * motion_vx + motion_vy * motion_vy)
+                           * motion_age_ms / 1000.0f;
+                if (carry_cm > DL_POS2_EXTRAP_MIN_CM) {
+                    motion_flags2 |= DL_POS2_FLAG_EXTRAPOLATED;
+                }
             }
             }
         }
@@ -2127,7 +2146,9 @@ static void tag_report_publish(void)
          * measurement of where the tag is right now.  "V=" is the velocity
          * in cm/s and "A=" the age in ms that was carried.  "SC=1" means a
          * velocity fit was refused because it said the tag goes faster than
-         * a robot can. */
+         * a robot can; "RJ=" says WHY a fit was refused at all (P3-12):
+         * 0 = it was used, 1 = the geometry, 2 = the residual, 3 = the
+         * velocity was not significant, 4 = over the speed ceiling. */
         {
             uint8_t fl2 = s_report_buf[DL_POS_FLAGS2_IDX];
             int16_t vx = (int16_t)(uint16_t)(s_report_buf[DL_POS_VX_IDX] |
@@ -2146,6 +2167,12 @@ static void tag_report_publish(void)
             for (k = 0; k < p; k++) out[pos++] = tmp[k];
             out[pos++] = ','; out[pos++] = 'S'; out[pos++] = 'C'; out[pos++] = '=';
             out[pos++] = (fl2 & DL_POS2_FLAG_SPEED_CAPPED) ? '1' : '0';
+            /* P3-12: WHY the velocity fit was refused (0 = it was used):
+             * 1 geometry, 2 residual, 3 not significant, 4 over the speed
+             * ceiling.  "SC=1" alone cannot tell "the robot is fast" from
+             * "the fit fell apart" -- this can. */
+            out[pos++] = ','; out[pos++] = 'R'; out[pos++] = 'J'; out[pos++] = '=';
+            out[pos++] = (char)('0' + ((fl2 >> DL_POS2_FLAG_REJECT_SHIFT) & 0x07u));
         }
         out[pos++] = '\r'; out[pos++] = '\n'; out[pos] = 0;
         test_run_info((unsigned char *)out);

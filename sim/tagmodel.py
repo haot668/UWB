@@ -12,6 +12,7 @@ import math
 import copy
 
 from proto import (Beacon, CM_PER_DTU_F, DL_MAX_ANCHORS, DL_POS_RMS_ZERO_CM,
+                   DL_POS2_EXTRAP_MIN_CM,
                    DL_SLOT_DTU_US, DL_TIMESYNC_MIN_LEN,
                    DL_TS_FLAG_ROLE_V2, DL_TS_FLAG_TX_ERR_VALID,
                    DL_TS_FLAG_TX_OFFGRID, DL_TS_FLAG_TX_TS_PRECISE,
@@ -730,6 +731,11 @@ class SimTag(object):
         #                REFUSED (the position was NOT moved)
         info["extrap"] = 0
         info["speed_capped"] = 0
+        # P1-2: the velocity is a REAL fit -- said independently of how far
+        # the position was moved (the two flags are NOT the same thing).
+        info["vel_valid"] = 0
+        # P3-12: WHY the fit was refused (0 = not refused).
+        info["reject"] = 0
         # The position as the SOLVER returned it (the epoch of the window's
         # middle) -- kept so that the report can still say how good the
         # geometry was, separately from the compensation.
@@ -754,6 +760,8 @@ class SimTag(object):
                                  use_3d=1 if res.get("z_valid", 0) else 0)
             if diag.get("overflow"):
                 info["speed_capped"] = 1
+            # P3-12: WHY the fit was refused (0 = it was not refused).
+            info["reject"] = int(diag.get("reject", 0))
             if mv is not None:
                 # The age is ONE value (P1-4/P1-5): the epoch of the window
                 # with the MOST samples; among equally long windows, the
@@ -776,8 +784,17 @@ class SimTag(object):
                     info["motion_age_ms"] = age
                     info["motion_resid_cm_s"] = mv["resid_cm_s"]
                     info["motion_n_used"] = mv["n_used"]
-                    # P2-4: the position was carried forward.
-                    info["extrap"] = 1
+                    # P1-2: the velocity is a REAL fit -- say so, and say
+                    # it independently of how far the position was moved.
+                    info["vel_valid"] = 1
+                    # ... and the position was CARRIED FORWARD -- but only
+                    # say so when the displacement is worth saying (the
+                    # same rule as the firmware: DL_POS2_EXTRAP_MIN_CM).
+                    carry_cm = (math.sqrt(mv["vx_cm_s"] ** 2
+                                          + mv["vy_cm_s"] ** 2)
+                                * age / 1000.0)
+                    if carry_cm > DL_POS2_EXTRAP_MIN_CM:
+                        info["extrap"] = 1
 
         info["rms_cm"] = res["rms"]
         info["n_inlier"] = res["n_inlier"]

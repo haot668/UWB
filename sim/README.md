@@ -5,7 +5,7 @@
 > 重要：本模拟器**是一个独立的 Python 工具**，不改固件的运行时行为；它通过**直接解析固件头文件**来保持常量与位置不漂移，并通过 `--selftest` / `--parity` 报警漂移。
 > 但**固件改了算法，模拟器不会自动跟着变**——`sim/solver.py` 等是手工移植，必须同步改（见 §7.4）。R7-M 那次改造就同步了 `solver.py`，并加了两道回归防线。
 >
-> 现在有三道防线：`--parity` 的 **101 个常量比对**、`--parity` 里的 **22 条算法级规则**（读固件 C 源码核对分支与判据）、
+> 现在有三道防线：`--parity` 的 **108 个常量比对**、`--parity` 里的 **24 条算法级规则**（读固件 C 源码核对分支与判据）、
 > 以及 `--regress` 的 **回归基线**（改动前后指标自动对比，见 §7.5）。
 >
 > **求解策略默认 = 固件策略**：模拟器默认跑 `r7m2`（**R7-M2 / P1-A**：3D 解的接受判据是**高度的 CRLB σ_z**，
@@ -23,7 +23,7 @@ cd D:\Work\UWB_project\UWB_V0.0.1\sim
 $env:PYTHONIOENCODING="utf-8"
 
 python run.py --list          # 列出全部场景
-python run.py --selftest      # 258 项一致性自检（推荐先跑这个）
+python run.py --selftest      # 286 项一致性自检（推荐先跑这个）
 python run.py --parity        # 固件常量 ↔ 模拟器常量逐项比对（漂移防护）
 python run.py --scenario nominal --duration 8000
 python run.py --all --duration 8000
@@ -77,7 +77,7 @@ Web UI（`run_ui.bat` / `python ui_server.py --port 8765`）的统计区除了�
 | `scenarios.py` | （无对应） | 20 个部署场景（含 NLOS 遮挡、移动标签、混合高度 4 锚点、上位机滞后专项） |
 | `decompose.py` | （无对应） | TDOA 误差预算分解（闭合性验证） |
 | `parity.py` | （无对应） | 自动扫描固件 C 源码的 `#define`，逐项比对 Python 端手写常量，输出 OK / DRIFT / MISSING |
-| `algo_rules.py` | （无对应） | **算法级 parity**：从固件 C 源码里核对 22 条行为规则（判定分支、门限、模式编号、窗口参数、**上位机平滑层**）。固件改了判据而 Python 没跟上会直接报 DRIFT |
+| `algo_rules.py` | （无对应） | **算法级 parity**：从固件 C 源码里核对 24 条行为规则（判定分支、门限、模式编号、窗口参数、**上位机平滑层**）。固件改了判据而 Python 没跟上会直接报 DRIFT |
 | `host_smoothing.py` | `uwb_gateway_py/uwb_host.py` | **上位机位置层模型**（P0-1）：EMA 平滑 + 野值/跳变门槛 + 区域切换门限 + 速度前馈。**这一层以前完全没有模型**，导致"固件修好了但上位机看不到"的回归基线失真 |
 | `baseline.py` | （无对应） | **回归基线**：采集各场景指标 → `baseline.json` → 与基线逐项对比，标出 better / unchanged / worse |
 | `run.py` / `selftest.py` | （无对应） | CLI 入口 / 一致性自检 |
@@ -673,8 +673,14 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
 >   那是 P2-M4 审查第 5 批的 P2-7（`meas_age_ms` vs `carry_ms`）的事；
 > * 移动场景里**只有约 22 % 的帧被标成 `EXTRAPOLATED`**（拟合在大多数帧上被拒），
 >   这会直接影响 P1-2 的"移动帧标记率 > 90 %"验收口径。
+>
+> **P1-2 之后（2026-12-10）**：静止误标率实测 **0.77%**（本来就低于审查稿说的
+> 3.3%），静止误标的位移量是 **8.64~48.12 cm**（不是"1~2 cm"），移动标记率是
+> **63.8 / 75.6 / 72.5 %**（不是 "> 90%"）——真正的限制是**显著性闸**
+> （`NOT_SIGNIFICANT` 23.1 / 11.2 / 10.6 %），不是标志位。门限按审查稿取
+> **2 cm**，详见 `docs/系统架构与算法说明.md` §3.33。
 
-**新增的防线**：`sim/algo_rules.py` 第 22 条规则会核对上位机与模型两边的
+**新增的防线**：`sim/algo_rules.py` 第 23 条规则会核对上位机与模型两边的
 `SMOOTH_ALPHA` / `OUTLIER_MIN_M` / `OUTLIER_SPEED_MPS` 一致，且**两边都做前馈** ——
 上位机把前馈删掉会直接报 DRIFT。
 
@@ -702,7 +708,7 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
 |---|---|---|
 | **协议头文件常量**（`downlink_protocol.h` / `shared_defines.h`）：帧长度、字段偏移、DTU 换算、栅格周期、槽长 | ✅ **会自动跟** | `proto.py` 在 import 时**直接解析 C 头文件**，不硬编码 |
 | **求解器/窗口/标签/时钟的行为常量**（阈值、窗口长度、门限 K 等） | ⚠️ **需要同步一次** | 这些是 Python 手工移植，但 `run.py --parity` 会**自动比对并报 DRIFT** |
-| **求解器/标签/时钟的算法逻辑**（改判定分支、改迭代、改流程） | ❌ **不会自动跟** | Python 是**手工逐行移植**，C 改了 Python 不会变。**但 `--parity` 现在有 22 条算法级规则**会读 C 源码核对关键分支/判据（见 §7.2） |
+| **求解器/标签/时钟的算法逻辑**（改判定分支、改迭代、改流程） | ❌ **不会自动跟** | Python 是**手工逐行移植**，C 改了 Python 不会变。**但 `--parity` 现在有 24 条算法级规则**会读 C 源码核对关键分支/判据（见 §7.2） |
 | **3D 解的接受判据**（条件数 vs σ_z 门限） | ✅ **默认跟固件** | 模拟器默认策略 `r7m2` = 固件的 `σ_z` 门限（40 cm）；旧判据（`r7m` / cond3）可用 `--compare-gates` 对比（见 §7.6） |
 | **无线物理层**（CFO 估计器、SPI 延迟、多径自相关） | ❌ 本来就没建模 | 模拟器用的是**自造的**高斯/常数模型 |
 | **上层业务**（UART/AT 指令、网关协议、上位机） | ❌ 不在仿真范围 | 模拟器只跑到"解算出的坐标"这一层 |
@@ -725,7 +731,7 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
   [MISSING] sysmodel.TX_DELAY_SAMPLES            C constant TX_DELAY_SAMPLES not found in ...
 ```
 
-当前覆盖 **101 个常量**：
+当前覆盖 **108 个常量**：
 
 | 来源文件 | 常量个数 |
 |---|---|
@@ -734,11 +740,11 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
 | `shared/shared_data/clock_sync.h` | 17 |
 | `shared/fusion_tag/fusion_tag.c` | 8 |
 | `shared/fusion_anchor/fusion_anchor.c` | 7 |
-| `shared/shared_data/downlink_protocol.h` | 38 |
+| `shared/shared_data/downlink_protocol.h` | 45 |
 | `shared/shared_data/shared_defines.h` | 4 |
 | `shared/shared_data/tdoa_motion.h` | 7 |
 
-**除了常量，`--parity` 还有 22 条「算法级」规则**（`sim/algo_rules.py`）。它们不做数值比对，而是
+**除了常量，`--parity` 还有 24 条「算法级」规则**（`sim/algo_rules.py`）。它们不做数值比对，而是
 **直接读固件 C 源码**（或上位机源码），检查 Python 移植所依赖的关键实现是否还在、行为是否一致：
 
 | 规则 | 检查什么 |
@@ -757,6 +763,8 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
 | **统一历元**（P1-4） | 各锚点的 TDOA 必须被外推到**同一个瞬间**，修正量是**速度在 û 上的投影**——不是锚点自己的漂移（后者会连 TX 延迟的漂和多径一起放大） |
 | **降级态用水平方向**（P2-1） | 高度不是本帧实测时，方向 û 只取水平分量：两档高度的**速度方向差 < 2°** |
 | **位置报带外推标志与速度**（P2-4） | 外推标志**只在位置真的被移动的地方**置位；超速的拟合要被标成 `SPEED_CAPPED`（位置**没有**被移动）；标签写、网关读、Python 编解码用的是**同一组偏移** |
+| **外推标志按位移量置位**（P1-2） | `EXTRAPOLATED` **只在** `carry_cm > DL_POS2_EXTRAP_MIN_CM`（2 cm）时置位；`VEL_VALID` **不在**这道门里（两件事解耦）；模拟器用同一个常量、上位机只看 `VEL_VALID` |
+| **位置报带拒绝原因枚举**（P3-12） | 五个原因宏与 `DL_POS2_FLAG_REJECT_SHIFT = 3` 都在；每一次拒收都写原因、成功时清零；标签把原因写进帧；`sim/motion.py` 的拒收点与 C **同序**（`SPEED_CAP → RESIDUAL → NOT_SIGNIFICANT`）——否则标志位与原因会互相矛盾 |
 | **上位机的平滑层不再抵消外推**（P0-1） | 上位机与 `sim/host_smoothing.py` 的 `SMOOTH_ALPHA` / `OUTLIER_MIN_M` / `OUTLIER_SPEED_MPS` 必须一致，且**两边都要做速度前馈**（`px = prev_x + vx·dt`）——否则固件外推的收益会被上位机的 EMA 吃掉 |
 
 > 最后一条是这一轮加的最关键的一条：**固件改了 3D 接受判据，模拟器没跟上会直接报 DRIFT**，
@@ -764,7 +772,7 @@ lag = (1 − α)/α × dt = (0.7/0.3) × 50 ms = 116.7 ms ≈ 2.33 帧
 >
 > 当前状态：固件用 `σ_z`（`DL_TDOA_SIGMA_Z_MAX_CM`），模拟器默认策略 = `r7m2` —— **一致**。
 
-`run.py --selftest` **已经把 parity 作为其中一项检查**（共 258 项，其中包含 101 个常量 + 22 条算法规则），所以：
+`run.py --selftest` **已经把 parity 作为其中一项检查**（共 286 项，其中包含 108 个常量 + 24 条算法规则），所以：
 
 > **改完固件 → 跑一次 `run.py --selftest` → 如果常量漂移了，它会直接报 FAIL，
 > 告诉你哪个常量、从哪个文件、改成了多少。**
@@ -909,13 +917,13 @@ better: 0   unchanged: 177   worse: 0
 ## 8. 自检
 
 ```powershell
-& $py run.py --selftest      # 258 项
-& $py run.py --parity        # 101 个常量的固件↔模拟器比对 + 22 条算法级规则
+& $py run.py --selftest      # 286 项
+& $py run.py --parity        # 108 个常量的固件↔模拟器比对 + 24 条算法级规则
 & $py run.py --regress       # 与 sim/baseline.json 对比，worse>0 则退出码非零
 & $py run.py --shadow --all  # 求解器改动的验收：新旧策略的 RMSE 对比
 ```
 
-258 项检查，覆盖：
+286 项检查，覆盖：
 
 1. 头文件常量与模拟器宿主常量的一致性
 2. Python 端硬编码常量与头文件的一致性
@@ -923,12 +931,12 @@ better: 0   unchanged: 177   worse: 0
 4. `dx_time_programmed` / `dx_time_trunc_err` 不变量
 5. 帧编解码 round-trip
 6. 单位自洽（1 m = 100 cm = 213.2 DTU）
-7. **常量 parity（101 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
+7. **常量 parity（108 项）：固件 `#define` ↔ Python 移植逐项比对，无漂移**
 8. **20 个场景全部存在且可运行**
 9. **移动标签场景：速度、窗口滞后（175 ms）、越界反弹数学正确**
 10. **3×3 求解满足 `H·x = g`（200 组随机矩阵）——防 Cramer 展开抄错下标**
 11. **镜像与固件在同一个 3D 场景上给出同一个答案（固件 case-14 数值对表）**
-12. **算法级 parity（22 条规则）：固件 C 源码里的判定分支 / 门限 / 模式编号与 Python 移植一致**
+12. **算法级 parity（24 条规则）：固件 C 源码里的判定分支 / 门限 / 模式编号与 Python 移植一致**
 13. **baseline 模块自检**：指标提取、better/worse/unchanged 判定、存取往返一致**
 14. **求解策略检查**：默认策略 == 固件策略，对照策略（`r7m`/`cond3`）用不同门限，可切换且可恢复**
 15. **上位机平滑层（P0-1）**：EMA 稳态滞后公式、速度前馈后滞后 < 1 帧、野值/跳变门槛、上位机看到的误差不高于求解器误差、移动场景的误差低于补偿前**

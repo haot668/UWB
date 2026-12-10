@@ -497,7 +497,7 @@ class Sim(object):
                       # P2-4: the MOTION of the tag (the flags the tag
                       # publishes, and the numbers behind them).
                       "extrap", "speed_capped", "vx_cm_s", "vy_cm_s",
-                      "motion_age_ms"):
+                      "motion_age_ms", "vel_valid", "reject"):
                 if k in zinfo:
                     info[k] = zinfo[k]
         rec = {"t_ms": self.now_ms, "pos": res, "info": info}

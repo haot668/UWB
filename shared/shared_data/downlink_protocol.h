@@ -1286,6 +1286,70 @@ typedef char dl_zone_role_polarity_check[
                                          *   velocity arrow of length zero.  */
 #define DL_POS2_FLAG_ALL          0xFFu
 
+/* P1-2: how far the position has to be CARRIED FORWARD before the report
+ * admits that it was.
+ *
+ * The flag used to say "there was a window, so the position was carried
+ * forward" -- which is true of EVERY frame of every tag that has ever been
+ * seen, because the middle of the window is always about 175 ms older than
+ * the report.  What a consumer actually wants to know is "is this point a
+ * MEASUREMENT of where the tag stands, or an old fix pushed forward by a
+ * fitted velocity?"  A displacement of one or two centimetres is not
+ * something anybody has to know about; a displacement of forty is.
+ *
+ * So the flag is decided by the DISPLACEMENT and the velocity flag by the
+ * FIT: they say two different things and are no longer tied together.  A
+ * frame whose velocity is a real fit but whose displacement stayed below
+ * this threshold says "the velocity is real, the position barely moved" --
+ * which is exactly what happened, and a consumer may use the velocity
+ * (to draw an arrow, to carry its own dead reckoning forward) without
+ * having to treat the position as an old fix.
+ *
+ * (The threshold is a DISPLACEMENT and not a speed: the age of the
+ * measurement changes from frame to frame, and what the consumer has to
+ * know is how far the point moved.) */
+#define DL_POS2_EXTRAP_MIN_CM       2.0f
+
+/* P3-12: WHY the velocity fit was refused.
+ *
+ * DL_POS2_FLAG_SPEED_CAPPED is a two-state answer to a five-state
+ * question.  It says "the fit said the tag goes faster than a robot can"
+ * -- but a fit can be refused for four other reasons, and an operator who
+ * sees a report full of SPEED_CAPPED cannot tell "the robot really is
+ * that fast" from "the fit fell apart".  The two are very different
+ * faults and they are fixed in different places.
+ *
+ * So the second flag byte carries the reason of the refusal in three bits
+ * (bit 3 to bit 5), and SPEED_CAPPED stays as the compatible alias of
+ * SPEED_CAP: a consumer that only knows the old bit still learns the one
+ * thing it knew before.
+ *
+ *   NONE            the fit was used (or no fit was needed at all)
+ *   GEOM            the geometry cannot separate the two components of the
+ *                   velocity: too few equations, no direction, or a
+ *                   degenerate normal matrix
+ *   RESIDUAL        the model (a straight line) does not describe the
+ *                   measured drifts -- the tag turned, or the drifts are
+ *                   noise
+ *   NOT_SIGNIFICANT the fitted velocity is not bigger than the noise alone
+ *                   would produce, so it is a noise and must not move the
+ *                   position
+ *   SPEED_CAP       the fit said the tag goes faster than
+ *                   DL_MOTION_MAX_SPEED_CMS (1000 cm/s) -- the same thing
+ *                   DL_POS2_FLAG_SPEED_CAPPED says
+ *
+ * The reason is the FIRST check that refused the fit, in the order the
+ * checks run in tdoa_motion.h.  A fit that is over the speed ceiling AND
+ * over the residual limit says RESIDUAL (that is the check that refused
+ * it) while still raising SPEED_CAPPED (the speed really was over the
+ * ceiling) -- both are true, and the consumer is told both. */
+#define DL_POS2_FLAG_REJECT_SHIFT   3u
+#define DL_POS2_REJECT_NONE            0u
+#define DL_POS2_REJECT_GEOM            1u
+#define DL_POS2_REJECT_RESIDUAL        2u
+#define DL_POS2_REJECT_NOT_SIGNIFICANT 3u
+#define DL_POS2_REJECT_SPEED_CAP       4u
+
 /* The quality scale of the position report ([16-17]). */
 #define DL_POS_QUALITY_MAX      1000u   /* the best possible fix            */
 #define DL_POS_QUALITY_NONE     65535u  /* "no solution" (same as TAG_REPORT_QUALITY_NONE) */

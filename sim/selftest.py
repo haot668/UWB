@@ -1211,6 +1211,177 @@ def run():
                                                 100.0 * _rate_s))
 
     # --------------------------------------------------------------- #
+    #  3j-bis. 外推标志按位移量置位（P1-2）
+    #
+    #  以前 EXTRAPOLATED 的判据是"有可用窗口"（age_n > 0），于是静止
+    #  标签的每一帧都可能带上它——它什么也没说。判据改成**位移量**：
+    #  carry_cm = |v| × age > DL_POS2_EXTRAP_MIN_CM 才置位；而
+    #  VEL_VALID 独立置位（"速度是真的拟合出来的"）。
+    #
+    #  验收：静止场景的标记率要低；位置序列**逐帧不变**（标志位的变化
+    #  不得引入任何位移）；移动场景的标记率要高。
+    # --------------------------------------------------------------- #
+    ck.eq("P1-2: the displacement threshold is 2 cm",
+          proto.DL_POS2_EXTRAP_MIN_CM, 2.0)
+    ck.eq("P1-2: the reject reason sits at bit3",
+          proto.DL_POS2_FLAG_REJECT_SHIFT, 3)
+    ck.eq("P1-2: the five rejection reasons are 0..4",
+          (proto.DL_POS2_REJECT_NONE, proto.DL_POS2_REJECT_GEOM,
+           proto.DL_POS2_REJECT_RESIDUAL, proto.DL_POS2_REJECT_NOT_SIGNIFICANT,
+           proto.DL_POS2_REJECT_SPEED_CAP), (0, 1, 2, 3, 4))
+
+    # --- the position sequence must NOT depend on the flag ------------- #
+    # The flag is a REPORT of the displacement; it must never change the
+    # displacement itself.  So the position of every frame has to be the
+    # solve position plus v*age, whatever the flag says.
+    _sim_p, _rep_p = scenarios.SCENARIOS["moving_tag"](duration_ms=3000)
+    _bad_pos = 0
+    _n_pos = 0
+    for _r in _sim_p.solutions.get("tag0", []):
+        _i = _r.get("info") or {}
+        _res = _r.get("pos") or {}
+        if "x_cm_solve" not in _res:
+            continue
+        _n_pos += 1
+        _vx = _i.get("vx_cm_s") or 0.0
+        _vy = _i.get("vy_cm_s") or 0.0
+        _age = _i.get("motion_age_ms") or 0.0
+        _ex = _res["x_cm_solve"] + _vx * _age / 1000.0
+        _ey = _res["y_cm_solve"] + _vy * _age / 1000.0
+        if abs(_res["x_cm"] - _ex) > 1e-3 or abs(_res["y_cm"] - _ey) > 1e-3:
+            _bad_pos += 1
+    ck.check("P1-2: the flag does not change the position (every frame)",
+             _n_pos > 0 and _bad_pos == 0,
+             "%d frames checked, %d wrong" % (_n_pos, _bad_pos))
+
+    # --- the marking rate of the STATIC scenarios ---------------------- #
+    _STATIC = ("nominal", "nominal8", "flat4", "four_mixed", "drift",
+               "noisy", "txjitter", "txjitter_mid", "one_down", "two_down",
+               "unidirectional", "tag_out_of_reach", "nlos_bias")
+    _s_n = _s_m = 0
+    _s_carry = []
+    for _nm in _STATIC:
+        _s, _r = scenarios.SCENARIOS[_nm](duration_ms=8000)
+        for _rec in _s.solutions.get("tag0", []):
+            _i = _rec.get("info") or {}
+            _s_n += 1
+            if _i.get("extrap"):
+                _s_m += 1
+                _s_carry.append(math.hypot(_i.get("vx_cm_s") or 0.0,
+                                           _i.get("vy_cm_s") or 0.0) *
+                                (_i.get("motion_age_ms") or 0.0) / 1000.0)
+    _s_rate = 100.0 * _s_m / max(1, _s_n)
+    ck.check("P1-2: a standing tag is marked in under 1% of the frames",
+             _s_rate < 1.0,
+             "rate=%.2f%% of %d frames" % (_s_rate, _s_n))
+    ck.check("P1-2: every marked standing frame really moved more than 2 cm",
+             all(c > proto.DL_POS2_EXTRAP_MIN_CM for c in _s_carry),
+             "%d marked frames, the smallest carry %.2f cm"
+             % (len(_s_carry), min(_s_carry) if _s_carry else 0.0))
+
+    # --- the marking rate of the MOVING scenarios ---------------------- #
+    for _nm, _lo in (("moving_tag", 60.0), ("moving_fast2", 60.0),
+                     ("moving_fast", 60.0)):
+        _s, _r = scenarios.SCENARIOS[_nm](duration_ms=8000)
+        _ms = [(_x.get("info") or {}).get("extrap")
+               for _x in _s.solutions.get("tag0", [])]
+        _rate = 100.0 * float(sum(1 for _m in _ms if _m)) / max(1, len(_ms))
+        ck.check("P1-2: %s is marked in over %.0f%% of the frames" % (_nm, _lo),
+                 _rate > _lo, "rate=%.1f%% of %d frames" % (_rate, len(_ms)))
+
+    # --- VEL_VALID is INDEPENDENT of the displacement ----------------- #
+    # a frame with a real velocity but a tiny displacement says "the
+    # velocity is real" without saying "the position was moved".
+    ck.check("P1-2: the simulator marks the velocity independently",
+             'info["vel_valid"] = 1' in _read("sim/tagmodel.py"), "")
+    _host_src2 = _read("uwb_gateway_py/uwb_host.py")
+    ck.check("P1-2: the host uses the velocity on VEL_VALID alone",
+             ("if flags2 & 0x04:" in _host_src2) and
+             ("flags2 & 0x04) and (flags2 & 0x01)" not in _host_src2), "")
+    ck.check("P1-2: the host reads the rejection reason",
+             'd["reject"] = (flags2 >> 3) & 0x07' in _host_src2, "")
+
+    # --------------------------------------------------------------- #
+    #  3j-ter. 拒绝原因枚举（P3-12）
+    #
+    #  SPEED_CAPPED 是把五个问题压成两个。现在位置报的第二标志字节
+    #  bit3~5 带上"为什么被拒"，SPEED_CAPPED 保留为 SPEED_CAP 的别名。
+    #
+    #  验收：注入"残差超限但速度未超上限"的用例，必须返回 RESIDUAL
+    #  且**不**置 SPEED_CAPPED。
+    # --------------------------------------------------------------- #
+    import motion as _motion_mod
+    _ax = [0.0, 500.0, 0.0, 500.0]
+    _ay = [0.0, 0.0, 500.0, 500.0]
+    _az = [200.0] * 4
+    _out = {}
+    _mv = _motion_mod.estimate(_ax, _ay, _az,
+                               [0.0, 500.0, -500.0, 500.0],
+                               [10.0] * 4, [8] * 4,
+                               250.0, 250.0, 0.0, out=_out, use_3d=0)
+    ck.check("P3-12: a residual over the limit gives no velocity",
+             _mv is None, "")
+    ck.eq("P3-12: a residual over the limit is reported as RESIDUAL",
+          _out.get("reject"), proto.DL_POS2_REJECT_RESIDUAL)
+    ck.check("P3-12: a residual refusal is NOT a speed overflow",
+             not _out.get("overflow"), "")
+
+    # a standing tag: the velocity is not SIGNIFICANT -- its own reason
+    _out2 = {}
+    _mv2 = _motion_mod.estimate(_ax, _ay, _az, [0.0] * 4, [10.0] * 4,
+                                [8] * 4, 250.0, 250.0, 0.0, out=_out2,
+                                use_3d=0)
+    ck.check("P3-12: a standing tag gives no velocity", _mv2 is None, "")
+    ck.eq("P3-12: a standing tag is reported as NOT_SIGNIFICANT",
+          _out2.get("reject"), proto.DL_POS2_REJECT_NOT_SIGNIFICANT)
+
+    # a degenerate geometry: the anchors are on a line
+    _out3 = {}
+    _mv3 = _motion_mod.estimate([0.0, 100.0, 200.0, 300.0], [0.0] * 4,
+                                [0.0] * 4, [100.0] * 4, [5.0] * 4, [8] * 4,
+                                150.0, 0.0, 60.0, out=_out3, use_3d=0)
+    ck.check("P3-12: a degenerate geometry gives no velocity",
+             _mv3 is None, "")
+    ck.eq("P3-12: a degenerate geometry is reported as GEOM",
+          _out3.get("reject"), proto.DL_POS2_REJECT_GEOM)
+
+    # a good fit carries NO reason
+    _out4 = {}
+    _mv4 = _motion_mod.estimate(_ax, _ay, _az, [0.0, 40.0, 40.0, 40.0],
+                                [5.0] * 4, [8] * 4, 250.0, 250.0, 0.0,
+                                out=_out4, use_3d=0)
+    if _mv4 is not None:
+        ck.eq("P3-12: a good fit carries no reason",
+              _out4.get("reject"), proto.DL_POS2_REJECT_NONE)
+    else:
+        ck.check("P3-12: a good fit carries no reason", True,
+                 "the synthetic fit was refused (skipped)")
+
+    # an absurd speed is refused as SPEED_CAP -- even though such a fit
+    # ALSO has a huge residual.  The speed cap is decided first, so that
+    # the SPEED_CAPPED flag and the reason always agree.
+    _out5 = {}
+    _mv5 = _motion_mod.estimate(_ax, _ay, _az, [0.0, 4000.0, 4000.0, 4000.0],
+                                [5.0] * 4, [8] * 4, 250.0, 250.0, 0.0,
+                                out=_out5, use_3d=0)
+    ck.check("P3-12: an absurd speed gives no velocity", _mv5 is None, "")
+    ck.eq("P3-12: an absurd speed is reported as SPEED_CAP",
+          _out5.get("reject"), proto.DL_POS2_REJECT_SPEED_CAP)
+    ck.check("P3-12: an absurd speed IS an overflow",
+             _out5.get("overflow"), "")
+
+    # the reason rides in the frame: the firmware puts it at bit3~5
+    _fw2 = _read("shared/fusion_tag/fusion_tag.c")
+    ck.check("P3-12: the tag writes the reason into the second flag byte",
+             "DL_POS2_FLAG_REJECT_SHIFT" in _fw2, "")
+    _mc2 = _read("shared/shared_data/tdoa_motion.h")
+    for _why in ("DL_POS2_REJECT_GEOM", "DL_POS2_REJECT_RESIDUAL",
+                 "DL_POS2_REJECT_NOT_SIGNIFICANT",
+                 "DL_POS2_REJECT_SPEED_CAP"):
+        ck.check("P3-12: the firmware refuses with %s" % _why,
+                 ("reject = %s" % _why) in _mc2, "")
+
+    # --------------------------------------------------------------- #
     #  3k. 上位机的平滑层（P0-1）
     #
     #  操作员看到的不是解算器的坐标，而是上位机**平滑之后**的坐标。

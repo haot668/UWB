@@ -134,9 +134,13 @@ class HostSmoother(object):
             #
             # 用哪个速度：这一帧带来的就用这一帧的；这一帧没有（标签的
             # 速度拟合被拒了）就用最近一次见到的，只要它还不够老。
+            #
+            # P1-2：只看 VEL_VALID，不再要求 EXTRAPOLATED。VEL_VALID 说
+            # "速度是真的拟合出来的"，EXTRAPOLATED 说"位移超过 2 cm"——
+            # 两件事，不该用后一件来卡前一件。
             vx = 0.0
             vy = 0.0
-            if extrap and vel_valid:
+            if vel_valid:
                 vx = vx_cm_s
                 vy = vy_cm_s
                 self.vx_cm_s = vx_cm_s
